@@ -188,6 +188,7 @@ pub(crate) mod field {
     pub const PROPERTIES: &str = "properties";
     pub const READ_ONLY: &str = "readOnly";
     pub const REASONING: &str = "reasoning";
+    pub const REASONING_EFFORT_UPDATES: &str = "reasoning_effort_updates";
     pub const REASONING_LEVEL: &str = "reasoning_level";
     pub const REASONING_LEVELS: &str = "reasoning_levels";
     pub const REASONING_SUMMARY: &str = "reasoning_summary";
@@ -208,6 +209,7 @@ pub(crate) mod field {
     pub const SUPPORTED_REASONING_LEVELS: &str = "supported_reasoning_levels";
     pub const SUPPORTS_EXPERIMENTAL_CONTEXT: &str = "supports_experimental_context";
     pub const SUPPORTS_IMAGE_DETAIL_ORIGINAL: &str = "supports_image_detail_original";
+    pub const SUPPORTS_REASONING_EFFORT_UPDATES: &str = "supports_reasoning_effort_updates";
     pub const SUPPORTS_REASONING_SUMMARY_PARAMETER: &str = "supports_reasoning_summary_parameter";
     pub const SUPPORTS_RESPONSES_LITE: &str = "supports_responses_lite";
     pub const SUPPORTS_SEARCH_TOOL: &str = "supports_search_tool";
@@ -233,6 +235,7 @@ pub(crate) mod item_type {
     pub const AGENT_MESSAGE: &str = "agent_message";
     pub const COMPACTION: &str = "compaction";
     pub const COMPACTION_TRIGGER: &str = "compaction_trigger";
+    pub const CONFIGURATION_UPDATE: &str = "configuration_update";
     pub const CUSTOM_TOOL_CALL: &str = "custom_tool_call";
     pub const ENCRYPTED_CONTENT: &str = "encrypted_content";
     pub const FUNCTION_CALL: &str = "function_call";

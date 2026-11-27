@@ -489,7 +489,11 @@ impl RouterState {
                         && projected
                             .as_ref()
                             .is_some_and(|model| model[field::SUPPORTS_SEARCH_TOOL] == true);
-                    if probe_responses_lite || probe_tool_search {
+                    let probe_effort_updates = capabilities.reasoning_effort_updates.is_none()
+                        && projected.as_ref().is_some_and(|model| {
+                            model[field::SUPPORTS_REASONING_EFFORT_UPDATES] == true
+                        });
+                    if probe_responses_lite || probe_tool_search || probe_effort_updates {
                         let empty = HeaderMap::new();
                         let headers =
                             if origin.is_some_and(|origin| Arc::ptr_eq(&entry.provider, origin)) {
@@ -497,19 +501,17 @@ impl RouterState {
                             } else {
                                 &empty
                             };
+                        let probe = async |item| {
+                            self.probe_catalog_item(&entry.provider, origin, headers, id, item)
+                                .await
+                        };
                         let lite = async {
                             if probe_responses_lite {
-                                self.probe_catalog_item(
-                                    &entry.provider,
-                                    origin,
-                                    headers,
-                                    id,
-                                    serde_json::json!({
-                                        "type":item_type::ADDITIONAL_TOOLS,
-                                        "role":role::DEVELOPER,
-                                        "tools":[],
-                                    }),
-                                )
+                                probe(serde_json::json!({
+                                    "type":item_type::ADDITIONAL_TOOLS,
+                                    "role":role::DEVELOPER,
+                                    "tools":[],
+                                }))
                                 .await
                             } else {
                                 None
@@ -517,33 +519,44 @@ impl RouterState {
                         };
                         let search = async {
                             if probe_tool_search {
-                                self.probe_catalog_item(
-                                    &entry.provider,
-                                    origin,
-                                    headers,
-                                    id,
-                                    serde_json::json!({
-                                        "type":item_type::TOOL_SEARCH_OUTPUT,
-                                        "call_id":"model_router_probe",
-                                        "status":"completed",
-                                        "execution":"client",
-                                        "tools":[],
-                                    }),
-                                )
+                                probe(serde_json::json!({
+                                    "type":item_type::TOOL_SEARCH_OUTPUT,
+                                    "call_id":"model_router_probe",
+                                    "status":"completed",
+                                    "execution":"client",
+                                    "tools":[],
+                                }))
                                 .await
                             } else {
                                 None
                             }
                         };
-                        let (responses_lite, tool_search) = tokio::join!(lite, search);
+                        let effort_updates = async {
+                            if probe_effort_updates {
+                                probe(serde_json::json!({
+                                    "type":item_type::CONFIGURATION_UPDATE,
+                                    "reasoning":{"effort":"high"},
+                                }))
+                                .await
+                            } else {
+                                None
+                            }
+                        };
+                        let (responses_lite, tool_search, reasoning_effort_updates) =
+                            tokio::join!(lite, search, effort_updates);
                         let mut changed = false;
-                        if let Some(value) = responses_lite {
-                            capabilities.responses_lite = Some(value);
-                            changed = true;
-                        }
-                        if let Some(value) = tool_search {
-                            capabilities.tool_search = Some(value);
-                            changed = true;
+                        for (fact, observed) in [
+                            (&mut capabilities.responses_lite, responses_lite),
+                            (&mut capabilities.tool_search, tool_search),
+                            (
+                                &mut capabilities.reasoning_effort_updates,
+                                reasoning_effort_updates,
+                            ),
+                        ] {
+                            if observed.is_some() {
+                                *fact = observed;
+                                changed = true;
+                            }
                         }
                         if changed {
                             projected = output.project(

@@ -41,6 +41,7 @@ Identity rewriting replaces the first `GPT-…` token in inherited `base_instruc
 | `access_programs = false` | Emits `available_access_programs = {"cyber": []}`; omission would mean unknown. |
 | `history_notes` | Controls `supports_experimental_context`, independently of compaction. |
 | `responses_lite`, `tool_search` | Control `use_responses_lite` and `supports_search_tool`, subject to the probes below when unknown. |
+| `reasoning_effort_updates` | Controls `supports_reasoning_effort_updates`, which lets Codex change reasoning effort through an input item. |
 | `images`, `image_detail_original` | Refine image input modalities and original-detail support. |
 | Responses `reasoning.summary` and `text.verbosity` enums/defaults | Refine support and defaults that Codex can express. Reasoning effort choices still come from shared settings or the donor. |
 
@@ -58,12 +59,15 @@ Some compatibility decisions use a POST to the selected provider's Responses end
 | --- | --- | --- |
 | `additional_tools` | Catalog projection enables Responses Lite and its capability is unknown. | Disable Lite in the projected row. |
 | `tool_search_output` | Catalog projection enables tool search and its capability is unknown. | Disable search support in the projected row. |
+| `configuration_update` | A projected row inherits update support and the model's capability is unknown. | Clear the inherited catalog flag. |
 | `agent_message` | An inference request contains an actual item of that type without encrypted content. | Convert it to an ordinary user-message envelope. |
 | `compaction_trigger` | A request contains an actual trigger item. | Generate a synthetic text summary. |
 
-Each probe appends an invalid sentinel, uses `max_output_tokens: 1` and `store: false`, and has a three-second timeout. Only HTTP 400/422 with an error message beginning `Unsupported Responses API input item type: '<tested type>'` establishes rejection. Other outcomes remain unknown and retain inherited or native behavior. A loosely validating provider could generate up to one token. Results are not cached; catalog probes repeat on refresh and request probes repeat on applicable inference requests.
+Each probe appends an invalid sentinel, uses `max_output_tokens: 1` and `store: false`, and has a three-second timeout. Rejection requires HTTP 400/422 with an error identifying the tested item as unsupported. Other outcomes remain unknown and retain inherited or native behavior. A loosely validating provider could generate up to one token. Results are not cached; catalog probes repeat on refresh and request probes repeat on applicable inference requests.
 
 Catalog probes use `base_url + /responses`; request probes use the incoming path and effective model, omitting the model when HTTP leaves it to the provider. Mentions in text do not trigger request probes. A schema tool declaration does not prove acceptance of a separate input item. The current parser nevertheless treats a native inventory entry of type `tool_search` as a known positive capability, which skips that probe.
+
+Codex uses `supports_reasoning_effort_updates` on the selected model when creating new updates and replaying saved ones. For a model without support, Codex uses request-level `reasoning.effort` and filters updates from the outgoing request. Saved history retains the updates, so Codex can replay them after switching back to a supported model. [Codex request builder](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/client.rs#L1182-L1209)
 
 ## Multi-agent v2 compatibility
 

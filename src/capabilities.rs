@@ -23,6 +23,7 @@ pub(crate) struct Capabilities {
     pub tool_inventory: Option<bool>,
     pub image_detail_original: Option<bool>,
     pub images: Option<bool>,
+    pub reasoning_effort_updates: Option<bool>,
     pub reasoning_summary: Option<bool>,
     #[serde(skip)]
     pub reasoning_summary_levels: Option<Vec<String>>,
@@ -54,6 +55,7 @@ impl Capabilities {
         merge_field!(web_search);
         merge_field!(access_programs);
         merge_field!(history_notes);
+        merge_field!(reasoning_effort_updates);
         merge_field!(reasoning_summary);
         merge_field!(reasoning_summary_levels);
         merge_field!(reasoning_summary_default);
@@ -485,6 +487,9 @@ fn read_flags(value: &Value) -> Capabilities {
     result.web_search = get(field::WEB_SEARCH).and_then(Value::as_bool);
     result.access_programs = get(field::ACCESS_PROGRAMS).and_then(Value::as_bool);
     result.history_notes = get(field::HISTORY_NOTES).and_then(Value::as_bool);
+    result.reasoning_effort_updates = get(field::REASONING_EFFORT_UPDATES)
+        .and_then(Value::as_bool)
+        .or_else(|| get(field::SUPPORTS_REASONING_EFFORT_UPDATES).and_then(Value::as_bool));
     result.reasoning_summary = get(field::REASONING_SUMMARY)
         .and_then(Value::as_bool)
         .or_else(|| get(field::SUPPORTS_REASONING_SUMMARY_PARAMETER).and_then(Value::as_bool));
