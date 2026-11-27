@@ -122,6 +122,10 @@ pub(super) fn apply_capabilities(model: &mut Value, capabilities: &Capabilities)
             field::SUPPORTS_EXPERIMENTAL_CONTEXT,
         ),
         (
+            capabilities.reasoning_effort_updates,
+            field::SUPPORTS_REASONING_EFFORT_UPDATES,
+        ),
+        (
             capabilities.reasoning_summary,
             field::SUPPORTS_REASONING_SUMMARY_PARAMETER,
         ),
@@ -266,6 +270,7 @@ fn prune_defaults(model: &mut Value) {
         field::SUPPORTS_SEARCH_TOOL,
         field::SUPPORTS_IMAGE_DETAIL_ORIGINAL,
         field::SUPPORTS_EXPERIMENTAL_CONTEXT,
+        field::SUPPORTS_REASONING_EFFORT_UPDATES,
     ] {
         if fields.get(field) == Some(&Value::Bool(false)) {
             fields.remove(field);

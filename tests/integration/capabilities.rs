@@ -499,6 +499,63 @@ async fn tool_search_probe_learns_a_specific_negative_and_does_not_reuse_it() {
 }
 
 #[tokio::test]
+async fn reasoning_effort_updates_probe_disables_only_the_rejecting_model() {
+    let fixture = Fixture::new().await;
+    std::fs::write(
+        fixture.root.path().join("donor.json"),
+        json!({"models":[{"slug":"donor-model","supports_reasoning_effort_updates":true}]})
+            .to_string(),
+    )
+    .unwrap();
+    let (gateway, _source_server, source) = gateway_with(&fixture, json!({}), vec![]).await;
+    let rejected_item = "Unsupported Responses API input item type: 'configuration_update' None";
+    let rejected_sentinel =
+        "Unsupported Responses API input item type: '__model_router_capability_check__'";
+
+    for (message, expected) in [
+        (rejected_item, None),
+        ("Unknown input type: configuration_update", None),
+        (
+            "The 'configuration_update' item type is not supported with this model.",
+            None,
+        ),
+        (rejected_sentinel, Some(json!(true))),
+    ] {
+        *source.probe_reply.lock().unwrap() = (
+            StatusCode::BAD_REQUEST,
+            json!({"error":{"message":message}}),
+        );
+        let catalog = fetch_catalog(&fixture, &gateway).await;
+        let models = catalog["models"].as_array().unwrap();
+        let worker = models.iter().find(|row| row["slug"] == "worker").unwrap();
+        assert_eq!(
+            worker.get("supports_reasoning_effort_updates"),
+            expected.as_ref()
+        );
+        let donor = models
+            .iter()
+            .find(|row| row["slug"] == "donor-model")
+            .unwrap();
+        assert_eq!(donor["supports_reasoning_effort_updates"], true);
+    }
+
+    let probes = source.probes.lock().unwrap();
+    assert_eq!(probes.len(), 4);
+    assert_eq!(
+        probes[0],
+        json!({
+            "model":"worker",
+            "input": [
+                {"type":"configuration_update","reasoning":{"effort":"high"}},
+                {"type":"__model_router_capability_check__"}
+            ],
+            "max_output_tokens":1,
+            "store":false
+        })
+    );
+}
+
+#[tokio::test]
 async fn provider_capability_overrides_discovered_and_inherited_search_support() {
     let fixture = Fixture::new().await;
     write_donor(&fixture);

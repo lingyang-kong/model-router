@@ -4,7 +4,7 @@ use axum::http::{HeaderMap, Method, StatusCode, request::Parts};
 use futures_util::future::join_all;
 use url::Url;
 
-use crate::protocol::{endpoint, field, header, media_type, pointer};
+use crate::protocol::{endpoint, field, header, item_type, media_type, pointer};
 use crate::{
     adapters::CatalogFormat,
     body::response_reader,
@@ -77,13 +77,16 @@ impl RouterState {
                 return None;
             }
             let document = read_document(response).await?;
-            document
-                .pointer(pointer::ERROR_MESSAGE)?
-                .as_str()?
-                .starts_with(&format!(
-                    "Unsupported Responses API input item type: '{item_type}'"
-                ))
-                .then_some(false)
+            let message = document.pointer(pointer::ERROR_MESSAGE)?.as_str()?;
+            let rejected = message.starts_with(&format!(
+                "Unsupported Responses API input item type: '{item_type}'"
+            )) || (item_type == item_type::CONFIGURATION_UPDATE
+                && matches!(
+                    message,
+                    "The 'configuration_update' item type is not supported with this model."
+                        | "Unknown input type: configuration_update"
+                ));
+            rejected.then_some(false)
         })
         .await
         .ok()
