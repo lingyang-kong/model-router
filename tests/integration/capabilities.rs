@@ -798,3 +798,74 @@ async fn explicit_external_discovery_url_is_fetched_without_provider_credentials
     assert!(!requests[0].1.contains_key("authorization"));
     assert!(!requests[0].1.contains_key("cookie"));
 }
+
+#[tokio::test]
+async fn generic_runtime_limit_projects_to_all_catalog_formats() {
+    let fixture = Fixture::new().await;
+    write_donor(&fixture);
+    let source = DiscoveryFixture {
+        requests: Arc::new(Mutex::new(Vec::new())),
+        documents: Arc::new(Mutex::new(json!({
+            "/catalog":{"data":[{"id":"worker","max_model_len":8000},{"id":"other","max_model_len":15000}]},
+            "/facts":{"model_path":"worker","max_req_input_len":20000}
+        }))),
+        probes: Arc::new(Mutex::new(Vec::new())),
+        probe_reply: Arc::new(Mutex::new((StatusCode::OK, json!({})))),
+    };
+    let server = serve(
+        Router::new()
+            .fallback(discovery_source)
+            .with_state(source.clone()),
+    )
+    .await;
+    for (format, array, id, field) in [
+        ("codex", "models", "slug", "max_context_window"),
+        ("openai", "data", "id", "max_model_len"),
+        ("anthropic", "data", "id", "max_input_tokens"),
+    ] {
+        let config = parse_config(&json!({
+            "clients":{"openai":{"provider":"custom","format":format}},
+            "providers":{
+                "donor":{"base_url":fixture._manual_server.url,"auth":"none","catalog":{"file":"donor.json","format":"codex"}},
+                "custom":{"base_url":server.url,"auth":"none","catalog":{"path":"/catalog","format":"openai"},
+                    "discovery_urls":[format!("{}/facts", server.url)],
+                    "defaults":{"extends":{"provider":"donor","model":"donor-model"}},
+                    "models":{"worker":{"max_model_len":10000}}}
+            },
+            "routes":[{"method":"GET","path":"/models","action":"catalog"},{"action":"model"}]
+        }).to_string(), fixture.root.path()).unwrap();
+        let gateway = serve(router(config).unwrap()).await;
+        for (runtime, catalog_limit, expected) in [
+            (20000, 8000, 8000),
+            (7000, 12000, 7000),
+            (20000, 12000, 10000),
+        ] {
+            let mut documents = source.documents.lock().unwrap();
+            documents["/facts"]["max_req_input_len"] = json!(runtime);
+            documents["/catalog"]["data"][0]["max_model_len"] = json!(catalog_limit);
+            drop(documents);
+            let catalog = fetch_catalog(&fixture, &gateway).await;
+            let row = catalog[array]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row[id] == "worker")
+                .unwrap();
+            assert_eq!(row[field], expected, "{format}");
+        }
+        source.documents.lock().unwrap()["/facts"]["model_path"] = json!("other-name");
+        let catalog = fetch_catalog(&fixture, &gateway).await;
+        let row = catalog[array]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row[id] == "worker")
+            .unwrap();
+        if format != "anthropic" {
+            assert_eq!(row[field], 10000);
+        } else {
+            assert!(row.get(field).is_none());
+        }
+        source.documents.lock().unwrap()["/facts"]["model_path"] = json!("worker");
+    }
+}

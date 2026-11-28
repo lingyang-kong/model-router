@@ -1019,3 +1019,71 @@ fn invalid_configured_catalog_sources_are_rejected() {
         );
     }
 }
+
+#[tokio::test]
+async fn runtime_limits_bound_anthropic_and_codex_sources() {
+    async fn facts() -> Json<Value> {
+        Json(json!({"model_path":"worker","max_req_input_len":20000}))
+    }
+    let fixture = Fixture::new().await;
+    let source = serve(Router::new().route("/facts", axum::routing::get(facts))).await;
+    for (format, catalog, key, output, array, id, field) in [
+        (
+            "anthropic",
+            json!({"data":[{"id":"worker","max_input_tokens":8000}]}),
+            "max_input_tokens",
+            "codex",
+            "models",
+            "slug",
+            "max_context_window",
+        ),
+        (
+            "codex",
+            json!({"models":[{"slug":"worker","max_context_window":8000}]}),
+            "max_context_window",
+            "anthropic",
+            "data",
+            "id",
+            "max_input_tokens",
+        ),
+    ] {
+        std::fs::write(
+            fixture.root.path().join("limit-source.json"),
+            catalog.to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            fixture.root.path().join("limit-donor.json"),
+            json!({"models":[{"slug":"donor"}]}).to_string(),
+        )
+        .unwrap();
+        let config = parse_config(&json!({
+                "clients":{"openai":{"provider":"local","format":output}},
+                "providers":{
+                    "donor":{"base_url":source.url,"auth":"none","catalog":{"file":"limit-donor.json","format":"codex"}},
+                    "local":{"base_url":source.url,"auth":"none","catalog":{"file":"limit-source.json","format":format},
+                        "discovery_urls":[format!("{}/facts", source.url)],
+                        "defaults":{"extends":{"provider":"donor","model":"donor"}},
+                        "models":{"worker":{key:10000}}}
+                },
+                "routes":[{"method":"GET","path":"/models","action":"catalog"},{"action":"model"}]
+            }).to_string(), fixture.root.path()).unwrap();
+        let gateway = serve(router(config).unwrap()).await;
+        let catalog: Value = fixture
+            .client
+            .get(format!("{}/models", gateway.url))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let row = catalog[array]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row[id] == "worker")
+            .unwrap();
+        assert_eq!(row[field], 8000, "{format} to {output}");
+    }
+}

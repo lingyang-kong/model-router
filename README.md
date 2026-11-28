@@ -166,6 +166,8 @@ Patterns match whole IDs case-sensitively, and `*` matches `/`. Supported [globs
 
 Optional provider `discovery_urls` supply HTTP JSON documents such as model information, OpenAPI schemas, or tool inventories. The router also follows advertised same-origin tool-list GET paths. URLs are deduplicated within a refresh; observations are not cached across requests. A provider-wide negative inventory declaration, or negatives covering every listed model, skips tool-list queries for that refresh.
 
+A provider catalog or discovery document with a nonempty `model_path` and positive integer `max_req_input_len` supplies a runtime input limit for the exact matching model ID. The router uses the lowest positive runtime, source catalog, or model setting limit and emits it as `max_context_window` in Codex catalogs, `max_model_len` in OpenAI catalogs, and `max_input_tokens` in Anthropic catalogs. SGLang exposes these fields at `/server_info`, which can be included in `discovery_urls`.
+
 Optional discovery calls time out after three seconds. Provider credentials are sent only to the provider's origin; explicitly configured external URLs are queried anonymously. Unavailable or inconclusive sources leave capabilities unknown, preserving inherited metadata. These timeouts do not bound the complete catalog refresh.
 
 Override provider-wide facts with `[providers.NAME.capabilities]`. Supported booleans are `service_tiers`, `web_search`, `access_programs`, `history_notes`, `responses_lite`, `tool_search`, `tool_inventory`, `image_detail_original`, `images`, `reasoning_effort_updates`, and `reasoning_summary`.

@@ -166,6 +166,7 @@ pub(crate) mod field {
     pub const LEVEL: &str = "level";
     pub const MAX_CONTEXT_WINDOW: &str = "max_context_window";
     pub const MAX_MODEL_LEN: &str = "max_model_len";
+    pub const MAX_INPUT_TOKENS: &str = "max_input_tokens";
     pub const MAX_OUTPUT_TOKENS: &str = "max_output_tokens";
     pub const MESSAGE: &str = "message";
     pub const MODEL: &str = "model";
