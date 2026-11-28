@@ -938,9 +938,13 @@ async fn client_adapters_and_catalog_formats_are_isolated_on_the_same_endpoint()
         let mut provider = json!({"base_url":fixture._manual_server.url,"auth":"none",
             "catalog":{"file":file,"format":format}});
         if format != "codex" {
+            provider["defaults"] = json!({"tool_mode":"direct"});
             provider["models"] = json!({(format.to_owned() + "/manual"):{
                 "extends":{"provider":"live","model":"gpt-6-luna"}
             }});
+        }
+        if format == "anthropic" {
+            provider["models"]["anthropic/manual"]["tool_mode"] = json!("code_mode");
         }
         providers[format] = provider;
     }
@@ -967,7 +971,7 @@ async fn client_adapters_and_catalog_formats_are_isolated_on_the_same_endpoint()
         };
         let live_id = format!("live/{client}");
         let live = json!({"slug":live_id,"multi_agent_version":"v2"});
-        let donor = json!({"slug":"gpt-6-luna", "display_name":"GPT-6 Luna",
+        let donor = json!({"slug":"gpt-6-luna", "display_name":"GPT-6 Luna", "tool_mode":"code_mode_only",
             "model_messages":{"instructions_template":
                 "You are Codex, an agent based on GPT-6.\nTest instructions."}});
         *fixture.live.models.lock().unwrap() = vec![live.clone(), donor.clone()];
@@ -989,11 +993,15 @@ async fn client_adapters_and_catalog_formats_are_isolated_on_the_same_endpoint()
         }
         if format == "codex" {
             assert!(models.contains(&live));
-            for converted in ["openai/manual", "anthropic/manual"] {
+            for (converted, mode) in [
+                ("openai/manual", "direct"),
+                ("anthropic/manual", "code_mode"),
+            ] {
                 let model = models
                     .iter()
                     .find(|model| model["slug"] == converted)
                     .unwrap();
+                assert_eq!(model["tool_mode"], mode);
                 assert_eq!(model["multi_agent_version"], Value::Null);
                 assert!(
                     model["model_messages"]["instructions_template"]
@@ -1002,6 +1010,8 @@ async fn client_adapters_and_catalog_formats_are_isolated_on_the_same_endpoint()
                         .contains("based on Manual, not GPT")
                 );
             }
+        } else {
+            assert!(models.iter().all(|model| model.get("tool_mode").is_none()));
         }
     }
     // Manual entries select their provider independently of the requested catalog format.

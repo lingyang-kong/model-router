@@ -50,6 +50,8 @@ pub(crate) struct ModelReference {
 #[derive(Default, Deserialize)]
 pub(crate) struct ModelSettings {
     pub extends: Option<ModelReference>,
+    #[serde(rename = "tool_mode")]
+    pub codex_tool_mode: Option<String>,
     #[serde(flatten)]
     pub metadata: Map<String, Value>,
 }

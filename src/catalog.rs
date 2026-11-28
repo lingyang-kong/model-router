@@ -15,7 +15,7 @@ use tokio_util::io::StreamReader;
 use crate::protocol::{encoding, field, header, item_type, media_type, role};
 use crate::{
     Config,
-    adapters::CatalogFormat,
+    adapters::{CatalogFormat, apply_configured_tool_mode},
     capabilities::{self, Discovery},
     compression::{accepts_gzip, decode_body, encode_body},
     config::{ModelReference, Provider, RouteAction, header_has_token, remove_body_headers},
@@ -139,6 +139,10 @@ fn resolve_metadata(provider: &Provider, model: &Value, format: CatalogFormat) -
         return Err(Error::bad_gateway(
             "Model overrides cannot change the source model ID",
         ));
+    }
+    if format == CatalogFormat::Codex {
+        // Native Codex rows may also be used as inheritance donors.
+        apply_configured_tool_mode(&mut resolved, provider, id, format);
     }
     Ok(resolved)
 }
@@ -571,6 +575,12 @@ impl RouterState {
                 }
                 if hidden {
                     return Ok(None);
+                }
+                if output == CatalogFormat::Codex
+                    && entry.format != output
+                    && let Some(row) = &mut projected
+                {
+                    apply_configured_tool_mode(row, &entry.provider, id, entry.format);
                 }
                 Ok(projected)
             }

@@ -32,6 +32,13 @@ reasoning_levels = [
   { level = "xhigh", description = "Extra high reasoning depth for complex problems" },
 ]
 
+[providers.sglang.models."XiaomiMiMo/MiMo-V2.6-Flash-MOPD"]
+extends = { provider = "chatgpt", model = "gpt-6.1-terra" }
+name = "MiMo-V2.6-Flash"
+description = "Zero-cost model for coding, visual understanding, and agentic tasks"
+reasoning_levels = []
+tool_mode = "direct"
+
 [clients.codex]
 provider = { subscription = "chatgpt", api_key = "openai" }
 format = "codex"
