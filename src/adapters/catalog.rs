@@ -231,7 +231,7 @@ mod tests {
         let donor = json!({
             "slug":"donor", "display_name":"Donor", "description":"inherited description",
             "default_reasoning_level":"deep", "supported_reasoning_levels":[{"effort":"deep"}],
-            "opaque":{"provider_extension":[1,2]}, "context_window":999
+            "opaque":{"provider_extension":[1,2]}, "context_window":999, "tool_mode":"code_mode_only"
         });
         let local = json!({"id":"local", "max_model_len":123});
         let got = CatalogFormat::Codex
@@ -249,6 +249,7 @@ mod tests {
         assert_eq!(got["description"], "inherited description");
         assert_eq!(got["default_reasoning_level"], "deep");
         assert_eq!(got["opaque"]["provider_extension"], json!([1, 2]));
+        assert_eq!(got["tool_mode"], "code_mode_only");
         assert_eq!(got["max_context_window"], 123);
         assert!(got.get("context_window").is_none());
     }

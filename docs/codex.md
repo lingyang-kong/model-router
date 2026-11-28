@@ -31,6 +31,8 @@ Codex may select internal models independently of agent settings. The example [m
 
 Use [catalog inheritance](../README.md#metadata-and-inheritance) to supply a custom model with a native Codex catalog entry. The example inherits a ChatGPT row, including instructions and native settings, then applies local shared settings and discovered capabilities.
 
+Set `tool_mode` under `[providers.NAME.models."native/id"]` to select a model’s Codex tool interface. Use `[providers.NAME.defaults]` when the provider’s models generally use the same interface. The setting applies only to the Codex catalog. Precedence runs from the per-model setting to the native Codex source value, the provider default, and finally the inherited Codex value. Codex recognizes `direct`, `code_mode`, and `code_mode_only`. [Codex tool modes](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/protocol/src/openai_models.rs#L369-L375)
+
 Identity rewriting replaces the first `GPT-…` token in inherited `base_instructions` and `model_messages.instructions_template` with the local display name or ID. Explicit local instruction fields in a Codex-format source are preserved. This is a targeted template rewrite, not a rewrite of every donor reference in arbitrary metadata.
 
 | Discovery or setting | Codex projection |

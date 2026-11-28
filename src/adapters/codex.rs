@@ -92,6 +92,29 @@ pub(super) fn apply_context_window(
     }
 }
 
+/// A native Codex row takes precedence over provider defaults. For a projected
+/// row the existing mode belongs to the donor, so local defaults take precedence.
+pub(crate) fn apply_configured_tool_mode(
+    row: &mut Value,
+    provider: &crate::config::Provider,
+    id: &str,
+    source: super::CatalogFormat,
+) {
+    const TOOL_MODE: &str = "tool_mode";
+    let model_mode = provider
+        .models
+        .get(id)
+        .and_then(|model| model.codex_tool_mode.as_ref());
+    let default_mode = provider
+        .defaults
+        .codex_tool_mode
+        .as_ref()
+        .filter(|_| source != super::CatalogFormat::Codex || row.get(TOOL_MODE).is_none());
+    if let Some(mode) = model_mode.or(default_mode) {
+        row[TOOL_MODE] = Value::String(mode.clone());
+    }
+}
+
 pub(super) fn apply_projection_metadata(
     result: &mut Value,
     has_base: bool,
