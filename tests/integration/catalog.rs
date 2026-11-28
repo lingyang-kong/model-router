@@ -918,6 +918,14 @@ async fn native_catalog_envelopes_and_manual_fields_are_preserved() {
 #[tokio::test]
 async fn client_adapters_and_catalog_formats_are_isolated_on_the_same_endpoint() {
     let fixture = Fixture::new().await;
+    let instructions = "You are Codex, an agent based on GPT-6.\n\
+        - Batch independent searches and reads in one functions.exec using await Promise.allSettled([...]); inspect every result. Keep dependencies, edits, approvals, waits, and adaptive follow-ups sequential. Avoid unnecessary output.\n\
+        - When calling `functions.exec`, parallelize independent tool calls by awaiting Promises. Dependent operations, approvals, mutations, or operations that may not parallelize cleanly, can be sequential.\n\
+        {{ personality }}\n";
+    let adapted_instructions = "You are Codex, an agent based on GPT-6.\n\
+        - Batch independent searches and reads. Inspect every result. Keep dependencies, edits, approvals, waits, and adaptive follow-ups sequential. Avoid unnecessary output.\n\
+        - Parallelize independent tool calls. Dependent operations, approvals, mutations, or operations that may not parallelize cleanly, can be sequential.\n\
+        {{ personality }}\n";
     let mut providers = json!({"live":{
         "base_url":fixture._live_server.url,"auth":"none","catalog":{"path":"/models","format":"codex"}
     }});
@@ -927,12 +935,13 @@ async fn client_adapters_and_catalog_formats_are_isolated_on_the_same_endpoint()
         ("anthropic", "data", "id"),
     ] {
         let file = format!("{format}.json");
+        let mut manual = json!({(id_key):format!("{format}/manual"),"display_name":"Manual"});
+        if format == "codex" {
+            manual["base_instructions"] = json!(instructions);
+        }
         std::fs::write(
             fixture.root.path().join(&file),
-            json!({(key):[{
-                (id_key):format!("{format}/manual"),"display_name":"Manual"
-            }]})
-            .to_string(),
+            json!({(key):[manual]}).to_string(),
         )
         .unwrap();
         let mut provider = json!({"base_url":fixture._manual_server.url,"auth":"none",
@@ -970,10 +979,10 @@ async fn client_adapters_and_catalog_formats_are_isolated_on_the_same_endpoint()
             _ => ("openai", "data", "id"),
         };
         let live_id = format!("live/{client}");
-        let live = json!({"slug":live_id,"multi_agent_version":"v2"});
+        let live = json!({"slug":live_id,"multi_agent_version":"v2","tool_mode":"code_mode_only",
+            "model_messages":{"instructions_template":instructions}});
         let donor = json!({"slug":"gpt-6-luna", "display_name":"GPT-6 Luna", "tool_mode":"code_mode_only",
-            "model_messages":{"instructions_template":
-                "You are Codex, an agent based on GPT-6.\nTest instructions."}});
+            "model_messages":{"instructions_template":instructions}});
         *fixture.live.models.lock().unwrap() = vec![live.clone(), donor.clone()];
         let mut request = fixture.client.get(gateway.url.clone() + "/models");
         match client {
@@ -993,6 +1002,12 @@ async fn client_adapters_and_catalog_formats_are_isolated_on_the_same_endpoint()
         }
         if format == "codex" {
             assert!(models.contains(&live));
+            let native = models
+                .iter()
+                .find(|model| model["slug"] == "codex/manual")
+                .unwrap();
+            assert!(native.get("tool_mode").is_none());
+            assert_eq!(native["base_instructions"], adapted_instructions);
             for (converted, mode) in [
                 ("openai/manual", "direct"),
                 ("anthropic/manual", "code_mode"),
@@ -1003,11 +1018,9 @@ async fn client_adapters_and_catalog_formats_are_isolated_on_the_same_endpoint()
                     .unwrap();
                 assert_eq!(model["tool_mode"], mode);
                 assert_eq!(model["multi_agent_version"], Value::Null);
-                assert!(
-                    model["model_messages"]["instructions_template"]
-                        .as_str()
-                        .unwrap()
-                        .contains("based on Manual, not GPT")
+                assert_eq!(
+                    model["model_messages"]["instructions_template"],
+                    adapted_instructions.replacen("GPT-6", "Manual, not GPT", 1)
                 );
             }
         } else {
