@@ -68,6 +68,7 @@ impl Capabilities {
 pub(crate) struct Discovery {
     pub capabilities: Capabilities,
     pub models: BTreeMap<String, Capabilities>,
+    pub context_limits: BTreeMap<String, u64>,
     /// OpenAPI paths that explicitly declare a GET and look like tool inventory endpoints.
     pub tools_paths: Vec<String>,
 }
@@ -79,6 +80,12 @@ impl Discovery {
         self.capabilities.merge(newer.capabilities);
         for (id, capabilities) in newer.models {
             self.models.entry(id).or_default().merge(capabilities);
+        }
+        for (id, limit) in newer.context_limits {
+            self.context_limits
+                .entry(id)
+                .and_modify(|old| *old = (*old).min(limit))
+                .or_insert(limit);
         }
         for path in newer.tools_paths {
             if !self.tools_paths.contains(&path) {
@@ -101,6 +108,17 @@ impl Discovery {
 pub(crate) fn parse(document: &Value) -> Discovery {
     let mut found = Discovery::default();
     parse_tool_inventory(document, &mut found.capabilities);
+    if let Some(id) = document
+        .get("model_path")
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+        && let Some(limit) = document
+            .get("max_req_input_len")
+            .and_then(Value::as_u64)
+            .filter(|limit| *limit > 0)
+    {
+        found.context_limits.insert(id.to_owned(), limit);
+    }
     let Some(root) = document.as_object() else {
         return found;
     };
@@ -737,6 +755,22 @@ mod tests {
         caps.merge(Capabilities::default());
         assert_eq!(caps.tool_search, Some(false));
         assert_eq!(caps.images, Some(true));
+    }
+
+    #[test]
+    fn runtime_context_limit_requires_a_model_path_and_positive_integer() {
+        let found = parse(&json!({"model_path":"vendor/model","max_req_input_len":5000}));
+        assert_eq!(found.context_limits.get("vendor/model"), Some(&5000));
+        for document in [
+            json!({"model_path":"","max_req_input_len":5000}),
+            json!({"model_path":"vendor/model","max_req_input_len":0}),
+            json!({"model_path":"vendor/model","max_req_input_len":-1}),
+            json!({"model_path":"vendor/model","max_req_input_len":1.5}),
+            json!({"model_path":"vendor/model","max_req_input_len":"5000"}),
+            json!({"max_req_input_len":5000}),
+        ] {
+            assert!(parse(&document).context_limits.is_empty());
+        }
     }
 
     #[test]

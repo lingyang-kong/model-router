@@ -33,6 +33,8 @@ pub(crate) struct ModelEntry {
     pub format: CatalogFormat,
     /// Source-format metadata after local settings, before output projection.
     pub metadata: Value,
+    /// Positive limit from the source before settings are overlaid.
+    pub catalog_limit: Option<u64>,
     /// Unlisted IDs remain routable, including retired or unavailable models.
     pub listed: bool,
 }
@@ -122,6 +124,18 @@ pub(crate) fn overlay(target: &mut Value, fields: Cow<'_, Map<String, Value>>) {
     }
 }
 
+fn context_limit(model: &Value, format: CatalogFormat) -> Option<u64> {
+    let fields: &[&str] = match format {
+        CatalogFormat::Openai => &[field::MAX_MODEL_LEN, field::MAX_CONTEXT_WINDOW],
+        CatalogFormat::Codex => &[field::CONTEXT_WINDOW, field::MAX_CONTEXT_WINDOW],
+        CatalogFormat::Anthropic => &[field::MAX_INPUT_TOKENS, field::MAX_CONTEXT_WINDOW],
+    };
+    fields
+        .iter()
+        .filter_map(|key| model.get(*key).and_then(Value::as_u64).filter(|n| *n > 0))
+        .min()
+}
+
 fn resolve_metadata(provider: &Provider, model: &Value, format: CatalogFormat) -> Result<Value> {
     let id = format.model_id(model)?;
     let mut resolved = Value::Object(format.settings(&provider.defaults.metadata));
@@ -176,6 +190,7 @@ fn load_manual_models(config: &mut Config) -> anyhow::Result<ModelRegistry> {
                     provider: Arc::clone(provider),
                     format: settings.format,
                     metadata,
+                    catalog_limit: context_limit(model, settings.format),
                     listed: true,
                 },
             );
@@ -190,6 +205,7 @@ struct CatalogSnapshot {
     document: Value,
     headers: HeaderMap,
     discovery: Discovery,
+    catalog_limits: std::collections::BTreeMap<String, u64>,
 }
 
 enum CatalogReply {
@@ -239,6 +255,15 @@ impl RouterState {
                 document,
                 headers: HeaderMap::new(),
                 discovery,
+                catalog_limits: self
+                    .catalog
+                    .read()
+                    .await
+                    .models
+                    .iter()
+                    .filter(|(_, entry)| Arc::ptr_eq(&entry.provider, provider))
+                    .filter_map(|(id, entry)| entry.catalog_limit.map(|limit| (id.clone(), limit)))
+                    .collect(),
             })));
         }
 
@@ -305,7 +330,11 @@ impl RouterState {
         };
         let mut document = serde_json::from_slice(&bytes).map_err(Error::bad_gateway)?;
         validate_complete_catalog(&document)?;
+        let mut catalog_limits = std::collections::BTreeMap::new();
         for model in format.models(&mut document)? {
+            if let Some(limit) = context_limit(model, format) {
+                catalog_limits.insert(format.model_id(model)?.to_owned(), limit);
+            }
             *model = resolve_metadata(provider, model, format)?;
         }
         let initial = capabilities::parse(&document);
@@ -324,6 +353,7 @@ impl RouterState {
             document,
             headers: parts.headers,
             discovery,
+            catalog_limits,
         })))
     }
 
@@ -394,6 +424,7 @@ impl RouterState {
                     provider: Arc::clone(provider),
                     format: snapshot.format,
                     metadata,
+                    catalog_limit: snapshot.catalog_limits.get(&id).copied(),
                     listed: true,
                 };
                 donors.insert((Arc::as_ptr(provider) as usize, id.clone()), entry.clone());
@@ -572,6 +603,31 @@ impl RouterState {
                             )?;
                         }
                     }
+                }
+                if let Some(row) = &mut projected
+                    && let Some(runtime) = snapshot.discovery.context_limits.get(id)
+                {
+                    let limit = [
+                        Some(*runtime),
+                        entry.catalog_limit,
+                        context_limit(&entry.metadata, entry.format),
+                    ]
+                    .into_iter()
+                    .flatten()
+                    .min()
+                    .expect("runtime limit");
+                    let key = match output {
+                        CatalogFormat::Codex => field::MAX_CONTEXT_WINDOW,
+                        CatalogFormat::Openai => field::MAX_MODEL_LEN,
+                        CatalogFormat::Anthropic => field::MAX_INPUT_TOKENS,
+                    };
+                    let object = row.as_object_mut().expect("projected model object");
+                    if output == CatalogFormat::Codex {
+                        object.remove(field::CONTEXT_WINDOW);
+                    } else if object.contains_key(field::MAX_CONTEXT_WINDOW) {
+                        object.insert(field::MAX_CONTEXT_WINDOW.into(), Value::from(limit));
+                    }
+                    object.insert(key.into(), Value::from(limit));
                 }
                 if hidden {
                     return Ok(None);
