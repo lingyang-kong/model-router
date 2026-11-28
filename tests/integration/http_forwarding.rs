@@ -4,7 +4,7 @@ use std::{
     time::Duration,
 };
 
-use async_compression::tokio::bufread::GzipEncoder;
+use async_compression::tokio::bufread::{GzipEncoder, ZstdEncoder};
 use axum::{
     Json, Router,
     body::{Body, Bytes, to_bytes},
@@ -372,6 +372,90 @@ async fn request_bodies_and_checksums_survive_forward_and_model_routes() {
         assert_eq!(observed["body"], String::from_utf8_lossy(input).as_ref());
         assert_eq!(observed["checksum"], "verified", "{path}");
     }
+}
+
+#[tokio::test]
+async fn request_decompression_uses_the_destination_providers_setting() {
+    async fn inspect(request: Request) -> Json<Value> {
+        let (parts, body) = request.into_parts();
+        let body = body.collect().await.unwrap();
+        Json(json!({
+            "encoding": parts.headers.get("content-encoding").map(|value| value.to_str().unwrap()),
+            "length": parts.headers["content-length"].to_str().unwrap(),
+            "has_digest": parts.headers.contains_key("content-digest"),
+            "body": body.to_bytes().to_vec(),
+        }))
+    }
+    let upstream = serve(Router::new().fallback(inspect)).await;
+    let config = parse_config(
+        &json!({
+            "clients": {"codex": {"provider": "default"}, "openai": {"provider": "default"}},
+            "providers": {
+                "default": {"base_url": upstream.url, "auth": "none"},
+                "plain": {
+                    "base_url": upstream.url,
+                    "auth": "none",
+                    "decompress_requests": true,
+                    "models": {"local": {}},
+                },
+            },
+            "routes": [
+                {"path": "/responses", "action": "model"},
+                {"path": "/forward", "action": "forward", "provider": "plain"},
+            ],
+        })
+        .to_string(),
+        Path::new("."),
+    )
+    .unwrap();
+    let gateway = serve(router(config).unwrap()).await;
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+
+    for (path, originator, model, decoded) in [
+        ("/responses", "codex_cli_rs", "local", true),
+        ("/responses", "codex_cli_rs", "remote", false),
+        ("/responses", "other", "local", true),
+        ("/forward", "codex_cli_rs", "local", true),
+    ] {
+        let input = format!(r#"{{ "model": "{model}", "input": "ASCII" }}"#);
+        let mut compressed = Vec::new();
+        ZstdEncoder::new(BufReader::new(Cursor::new(input.as_bytes())))
+            .read_to_end(&mut compressed)
+            .await
+            .unwrap();
+        let observed: Value = client
+            .post(format!("{}{path}", gateway.url))
+            .header("originator", originator)
+            .header("content-encoding", "zstd")
+            .header("content-digest", "sha-256=:AA==:")
+            .body(compressed.clone())
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let (bytes, encoding) = if decoded {
+            (input.into_bytes(), Value::Null)
+        } else {
+            (compressed, json!("zstd"))
+        };
+        assert_eq!(observed["encoding"], encoding);
+        assert_eq!(observed["length"], bytes.len().to_string());
+        assert_eq!(observed["has_digest"], !decoded);
+        assert_eq!(observed["body"], json!(bytes));
+    }
+
+    let malformed = client
+        .post(format!("{}/forward", gateway.url))
+        .header("content-encoding", "zstd")
+        .body("invalid zstd frame")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
 }
 
 #[tokio::test]

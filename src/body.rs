@@ -114,8 +114,21 @@ impl BufferedRequest {
         Ok((Some(resolved.into_owned()), Some(rewritten)))
     }
 
-    pub(crate) fn into_body(self) -> reqwest::Body {
-        buffered_body(self.original, self.trailers)
+    pub(crate) fn into_forward_body(
+        self,
+        rewritten: Option<Vec<u8>>,
+        decompress: bool,
+        headers: &mut HeaderMap,
+    ) -> reqwest::Body {
+        let replacement = if decompress {
+            rewritten.or(self.decoded)
+        } else {
+            rewritten
+        };
+        match replacement {
+            Some(bytes) => rewritten_body(bytes, headers),
+            None => buffered_body(self.original, self.trailers),
+        }
     }
 }
 
@@ -269,7 +282,7 @@ mod tests {
         let overrides = toml::from_str("'vendor/*' = ''").unwrap();
         let (model, rewritten) = buffered.resolve_model(&overrides).unwrap();
         assert!(rewritten.is_none());
-        let mut forwarded = buffered.into_body();
+        let mut forwarded = buffered.into_forward_body(None, false, &mut HeaderMap::new());
         assert_eq!(model.as_deref(), Some("vendor/雪"));
         assert_eq!(forwarded.size_hint().exact(), None);
         assert_eq!(
