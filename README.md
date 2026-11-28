@@ -184,7 +184,9 @@ Discovery refines catalog metadata; it does not translate inference requests or 
 
 ## Transport
 
-HTTP model routing buffers requests to read `model`. Forward routes stream requests; inference responses stream except for Codex JSON responses that require inspection. Unchanged traffic preserves payload bytes and trailers. The router adds no payload or concurrency cap.
+HTTP model routing buffers requests to read `model`. Forward routes stream requests by default. Inference responses stream except for Codex JSON responses that require inspection. Unchanged traffic preserves payload bytes and trailers. The router adds no payload or concurrency cap.
+
+Set `decompress_requests = true` under `[providers.NAME]` to send that provider uncompressed HTTP request bodies on `model` and `forward` routes. The selected destination provider controls this setting, which defaults to `false`. Clients can continue sending compressed requests. The router buffers and decodes the body according to `Content-Encoding` and drops the encoding and stale body metadata before forwarding. Unreadable or unsupported encodings return HTTP 400.
 
 Merged catalogs use gzip when accepted, otherwise uncompressed JSON. Encoding exclusions and explicit identity preferences are respected; rejecting both supported encodings returns 406. Merged responses discard stale lengths, integrity fields, and cache validators, and vary on `Accept-Encoding`, `Originator`, and `Anthropic-Version`.
 

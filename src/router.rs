@@ -13,7 +13,7 @@ use crate::protocol::{header, token};
 use crate::{
     Config,
     adapters::{CatalogFormat, Client, ClientKind},
-    body::{BufferedRequest, rewritten_body, stream_body},
+    body::{BufferedRequest, stream_body},
     catalog::CatalogState,
     config::{Provider, RouteAction, header_has_token, is_loopback_url, sanitize_headers},
     error::{Error, Result},
@@ -157,7 +157,17 @@ async fn forward_http(
                 .transpose()?
                 .or(origin)
                 .expect("forward route has a provider");
-            (Arc::clone(provider), stream_body(body))
+            let body = if provider.decompress_requests
+                && parts.headers.contains_key(header::CONTENT_ENCODING)
+            {
+                provider.validate_credential_scope(origin)?;
+                BufferedRequest::collect(body, &parts.headers)
+                    .await?
+                    .into_forward_body(None, true, &mut parts.headers)
+            } else {
+                stream_body(body)
+            };
+            (Arc::clone(provider), body)
         }
         RouteAction::Model { .. } if adapter.is_some() => {
             return adapter
@@ -169,10 +179,11 @@ async fn forward_http(
             let buffered = BufferedRequest::collect(body, &parts.headers).await?;
             let (model, rewritten) = buffered.resolve_model(&state.config.model_overrides)?;
             let provider = state.resolve_provider(model.as_deref(), origin).await?;
-            let body = match rewritten {
-                Some(bytes) => rewritten_body(bytes, &mut parts.headers),
-                None => buffered.into_body(),
-            };
+            let body = buffered.into_forward_body(
+                rewritten,
+                provider.decompress_requests,
+                &mut parts.headers,
+            );
             (provider, body)
         }
     };

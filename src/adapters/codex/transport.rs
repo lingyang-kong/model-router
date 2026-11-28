@@ -11,7 +11,7 @@ use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 
 use crate::protocol::item_type;
 use crate::{
-    body::{BufferedRequest, rewritten_body},
+    body::BufferedRequest,
     config::Provider,
     error::{Error, Result},
     router::RouterState,
@@ -64,11 +64,11 @@ pub(crate) async fn forward(
             });
         }
     };
-    let body = if let Some(bytes) = rewritten.or(overridden) {
-        rewritten_body(bytes, &mut parts.headers)
-    } else {
-        buffered.into_body()
-    };
+    let body = buffered.into_forward_body(
+        rewritten.or(overridden),
+        provider.decompress_requests,
+        &mut parts.headers,
+    );
     let (client, request) = state.prepare_request(&provider, origin, &parts, body)?;
     let upstream = client.execute(request).await.map_err(Error::bad_gateway)?;
     if parts.method == Method::HEAD {

@@ -10,6 +10,7 @@ auth = "passthrough"
 [providers.sglang]
 base_url = "http://localhost:30000/v1"
 auth = "none"
+decompress_requests = true
 catalog = { path = "/models", format = "openai" }
 discovery_urls = [
   "http://localhost:30000/model_info",

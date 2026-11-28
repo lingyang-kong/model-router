@@ -63,6 +63,8 @@ pub(crate) struct Provider {
     pub is_loopback: bool,
     #[serde(flatten)]
     auth: AuthMode,
+    #[serde(default)]
+    pub decompress_requests: bool,
     pub catalog: Option<CatalogSource>,
     #[serde(default)]
     pub discovery_urls: Vec<Url>,
@@ -443,6 +445,9 @@ impl Provider {
                     Error::service_unavailable("Invalid provider header credentials")
                 })?,
             );
+        }
+        if self.decompress_requests {
+            headers.remove(header::CONTENT_ENCODING);
         }
         Ok(headers)
     }
