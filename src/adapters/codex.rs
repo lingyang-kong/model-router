@@ -45,6 +45,7 @@ const ROUTING_HINT_HEADER: HeaderName = HeaderName::from_static("x-codex-routing
 const FULL_HISTORY_REQUIRED: &str = "Synthetic compaction requires the complete input history";
 const SSE_DATA_PREFIX: &[u8] = b"data: ";
 const GPT_IDENTITY_PREFIX: &str = "GPT-";
+const TOOL_MODE: &str = "tool_mode";
 const REASONING_SUMMARIES: &[&str] = &[value::AUTO, "concise", "detailed", value::NONE];
 const VERBOSITIES: &[&str] = &["low", "medium", "high"];
 
@@ -100,7 +101,6 @@ pub(crate) fn apply_configured_tool_mode(
     id: &str,
     source: super::CatalogFormat,
 ) {
-    const TOOL_MODE: &str = "tool_mode";
     let model_mode = provider
         .models
         .get(id)
@@ -112,6 +112,42 @@ pub(crate) fn apply_configured_tool_mode(
         .filter(|_| source != super::CatalogFormat::Codex || row.get(TOOL_MODE).is_none());
     if let Some(mode) = model_mode.or(default_mode) {
         row[TOOL_MODE] = Value::String(mode.clone());
+    }
+}
+
+pub(crate) fn adapt_tool_instructions(row: &mut Value) {
+    // Code mode can fall back to direct tools, and an omitted mode uses client settings.
+    if row.get(TOOL_MODE).and_then(Value::as_str) == Some("code_mode_only") {
+        return;
+    }
+
+    const CODE_MODE_BATCHING: &str = "- Batch independent searches and reads in one functions.exec using await Promise.allSettled([...]); inspect every result.";
+    const CODE_MODE_PARALLELISM: &str =
+        "- When calling `functions.exec`, parallelize independent tool calls by awaiting Promises.";
+    const TOOL_NEUTRAL_BATCHING: &str =
+        "- Batch independent searches and reads. Inspect every result.";
+    const TOOL_NEUTRAL_PARALLELISM: &str = "- Parallelize independent tool calls.";
+
+    for path in [pointer::BASE_INSTRUCTIONS, pointer::INSTRUCTIONS_TEMPLATE] {
+        let Some(Value::String(text)) = row.pointer_mut(path) else {
+            continue;
+        };
+        if !text.contains("functions.exec") {
+            continue;
+        }
+        let mut instructions = String::with_capacity(text.len());
+        for line in text.split_inclusive('\n') {
+            if let Some(rest) = line.strip_prefix(CODE_MODE_BATCHING) {
+                instructions.push_str(TOOL_NEUTRAL_BATCHING);
+                instructions.push_str(rest);
+            } else if let Some(rest) = line.strip_prefix(CODE_MODE_PARALLELISM) {
+                instructions.push_str(TOOL_NEUTRAL_PARALLELISM);
+                instructions.push_str(rest);
+            } else {
+                instructions.push_str(line);
+            }
+        }
+        *text = instructions;
     }
 }
 

@@ -15,7 +15,7 @@ use tokio_util::io::StreamReader;
 use crate::protocol::{encoding, field, header, item_type, media_type, role};
 use crate::{
     Config,
-    adapters::{CatalogFormat, apply_configured_tool_mode},
+    adapters::{CatalogFormat, adapt_tool_instructions, apply_configured_tool_mode},
     capabilities::{self, Discovery},
     compression::{accepts_gzip, decode_body, encode_body},
     config::{ModelReference, Provider, RouteAction, header_has_token, remove_body_headers},
@@ -633,10 +633,12 @@ impl RouterState {
                     return Ok(None);
                 }
                 if output == CatalogFormat::Codex
-                    && entry.format != output
                     && let Some(row) = &mut projected
                 {
-                    apply_configured_tool_mode(row, &entry.provider, id, entry.format);
+                    if entry.format != output {
+                        apply_configured_tool_mode(row, &entry.provider, id, entry.format);
+                    }
+                    adapt_tool_instructions(row);
                 }
                 Ok(projected)
             }

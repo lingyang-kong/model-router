@@ -88,6 +88,7 @@ pub(crate) mod token {
 }
 
 pub(crate) mod pointer {
+    pub const BASE_INSTRUCTIONS: &str = "/base_instructions";
     pub const ERROR_CODE: &str = "/error/code";
     pub const ERROR_MESSAGE: &str = "/error/message";
     pub const INSTRUCTIONS_TEMPLATE: &str = "/model_messages/instructions_template";
