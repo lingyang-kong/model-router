@@ -65,6 +65,8 @@ pub(crate) struct Provider {
     auth: AuthMode,
     #[serde(default)]
     pub decompress_requests: bool,
+    #[serde(default)]
+    pub drop_input_item_types: Vec<String>,
     pub catalog: Option<CatalogSource>,
     #[serde(default)]
     pub discovery_urls: Vec<Url>,

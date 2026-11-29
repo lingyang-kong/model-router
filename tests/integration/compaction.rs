@@ -98,6 +98,9 @@ async fn endpoint(State(state): State<Upstream>, request: Request) -> Response {
         if mode == "native-text-agent" && has_agent_message(&value) {
             return (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"Unsupported Responses API input item type: 'agent_message'"}}))).into_response();
         }
+        if mode == "custom" && value["input"][0]["type"] == "additional_tools" {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"Unsupported Responses API input item type: 'additional_tools' None"}}))).into_response();
+        }
         return match mode.as_str() {
             "custom" => (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"Unsupported Responses API input item type: 'compaction_trigger'"}}))).into_response(),
             "unknown" => (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"Invalid input item"}}))).into_response(),
@@ -193,15 +196,15 @@ struct Fixture {
     pub client: reqwest::Client,
 }
 async fn fixture(mode: &str, probe_mode: &str) -> Fixture {
-    fixture_with_headers(
+    fixture_with_provider(
         mode,
         probe_mode,
-        json!({"x-provider-secret":"local-secret"}),
+        json!({"http_headers":{"x-provider-secret":"local-secret"}}),
     )
     .await
 }
 
-async fn fixture_with_headers(mode: &str, probe_mode: &str, headers: Value) -> Fixture {
+async fn fixture_with_provider(mode: &str, probe_mode: &str, mut provider: Value) -> Fixture {
     let upstream = Upstream {
         seen: Arc::new(Mutex::new(Vec::new())),
         calls: Arc::new(AtomicUsize::new(0)),
@@ -218,7 +221,9 @@ async fn fixture_with_headers(mode: &str, probe_mode: &str, headers: Value) -> F
     )
     .await;
     let root = tempfile::tempdir().unwrap();
-    let config = parse_config(&json!({"clients":{"codex":{"provider":"api"},"openai":{"provider":"api"},"anthropic":{"provider":"api"}},"providers":{"api":{"base_url":backend.url,"auth":"none","http_headers":headers}},"routes":[{"action":"model"}]}).to_string(),root.path()).unwrap();
+    provider["base_url"] = json!(backend.url);
+    provider["auth"] = json!("none");
+    let config = parse_config(&json!({"clients":{"codex":{"provider":"api"},"openai":{"provider":"api"},"anthropic":{"provider":"api"}},"providers":{"api":provider},"routes":[{"action":"model"}]}).to_string(),root.path()).unwrap();
     let server = serve(router(config).unwrap()).await;
     Fixture {
         server,
@@ -344,10 +349,10 @@ async fn text_trigger_summarizes_on_same_provider_and_streams_one_checkpoint_eve
 
 #[tokio::test]
 async fn provider_configured_idempotency_key_is_removed_from_internal_requests() {
-    let f = fixture_with_headers(
+    let f = fixture_with_provider(
         "ok",
         "custom",
-        json!({"idempotency-key":"provider-static","x-provider-secret":"local-secret"}),
+        json!({"http_headers":{"idempotency-key":"provider-static","x-provider-secret":"local-secret"}}),
     )
     .await;
     let response = f
@@ -457,6 +462,146 @@ async fn native_trigger_and_ordinary_native_request_are_forwarded_unchanged() {
         seen.iter().find(|capture| !is_probe(capture)).unwrap().body,
         raw
     );
+}
+
+#[tokio::test]
+async fn filters_incompatible_replay_for_http_websocket_and_synthetic_compaction() {
+    let f = fixture_with_provider(
+        "ok",
+        "custom",
+        json!({"drop_input_item_types":["provider_call"]}),
+    )
+    .await;
+    let mut body = request(
+        json!([
+            {"type":"additional_tools","role":"developer","tools":[{"name":"parent-only"}]},
+            {"type":"provider_call","call_id":"old-call","role":{"provider":"custom"}},
+            {"type":"function_call_output","call_id":"old-call","output":"old result"},
+            {"type":"message","role":"user","content":"provider_call"}
+        ]),
+        false,
+    );
+    let expected_input = body["input"].as_array().unwrap()[3..].to_vec();
+    let response = f
+        .client
+        .post(format!("{}/responses", f.server.url))
+        .header("originator", "codex_cli_rs")
+        .body(
+            body.to_string()
+                .replace("provider_call", r"provider\u005fcall"),
+        )
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let mut handshake = format!("{}/responses", f.server.url.replace("http:", "ws:"))
+        .into_client_request()
+        .unwrap();
+    handshake
+        .headers_mut()
+        .insert("originator", "codex_cli_rs".parse().unwrap());
+    let (mut socket, _) = connect_async(handshake).await.unwrap();
+    socket
+        .send(tungstenite::Message::Text(body.to_string().into()))
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(2), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    body["input"].as_array_mut().unwrap().push(trigger());
+    let response = f
+        .client
+        .post(format!("{}/responses", f.server.url))
+        .header("originator", "codex_cli_rs")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let seen = f.upstream.seen.lock().unwrap();
+    let forwarded = summary_requests(&seen);
+    assert_eq!(forwarded.len(), 3);
+    for request in &forwarded[..2] {
+        assert_eq!(request["input"], json!(expected_input));
+        assert_eq!(request["tools"], body["tools"]);
+    }
+    let summary_input = forwarded[2]["input"].as_array().unwrap();
+    assert_eq!(&summary_input[..summary_input.len() - 1], expected_input);
+}
+
+#[tokio::test]
+async fn lite_only_input_uses_configured_capability_without_probing() {
+    let message = json!({"type":"message","role":"user","content":"child task"});
+    let body = json!({"input":[
+            {"type":"additional_tools","role":"developer","tools":[]},
+            message
+    ]});
+    for capabilities in [json!({}), json!({"responses_lite":false})] {
+        let f = fixture_with_provider("ok", "custom", json!({"capabilities":capabilities})).await;
+        let response = f
+            .client
+            .post(format!("{}/responses", f.server.url))
+            .header("originator", "codex_cli_rs")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let expected = if capabilities["responses_lite"] == false {
+            json!({"input":[message]})
+        } else {
+            body.clone()
+        };
+        assert_eq!(response.json::<Value>().await.unwrap(), expected);
+        assert_eq!(f.upstream.seen.lock().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn configured_filter_applies_to_responses_without_a_codex_originator() {
+    let f = fixture_with_provider(
+        "ok",
+        "unknown",
+        json!({"drop_input_item_types":["provider_call"]}),
+    )
+    .await;
+    let input = json!([{"type":"provider_call","call_id":"old"},
+        {"type":"function_call_output","call_id":"old","output":"done"},
+        {"type":"message","role":"user","content":"continue"}]);
+    let response = f
+        .client
+        .post(format!("{}/v1/responses", f.server.url))
+        .json(&json!({"input":input}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.json::<Value>().await.unwrap(),
+        json!({"input":[input[2]]})
+    );
+    assert_eq!(f.upstream.seen.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn mixed_tool_declarations_survive_an_inconclusive_probe() {
+    let f = fixture("ok", "unknown").await;
+    let body =
+        r#"{ "tools":[], "input":[{"type":"additional_tools","role":"developer","tools":[]}] }"#;
+    let response = f
+        .client
+        .post(format!("{}/responses", f.server.url))
+        .header("originator", "codex_cli_rs")
+        .body(body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.bytes().await.unwrap(), body.as_bytes());
+    let seen = f.upstream.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    assert!(is_probe(&seen[0]));
 }
 
 #[tokio::test]

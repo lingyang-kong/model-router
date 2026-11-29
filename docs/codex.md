@@ -60,6 +60,7 @@ Some compatibility decisions use a POST to the selected provider's Responses end
 | Tested input item | When tested | Effect of explicit rejection |
 | --- | --- | --- |
 | `additional_tools` | Catalog projection enables Responses Lite and its capability is unknown. | Disable Lite in the projected row. |
+| `additional_tools` | An inference request has both a top-level `tools` array and a developer `additional_tools` item, and Lite support is unknown. | Omit the Lite declarations. |
 | `tool_search_output` | Catalog projection enables tool search and its capability is unknown. | Disable search support in the projected row. |
 | `configuration_update` | A projected row inherits update support and the model's capability is unknown. | Clear the inherited catalog flag. |
 | `agent_message` | An inference request contains an actual item of that type without encrypted content. | Convert it to an ordinary user-message envelope. |
@@ -70,6 +71,12 @@ Each probe appends an invalid sentinel, uses `max_output_tokens: 1` and `store: 
 Catalog probes use `base_url + /responses`; request probes use the incoming path and effective model, omitting the model when HTTP leaves it to the provider. Mentions in text do not trigger request probes. A schema tool declaration does not prove acceptance of a separate input item. The current parser nevertheless treats a native inventory entry of type `tool_search` as a known positive capability, which skips that probe.
 
 Codex uses `supports_reasoning_effort_updates` on the selected model when creating new updates and replaying saved ones. For a model without support, Codex uses request-level `reasoning.effort` and filters updates from the outgoing request. Saved history retains the updates, so Codex can replay them after switching back to a supported model. [Codex request builder](https://github.com/openai/codex/blob/rust-v0.172.0/codex-rs/core/src/client.rs#L1182-L1209)
+
+## Replayed input compatibility
+
+The router filters replayed input on Codex model routes, including compaction. Set `responses_lite = false` to omit `additional_tools` without probing, even when it is the only tool declaration. Set `reasoning_effort_updates = false` to omit `configuration_update` items.
+
+For other item types, use the [provider input filter](../README.md#transport). The Codex compaction adapter handles triggers and router checkpoints itself.
 
 ## Multi-agent v2 compatibility
 
