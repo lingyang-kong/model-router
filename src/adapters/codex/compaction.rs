@@ -455,6 +455,12 @@ fn hydrated_message(summary: &str) -> Result<Box<RawValue>> {
     serde_json::value::to_raw_value(&message).map_err(Error::bad_request)
 }
 
+pub(super) fn is_router_checkpoint(content: Option<&RawValue>) -> bool {
+    content
+        .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
+        .is_some_and(|text| text.starts_with(MARKER))
+}
+
 fn item_meta(raw: &RawValue) -> serde_json::Result<ItemMeta> {
     let fields: std::collections::HashMap<String, &RawValue> = serde_json::from_str(raw.get())?;
     let string = |name: &str| {

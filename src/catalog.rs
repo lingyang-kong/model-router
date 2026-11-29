@@ -12,7 +12,7 @@ use indexmap::IndexMap;
 use serde_json::{Map, Value};
 use tokio_util::io::StreamReader;
 
-use crate::protocol::{encoding, field, header, item_type, media_type, role};
+use crate::protocol::{encoding, field, header, item_type, media_type};
 use crate::{
     Config,
     adapters::{CatalogFormat, adapt_tool_instructions, apply_configured_tool_mode},
@@ -542,12 +542,7 @@ impl RouterState {
                         };
                         let lite = async {
                             if probe_responses_lite {
-                                probe(serde_json::json!({
-                                    "type":item_type::ADDITIONAL_TOOLS,
-                                    "role":role::DEVELOPER,
-                                    "tools":[],
-                                }))
-                                .await
+                                probe(crate::discovery::additional_tools_probe()).await
                             } else {
                                 None
                             }

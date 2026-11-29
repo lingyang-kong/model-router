@@ -184,6 +184,8 @@ Discovery refines catalog metadata; it does not translate inference requests or 
 
 ## Transport
 
+Set `drop_input_item_types = ["web_search_call"]` on a destination provider to omit specific Responses input item types on HTTP model routes and Codex WebSocket model routes. The filter matches exact types in the `input` array and also removes items sharing a dropped item's nonempty `call_id`. Use it for history the endpoint can safely omit.
+
 HTTP model routing buffers requests to read `model`. Forward routes stream requests by default. Inference responses stream except for Codex JSON responses that require inspection. Unchanged traffic preserves payload bytes and trailers. The router adds no payload or concurrency cap.
 
 Set `decompress_requests = true` under `[providers.NAME]` to send that provider uncompressed HTTP request bodies on `model` and `forward` routes. The selected destination provider controls this setting, which defaults to `false`. Clients can continue sending compressed requests. The router buffers and decodes the body according to `Content-Encoding` and drops the encoding and stale body metadata before forwarding. Unreadable or unsupported encodings return HTTP 400.

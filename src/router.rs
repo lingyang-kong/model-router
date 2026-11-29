@@ -179,6 +179,17 @@ async fn forward_http(
             let buffered = BufferedRequest::collect(body, &parts.headers).await?;
             let (model, rewritten) = buffered.resolve_model(&state.config.model_overrides)?;
             let provider = state.resolve_provider(model.as_deref(), origin).await?;
+            let path = parts.uri.path();
+            let rewritten = if parts.method == axum::http::Method::POST
+                && (path.ends_with(crate::protocol::endpoint::RESPONSES)
+                    || path.ends_with("/responses/compact"))
+            {
+                let bytes = rewritten.as_deref().unwrap_or_else(|| buffered.decoded());
+                crate::responses_input::filter_configured(bytes, &provider.drop_input_item_types)?
+                    .or(rewritten)
+            } else {
+                rewritten
+            };
             let body = buffered.into_forward_body(
                 rewritten,
                 provider.decompress_requests,

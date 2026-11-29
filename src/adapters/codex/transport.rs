@@ -17,7 +17,7 @@ use crate::{
     router::RouterState,
 };
 
-use super::{compaction, compaction_transport, multiagent, response, websocket};
+use super::{compaction, compaction_transport, history, multiagent, response, websocket};
 use crate::adapters::websocket::{WebSocketAction, WebSocketContext};
 
 enum RequestPlan {
@@ -165,6 +165,8 @@ async fn prepare_request(
     bytes: &[u8],
     model: Option<&str>,
 ) -> crate::error::Result<RequestPlan> {
+    let filtered = history::prepare(state, provider, origin, parts, bytes, model).await?;
+    let bytes = filtered.as_deref().unwrap_or(bytes);
     let mut prepared = compaction::prepare(bytes, compaction::Mode::Native, model)?;
     let mut mode = compaction::Mode::Native;
     if prepared.native_trigger
@@ -195,7 +197,7 @@ async fn prepare_request(
         let rewritten = prepare_multiagent(state, provider, origin, parts, bytes, model).await?;
         prepared.rewritten = rewritten.or(prepared.rewritten);
     }
-    Ok(RequestPlan::Forward(prepared.rewritten))
+    Ok(RequestPlan::Forward(prepared.rewritten.or(filtered)))
 }
 
 pub(super) async fn prepare_multiagent(

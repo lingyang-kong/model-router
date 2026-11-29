@@ -4,7 +4,7 @@ use axum::http::{HeaderMap, Method, StatusCode, request::Parts};
 use futures_util::future::join_all;
 use url::Url;
 
-use crate::protocol::{endpoint, field, header, item_type, media_type, pointer};
+use crate::protocol::{endpoint, field, header, item_type, media_type, pointer, role};
 use crate::{
     adapters::CatalogFormat,
     body::response_reader,
@@ -15,6 +15,14 @@ use crate::{
 };
 
 const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub(crate) fn additional_tools_probe() -> serde_json::Value {
+    serde_json::json!({
+        "type":item_type::ADDITIONAL_TOOLS,
+        "role":role::DEVELOPER,
+        "tools":[],
+    })
+}
 
 impl RouterState {
     /// Probe the provider's `/responses` endpoint during catalog projection.
@@ -80,12 +88,9 @@ impl RouterState {
             let message = document.pointer(pointer::ERROR_MESSAGE)?.as_str()?;
             let rejected = message.starts_with(&format!(
                 "Unsupported Responses API input item type: '{item_type}'"
-            )) || (item_type == item_type::CONFIGURATION_UPDATE
-                && matches!(
-                    message,
-                    "The 'configuration_update' item type is not supported with this model."
-                        | "Unknown input type: configuration_update"
-                ));
+            )) || message == format!("Unknown input type: {item_type}")
+                || message
+                    == format!("The '{item_type}' item type is not supported with this model.");
             rejected.then_some(false)
         })
         .await
