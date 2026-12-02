@@ -5,7 +5,6 @@ mod capabilities;
 mod catalog;
 mod compression;
 mod config;
-mod discovery;
 mod error;
 mod model_overrides;
 mod model_pattern;

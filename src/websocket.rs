@@ -130,15 +130,7 @@ pub(crate) async fn connect(
 }
 
 pub(crate) fn rejection_status(status: StatusCode) -> StatusCode {
-    if status.is_success()
-        || matches!(
-            status,
-            StatusCode::NOT_FOUND
-                | StatusCode::METHOD_NOT_ALLOWED
-                | StatusCode::UPGRADE_REQUIRED
-                | StatusCode::NOT_IMPLEMENTED
-        )
-    {
+    if status.is_success() {
         StatusCode::UPGRADE_REQUIRED
     } else {
         status

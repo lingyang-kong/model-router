@@ -67,9 +67,10 @@ impl Client {
     pub fn adapt_websocket_response(
         self,
         message: tokio_tungstenite::tungstenite::Message,
+        encrypted: bool,
     ) -> tokio_tungstenite::tungstenite::Message {
         match self {
-            Self::Codex => codex::adapt_websocket_response(message),
+            Self::Codex => codex::adapt_websocket_response(message, encrypted),
         }
     }
 

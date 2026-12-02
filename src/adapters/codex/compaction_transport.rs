@@ -6,7 +6,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, request::Parts},
     response::{IntoResponse, Response},
 };
-use futures_util::{FutureExt, TryStreamExt};
+use futures_util::{FutureExt, Stream, TryStreamExt};
 use serde_json::Value;
 use tokio_util::io::StreamReader;
 
@@ -38,23 +38,13 @@ pub(super) async fn summarize(
         .insert(header::ACCEPT, media_type::JSON.parse().unwrap());
     loop {
         let body = summary.body().map_err(IntoResponse::into_response)?;
-        let model = crate::body::request_model(&body).map_err(IntoResponse::into_response)?;
-        let body = prepare_multiagent(
-            &state,
-            &provider,
-            origin.as_ref(),
-            &parts,
-            &body,
-            model.as_deref(),
-        )
-        .await
-        .map_err(IntoResponse::into_response)?
-        .unwrap_or(body);
+        let body = prepare_multiagent(&provider, &body)
+            .map_err(IntoResponse::into_response)?
+            .unwrap_or(body);
         let (client, mut request) = state
             .prepare_request(&provider, origin.as_ref(), &parts, body.into())
             .map_err(IntoResponse::into_response)?;
-        // Internal summaries and trimmed retries have distinct payloads. Strip
-        // caller and provider-configured keys after all headers are applied.
+        // Internal summaries and retries use distinct payloads and cannot share an idempotency key.
         request.headers_mut().remove(header::IDEMPOTENCY_KEY);
         let response = client
             .execute(request)
@@ -70,7 +60,7 @@ pub(super) async fn summarize(
             if compaction::is_context_overflow(status.as_u16(), &bytes) && summary.trim_oldest() {
                 continue;
             }
-            return Err(Box::new(reply(status, headers, bytes)));
+            return Err(Box::new(summary_error(status, headers, bytes)));
         }
         return summary
             .finish(&bytes)
@@ -78,7 +68,7 @@ pub(super) async fn summarize(
     }
 }
 
-fn reply(status: StatusCode, mut headers: HeaderMap, bytes: Vec<u8>) -> Response {
+fn summary_error(status: StatusCode, mut headers: HeaderMap, bytes: Vec<u8>) -> Response {
     clean_rewritten_headers(&mut headers);
     let mut response = Response::new(Body::from(bytes));
     *response.status_mut() = status;
@@ -90,31 +80,39 @@ pub(super) fn sse(
     work: impl std::future::Future<Output = Result<Value, Box<Response>>> + Send + 'static,
 ) -> Response {
     // Returning the body immediately lets a dropped client cancel summary generation.
-    let stream = futures_util::stream::unfold(
-        (
-            Some(work.boxed()),
-            tokio::time::interval(HEARTBEAT_INTERVAL),
-        ),
-        |(mut work, mut heartbeat)| async move {
-            let pending = work.as_mut()?;
-            let bytes = tokio::select! {
-                result = pending => {
-                    work = None;
-                    match result {
-                        Ok(response) => encode_sse(compaction::events(&response, None)),
-                        Err(response) => encode_sse(vec![sse_failure_event(*response).await]),
-                    }
-                }
-                _ = heartbeat.tick() => Bytes::from_static(b": compacting\n\n"),
-            };
-            Some((Ok::<_, io::Error>(bytes), (work, heartbeat)))
-        },
-    );
+    let heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     Response::builder()
         .header(header::CONTENT_TYPE, media_type::EVENT_STREAM)
         .header(header::CACHE_CONTROL, "no-cache")
-        .body(Body::from_stream(stream))
+        .body(Body::from_stream(sse_chunks(work, heartbeat)))
         .unwrap()
+}
+
+fn sse_chunks(
+    work: impl std::future::Future<Output = Result<Value, Box<Response>>> + Send + 'static,
+    heartbeat: tokio::time::Interval,
+) -> impl Stream<Item = Result<Bytes, io::Error>> + Send {
+    // The error body may still be arriving after the upstream sends its status.
+    let terminal_event = async move {
+        match work.await {
+            Ok(response) => encode_sse(compaction::events(&response, None)),
+            Err(response) => encode_sse(vec![sse_failure_event(*response).await]),
+        }
+    };
+    futures_util::stream::unfold(
+        (Some(terminal_event.boxed()), heartbeat),
+        |(mut terminal_event, mut heartbeat)| async move {
+            let pending = terminal_event.as_mut()?;
+            let bytes = tokio::select! {
+                bytes = pending => {
+                    terminal_event = None;
+                    bytes
+                }
+                _ = heartbeat.tick() => Bytes::from_static(b": compacting\n\n"),
+            };
+            Some((Ok::<_, io::Error>(bytes), (terminal_event, heartbeat)))
+        },
+    )
 }
 
 fn encode_sse(events: Vec<Value>) -> Bytes {
@@ -188,7 +186,52 @@ pub(super) fn json(response: Value) -> Response {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::StreamExt;
     use serde_json::json;
+    use tokio::sync::oneshot;
+
+    #[tokio::test]
+    async fn sse_keeps_sending_heartbeats_while_reading_an_error_body() {
+        let (reading_body, mut body_started) = oneshot::channel();
+        let (release_body, body_ready) = oneshot::channel();
+        let body = Body::from_stream(futures_util::stream::once(async move {
+            reading_body.send(()).unwrap();
+            body_ready.await.unwrap();
+            Ok::<_, io::Error>(Bytes::from_static(b"upstream unavailable"))
+        }));
+        let response = (StatusCode::SERVICE_UNAVAILABLE, body).into_response();
+        let heartbeat = tokio::time::interval(Duration::from_millis(10));
+        let mut chunks = Box::pin(sse_chunks(async { Err(Box::new(response)) }, heartbeat));
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                let chunk = chunks.next().await.unwrap().unwrap();
+                assert_eq!(chunk, b": compacting\n\n".as_slice());
+                if body_started.try_recv().is_ok() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("SSE heartbeat while the error body was pending");
+
+        release_body.send(()).unwrap();
+        let body = axum::body::to_bytes(Body::from_stream(chunks), usize::MAX)
+            .await
+            .unwrap();
+        let event: Value = std::str::from_utf8(&body)
+            .unwrap()
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .map(|data| serde_json::from_str(data).unwrap())
+            .unwrap();
+        assert_eq!(event["type"], "response.failed");
+        assert_eq!(event["status"], 503);
+        assert_eq!(
+            event["response"]["error"]["message"],
+            "upstream unavailable"
+        );
+    }
 
     #[tokio::test]
     async fn transport_errors_preserve_retry_advice() {

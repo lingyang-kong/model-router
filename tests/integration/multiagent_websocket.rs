@@ -3,9 +3,7 @@ use std::time::Duration;
 
 use axum::{
     Router,
-    body::to_bytes,
     extract::{FromRequestParts, Request, State, WebSocketUpgrade, ws::Message},
-    http::StatusCode,
     response::Response,
 };
 use futures_util::{SinkExt, StreamExt};
@@ -129,33 +127,10 @@ async fn adapted_websocket_close_cancels_an_upstream_write_blocked_by_client_bac
 #[derive(Clone, Default)]
 struct Capture {
     messages: Arc<Mutex<Vec<Value>>>,
-    probes: Arc<Mutex<Vec<Value>>>,
     raw_text: Arc<Mutex<Vec<String>>>,
     binary: Arc<Mutex<Vec<Vec<u8>>>>,
     extensions: Arc<Mutex<Vec<Option<String>>>>,
     closes: Arc<Mutex<Vec<CloseRecord>>>,
-}
-
-async fn probe(State(capture): State<Capture>, request: Request) -> Response {
-    let bytes = to_bytes(request.into_body(), usize::MAX).await.unwrap();
-    let document: Value = serde_json::from_slice(&bytes).unwrap();
-    capture.probes.lock().unwrap().push(document.clone());
-    let message_probe = document["input"][0]["type"] == "agent_message";
-    let (status, body) = if message_probe {
-        (
-            StatusCode::UNPROCESSABLE_ENTITY,
-            r#"{"error":{"message":"Unsupported Responses API input item type: 'agent_message'"}}"#,
-        )
-    } else {
-        (
-            StatusCode::BAD_REQUEST,
-            r#"{"error":{"message":"Unsupported Responses API input item type: '__model_router_capability_check__'"}}"#,
-        )
-    };
-    Response::builder()
-        .status(status)
-        .body(axum::body::Body::from(body))
-        .unwrap()
 }
 
 async fn upstream(State(capture): State<Capture>, request: Request) -> Response {
@@ -213,11 +188,13 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
     let capture = Capture::default();
     let upstream_server = serve(
         Router::new()
-            .route("/responses", axum::routing::post(probe).get(upstream))
+            .route("/responses", axum::routing::get(upstream))
             .fallback(upstream)
             .with_state(capture.clone()),
     )
     .await;
+    let encrypted_upstream =
+        serve(Router::new().fallback(upstream).with_state(capture.clone())).await;
     let root = tempfile::tempdir().unwrap();
     std::fs::write(
         root.path().join("models.json"),
@@ -225,7 +202,7 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
     )
     .unwrap();
     let config = parse_config(&json!({
-        "clients":{"codex":{"provider":"parent"},"openai":{"provider":"parent"},"anthropic":{"provider":"parent"}},"providers":{"parent":{"base_url":upstream_server.url,"auth":"none","catalog":{"file":"models.json","format":"codex"}}},
+        "clients":{"codex":{"provider":"parent"},"openai":{"provider":"parent"},"anthropic":{"provider":"parent"}},"providers":{"parent":{"base_url":upstream_server.url,"auth":"none","catalog":{"file":"models.json","format":"codex"},"capabilities":{"agent_message":false}},"encrypted":{"base_url":encrypted_upstream.url,"auth":"none","capabilities":{"encrypted_agent_message":true},"models":{"encrypted/model":{}}}},
         "routes":[{"action":"model"}]
     }).to_string(), root.path()).unwrap();
     let gateway = serve(router(config).unwrap()).await;
@@ -287,15 +264,6 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
         received.push(serde_json::from_slice::<Value>(&bytes).unwrap());
     }
     let wire = capture.messages.lock().unwrap()[0].clone();
-    assert_eq!(capture.probes.lock().unwrap().len(), 1);
-    assert_eq!(
-        capture.probes.lock().unwrap()[0]["model"],
-        "publisher/model"
-    );
-    assert_eq!(
-        capture.probes.lock().unwrap()[0]["input"][1]["type"],
-        "__model_router_capability_check__"
-    );
     assert_eq!(wire["tools"][0]["name"], "collaboration_compat");
     assert_eq!(
         wire["tools"][0]["tools"][0]["description"],
@@ -345,11 +313,6 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
             .unwrap(),
         tungstenite::Message::Pong(vec![7, 8].into())
     );
-    // The frame's model overrides the handshake hint for probing as well as routing.
-    assert_eq!(
-        capture.probes.lock().unwrap()[0]["model"],
-        "publisher/model"
-    );
     // A frame without a model falls back to the handshake hint.
     let no_frame_model = json!({"type":"response.create","input":[{"type":"agent_message","author":"worker","content":[{"type":"input_text","text":"fallback"}]}]});
     socket
@@ -365,10 +328,43 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
             .unwrap()
             .unwrap();
     }
-    assert_eq!(capture.probes.lock().unwrap().len(), 2);
     assert_eq!(
-        capture.probes.lock().unwrap()[1]["model"],
-        "alternate/model"
+        capture.messages.lock().unwrap()[1]["input"][0]["type"],
+        "message"
+    );
+    let mut encrypted_request = original.clone();
+    encrypted_request["model"] = json!("encrypted/model");
+    socket
+        .send(tungstenite::Message::Text(
+            encrypted_request.to_string().into(),
+        ))
+        .await
+        .unwrap();
+    let mut encrypted_events = Vec::new();
+    for _ in 0..3 {
+        let bytes = timeout(Duration::from_secs(2), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data();
+        encrypted_events.push(serde_json::from_slice::<Value>(&bytes).unwrap());
+    }
+    let encrypted_wire = capture.messages.lock().unwrap()[2].clone();
+    assert_eq!(encrypted_wire["input"][3]["type"], "agent_message");
+    assert_eq!(
+        encrypted_wire["tools"][0]["tools"][0]["parameters"]["properties"]["message"]["encrypted"],
+        true
+    );
+    assert!(
+        encrypted_events[0]["item"]
+            .get("encrypted_function_args")
+            .is_none()
+    );
+    assert!(
+        encrypted_events[2]["response"]["output"][0]
+            .get("encrypted_function_args")
+            .is_none()
     );
     let plain = "this is not JSON";
     socket
@@ -413,7 +409,7 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
             .unwrap()
             .unwrap();
     }
-    assert_eq!(capture.messages.lock().unwrap().len(), 3);
+    assert_eq!(capture.messages.lock().unwrap().len(), 4);
     socket
         .send(tungstenite::Message::Close(Some(
             tungstenite::protocol::CloseFrame {

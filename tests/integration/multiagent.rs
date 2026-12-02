@@ -18,7 +18,7 @@ use tokio::io::{AsyncReadExt, BufReader};
 use crate::common::{parse_config, serve};
 
 #[tokio::test]
-async fn omitted_model_uses_provider_default_for_probe_and_actual_request() {
+async fn omitted_model_uses_provider_capability() {
     async fn endpoint(
         State(requests): State<Arc<Mutex<Vec<Value>>>>,
         axum::Json(body): axum::Json<Value>,
@@ -48,7 +48,7 @@ async fn omitted_model_uses_provider_default_for_probe_and_actual_request() {
     let root = tempfile::tempdir().unwrap();
     let config = parse_config(
         &json!({
-            "clients":{"codex":{"provider":"api"},"openai":{"provider":"api"},"anthropic":{"provider":"api"}},"providers":{"api":{"base_url":upstream.url,"auth":"none"}},
+            "clients":{"codex":{"provider":"api"},"openai":{"provider":"api"},"anthropic":{"provider":"api"}},"providers":{"api":{"base_url":upstream.url,"auth":"none","capabilities":{"agent_message":false}}},
             "routes":[{"action":"model"}]
         })
         .to_string(),
@@ -69,36 +69,21 @@ async fn omitted_model_uses_provider_default_for_probe_and_actual_request() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let requests = requests.lock().unwrap();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 1);
     assert!(
         requests
             .iter()
             .all(|request| request.get("model").is_none())
     );
-    assert_eq!(
-        requests[0]["input"][1]["type"],
-        "__model_router_capability_check__"
-    );
-    assert_eq!(requests[1]["input"][0]["type"], "message");
-    assert_eq!(requests[1]["input"][0]["role"], "user");
+    assert_eq!(requests[0]["input"][0]["type"], "message");
+    assert_eq!(requests[0]["input"][0]["role"], "user");
 }
 
 #[derive(Clone)]
 struct Upstream {
     key: &'static str,
-    probe: ProbeResponse,
     requests: Arc<Mutex<Vec<CapturedRequest>>>,
-    probes: Arc<Mutex<Vec<CapturedRequest>>>,
     methods: Arc<Mutex<Vec<(String, String)>>>,
-}
-
-#[derive(Clone, Copy)]
-enum ProbeResponse {
-    Native,
-    Custom,
-    CustomBadRequest,
-    Unknown,
-    CustomThenUnknown,
 }
 
 #[derive(Clone)]
@@ -107,19 +92,13 @@ struct CapturedRequest {
     auth: Option<String>,
     content_encoding: bool,
     digest: bool,
-    method: String,
-    path: String,
     idempotency_key: Option<String>,
 }
 
 async fn capture(State(upstream): State<Upstream>, request: axum::extract::Request) -> Response {
     let method = request.method().to_string();
     let path = request.uri().path().to_owned();
-    upstream
-        .methods
-        .lock()
-        .unwrap()
-        .push((method.clone(), path.clone()));
+    upstream.methods.lock().unwrap().push((method, path));
     let auth = request
         .headers()
         .get("x-upstream-key")
@@ -138,63 +117,19 @@ async fn capture(State(upstream): State<Upstream>, request: axum::extract::Reque
         return Response::new(Body::from(r#"{"ok":true}"#));
     }
     let value: Value = serde_json::from_slice(&bytes).unwrap();
-    let is_probe = value["store"] == false
-        && value["max_output_tokens"] == 1
-        && value["input"][0]["type"] == "agent_message"
-        && value["input"][0]["author"] == "/root"
-        && value["input"][0]["recipient"] == "/root/worker"
-        && value["input"][0]["content"][0]["text"] == "probe"
-        && value["input"][1]["type"] == "__model_router_capability_check__";
-    if is_probe {
-        let probe_index = upstream.probes.lock().unwrap().len();
-        upstream.probes.lock().unwrap().push(CapturedRequest {
-            body: value,
-            auth,
-            content_encoding: has_encoding,
-            digest: has_digest,
-            method,
-            path,
-            idempotency_key,
-        });
-        let probe_response = match upstream.probe {
-            ProbeResponse::CustomThenUnknown if probe_index == 0 => ProbeResponse::CustomBadRequest,
-            ProbeResponse::CustomThenUnknown => ProbeResponse::Unknown,
-            response => response,
-        };
-        let mut response = match probe_response {
-            ProbeResponse::Native => Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(Body::from(r#"{"error":{"message":"Unsupported Responses API input item type: '__model_router_capability_check__'"}}"#))
-                .unwrap(),
-            ProbeResponse::Custom => Response::builder()
-                .status(StatusCode::UNPROCESSABLE_ENTITY)
-                .body(Body::from(r#"{"error":{"message":"Unsupported Responses API input item type: 'agent_message'"}}"#))
-                .unwrap(),
-            ProbeResponse::CustomBadRequest => Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(Body::from(r#"{"error":{"message":"Unsupported Responses API input item type: 'agent_message'"}}"#))
-                .unwrap(),
-            ProbeResponse::Unknown => Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(Body::from(r#"{"error":{"message":"invalid request"}}"#))
-                .unwrap(),
-            ProbeResponse::CustomThenUnknown => Response::builder()
-                .status(StatusCode::BAD_REQUEST)
-                .body(Body::from(r#"{"error":{"message":"invalid request"}}"#))
-                .unwrap(),
-        };
-        response
-            .headers_mut()
-            .insert("x-upstream-result", upstream.key.parse().unwrap());
-        return response;
-    }
+    assert!(
+        !value["input"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item["type"] == "__model_router_capability_check__")
+        }),
+        "unexpected capability probe"
+    );
     upstream.requests.lock().unwrap().push(CapturedRequest {
         body: value.clone(),
         auth,
         content_encoding: has_encoding,
         digest: has_digest,
-        method,
-        path,
         idempotency_key,
     });
 
@@ -236,23 +171,17 @@ async fn gzip(bytes: &[u8]) -> Vec<u8> {
 async fn codex_multiagent_requests_are_rewritten_and_responses_restored() {
     let parent_requests = Arc::new(Mutex::new(Vec::new()));
     let worker_requests = Arc::new(Mutex::new(Vec::new()));
-    let parent_probes = Arc::new(Mutex::new(Vec::new()));
-    let worker_probes = Arc::new(Mutex::new(Vec::new()));
     let parent_methods = Arc::new(Mutex::new(Vec::new()));
     let worker_methods = Arc::new(Mutex::new(Vec::new()));
     let parent_server = serve(Router::new().fallback(capture).with_state(Upstream {
         key: "parent-secret",
-        probe: ProbeResponse::Native,
         requests: parent_requests.clone(),
-        probes: parent_probes.clone(),
         methods: parent_methods.clone(),
     }))
     .await;
     let worker_server = serve(Router::new().fallback(capture).with_state(Upstream {
         key: "worker-secret",
-        probe: ProbeResponse::Custom,
         requests: worker_requests.clone(),
-        probes: worker_probes.clone(),
         methods: worker_methods,
     }))
     .await;
@@ -273,19 +202,16 @@ async fn codex_multiagent_requests_are_rewritten_and_responses_restored() {
     )
     .unwrap();
     let unknown_requests = Arc::new(Mutex::new(Vec::new()));
-    let unknown_probes = Arc::new(Mutex::new(Vec::new()));
     let unknown_server = serve(Router::new().fallback(capture).with_state(Upstream {
         key: "unknown-secret",
-        probe: ProbeResponse::CustomThenUnknown,
         requests: unknown_requests.clone(),
-        probes: unknown_probes.clone(),
         methods: Arc::new(Mutex::new(Vec::new())),
     }))
     .await;
     let config = parse_config(&json!({
         "clients":{"codex":{"provider":"parent","format":"codex"},"openai":{"provider":"parent","format":"codex"},"anthropic":{"provider":"parent","format":"codex"}},"providers": {
             "parent":{"base_url":parent_server.url,"auth":"none","http_headers":{"x-upstream-key":"parent-secret"},"catalog":{"file":"parent.json","format":"codex"}},
-            "worker":{"base_url":worker_server.url,"auth":"none","http_headers":{"x-upstream-key":"worker-secret"},"catalog":{"file":"worker.json","format":"codex"}},
+            "worker":{"base_url":worker_server.url,"auth":"none","capabilities":{"agent_message":false},"http_headers":{"x-upstream-key":"worker-secret"},"catalog":{"file":"worker.json","format":"codex"}},
             "unknown":{"base_url":unknown_server.url,"auth":"none","http_headers":{"x-upstream-key":"unknown-secret"},"catalog":{"file":"unknown.json","format":"codex"}}
         },
         "model_overrides":{"hidden-*":""},
@@ -298,7 +224,7 @@ async fn codex_multiagent_requests_are_rewritten_and_responses_restored() {
         .build()
         .unwrap();
 
-    // Loading the catalog exposes all visible routing models to the agent tool.
+    // Loading the catalog exposes the visible routing models.
     let catalog = client
         .get(format!("{}/models", gateway.url))
         .send()
@@ -436,27 +362,12 @@ async fn codex_multiagent_requests_are_rewritten_and_responses_restored() {
         worker_requests.lock().unwrap()[0].auth.as_deref(),
         Some("worker-secret")
     );
-    let worker_probe = worker_probes.lock().unwrap()[0].clone();
-    assert_eq!(worker_probe.auth.as_deref(), Some("worker-secret"));
-    assert_eq!(worker_probe.body["model"], "worker-model");
-    assert_eq!(worker_probe.body["store"], false);
-    assert_eq!(worker_probe.body["max_output_tokens"], 1);
-    assert_eq!(
-        worker_probe.body["input"][1]["type"],
-        "__model_router_capability_check__"
-    );
-    assert_eq!(worker_probe.method, "POST");
-    assert_eq!(worker_probe.path, "/responses");
-    assert!(!worker_probe.content_encoding);
-    assert!(!worker_probe.digest);
-    assert_eq!(worker_probe.idempotency_key, None);
     assert_eq!(
         worker_requests.lock().unwrap()[0]
             .idempotency_key
             .as_deref(),
         Some("retain-on-inference")
     );
-    assert_eq!(parent_probes.lock().unwrap().len(), 0);
     let native = json!({"model":"parent-model","input":[{"type":"agent_message","author":"worker-1","content":[{"type":"encrypted_content","encrypted_content":"plain payload"}]}]});
     client
         .post(format!("{}/responses", gateway.url))
@@ -471,9 +382,8 @@ async fn codex_multiagent_requests_are_rewritten_and_responses_restored() {
         parent_wire[2].body["input"][0]["content"][0],
         native["input"][0]["content"][0]
     );
-    assert_eq!(parent_probes.lock().unwrap().len(), 0);
 
-    // Probe behavior is request-time and applies to convertible agent messages.
+    // The configured fallback applies to plaintext agent messages.
     let unmarked = json!({"model":"worker-model","input":[{"type":"agent_message","author":"worker-1","content":[{"type":"input_text","text":"native"}]}]});
     client
         .post(format!("{}/responses", gateway.url))
@@ -486,9 +396,8 @@ async fn codex_multiagent_requests_are_rewritten_and_responses_restored() {
     let worker_wire = &captured_worker_requests[1].body;
     assert_eq!(worker_wire["input"][0]["type"], "message");
     assert_eq!(worker_wire["input"][0]["role"], "user");
-    assert_eq!(worker_probes.lock().unwrap().len(), 2);
 
-    // Prose and nested mentions do not trigger capability probes.
+    // Prose and nested mentions are preserved.
     let ordinary = json!({"model":"worker-model","input":[{"type":"message","role":"user","content":[{"type":"input_text","text":"agent_message is just prose"}]},{"type":"function_call_output","output":{"type":"agent_message"}}]});
     client
         .post(format!("{}/responses", gateway.url))
@@ -497,10 +406,9 @@ async fn codex_multiagent_requests_are_rewritten_and_responses_restored() {
         .send()
         .await
         .unwrap();
-    assert_eq!(worker_probes.lock().unwrap().len(), 2);
     assert_eq!(worker_requests.lock().unwrap().len(), 3);
 
-    // A change from explicit rejection to an unknown result is detected afresh.
+    // An unspecified capability preserves native messages.
     let unknown_message = json!({"model":"unknown-model","input":[{"type":"agent_message","author":"worker-1","recipient":"root","extra":{"nested":true},"content":[{"type":"input_text","text":"hello"}]}]});
     for _ in 0..2 {
         let response = client
@@ -512,18 +420,17 @@ async fn codex_multiagent_requests_are_rewritten_and_responses_restored() {
             .unwrap();
         assert!(response.status().is_success());
     }
-    assert_eq!(unknown_probes.lock().unwrap().len(), 2);
     assert_eq!(unknown_requests.lock().unwrap().len(), 2);
     assert_eq!(
         unknown_requests.lock().unwrap()[0].body["input"][0]["type"],
-        "message"
+        "agent_message"
     );
     assert_eq!(
         unknown_requests.lock().unwrap()[1].body["input"][0],
         unknown_message["input"][0]
     );
 
-    // A plain listing includes native and custom models, independent of probe behavior.
+    // A plain listing includes native and custom models.
     let listing = client
         .get(format!("{}/models", gateway.url))
         .send()

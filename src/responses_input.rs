@@ -9,8 +9,6 @@ use crate::error::{Error, Result};
 pub(crate) struct Request<'a> {
     #[serde(borrow)]
     input: Option<&'a RawValue>,
-    #[serde(borrow)]
-    pub tools: Option<&'a RawValue>,
 }
 
 #[derive(Deserialize)]
@@ -19,8 +17,6 @@ struct Item<'a> {
     kind: Option<String>,
     #[serde(borrow)]
     call_id: Option<&'a RawValue>,
-    #[serde(borrow)]
-    role: Option<&'a RawValue>,
     #[serde(borrow)]
     encrypted_content: Option<&'a RawValue>,
 }
@@ -56,15 +52,6 @@ fn string(raw: Option<&RawValue>) -> Option<String> {
 }
 
 impl Input<'_> {
-    pub fn contains(&self, kind: &str, role: &str) -> bool {
-        self.items
-            .iter()
-            .filter_map(|(_, item)| item.as_ref())
-            .any(|item| {
-                item.kind.as_deref() == Some(kind) && string(item.role).as_deref() == Some(role)
-            })
-    }
-
     pub fn filter(
         &self,
         bytes: &[u8],
