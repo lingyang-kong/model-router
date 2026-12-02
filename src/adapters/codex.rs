@@ -39,7 +39,6 @@ mod error_code {
     pub const CONTEXT_LENGTH_EXCEEDED: &str = "context_length_exceeded";
     pub const MAX_CONTEXT_LENGTH_EXCEEDED: &str = "max_context_length_exceeded";
     pub const PREVIOUS_RESPONSE_NOT_FOUND: &str = "previous_response_not_found";
-    pub const WEBSOCKET_UPGRADE_REJECTED: &str = "websocket_upgrade_rejected";
 }
 
 const ROUTING_HINT_HEADER: HeaderName = HeaderName::from_static("x-codex-routing-hint");

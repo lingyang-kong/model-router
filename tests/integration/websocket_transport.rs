@@ -76,7 +76,7 @@ async fn upstream_close_racing_opaque_and_pong_frames_ends_session() {
         let root = tempfile::tempdir().unwrap();
         let config = parse_config(&json!({
             "clients":{"codex":{"provider":"primary"},"openai":{"provider":"primary"},"anthropic":{"provider":"primary"}},
-            "providers":{"primary":{"base_url":primary.url,"auth":"none","models":{"primary":{}}}},
+            "providers":{"primary":{"base_url":primary.url,"auth":"none","supports_websocket":true,"models":{"primary":{}}}},
             "routes":[{"action":"model"}]
         }).to_string(), root.path()).unwrap();
         let gateway = serve(router(config).unwrap()).await;
@@ -163,7 +163,7 @@ async fn original_response_loss(eof: bool, started: bool, concurrent: bool, stre
     let config = parse_config(
         &json!({
             "providers":{
-                "primary":{"base_url":primary.url,"auth":"none","models":{"primary":{}}}
+                "primary":{"base_url":primary.url,"auth":"none","supports_websocket":true,"models":{"primary":{}}}
             },"routes":[{"action":"model"}]
         })
         .to_string(),
@@ -269,7 +269,7 @@ async fn idle_upstream_loss_after_local_reply_ends_session() {
             .await;
             let root = tempfile::tempdir().unwrap();
             let config = parse_config(&json!({
-                "providers":{"primary":{"base_url":primary.url,"auth":"none","models":{"primary":{}}}},
+                "providers":{"primary":{"base_url":primary.url,"auth":"none","supports_websocket":true,"models":{"primary":{}}}},
                 "routes":[{"action":"model"}]
             }).to_string(), root.path()).unwrap();
             let gateway = serve(router(config).unwrap()).await;
@@ -430,8 +430,8 @@ async fn fixture_with_handshakes(first: StatusCode, second: StatusCode) -> Fixtu
     let root = tempfile::tempdir().unwrap();
     let config = parse_config(
         &json!({"clients":{"codex":{"provider":"primary"},"openai":{"provider":"primary"},"anthropic":{"provider":"primary"}},"providers":{
-        "primary":{"base_url":first.url,"auth":"passthrough","models":{"gpt-test":{}}},
-        "custom":{"base_url":format!("{}/v1",second.url),"auth":"none","models":{"worker":{}}}
+        "primary":{"base_url":first.url,"auth":"passthrough","supports_websocket":true,"models":{"gpt-test":{}}},
+        "custom":{"base_url":format!("{}/v1",second.url),"auth":"none","supports_websocket":true,"models":{"worker":{}}}
     },"routes":[
         {"path":"/responses","action":"model"},
         {"path":"/raw","action":"forward","provider":"custom"}
@@ -645,29 +645,22 @@ async fn opaque_json_without_model_stays_on_current_provider() {
 }
 
 #[tokio::test]
-async fn initial_unsupported_websocket_preserves_errors_without_http_inference() {
+async fn raw_unsupported_websocket_preserves_upgrade_rejection() {
     for status in unsupported_statuses() {
         let f = fixture(status).await;
-        for adapted in [true, false] {
-            let mut request = handshake(&f, Some("worker"));
-            if !adapted {
-                request = (f.gateway.url.replace("http:", "ws:") + "/raw")
-                    .into_client_request()
-                    .unwrap();
-            }
-            let tungstenite::Error::Http(response) = connect_async(request).await.unwrap_err()
-            else {
-                panic!("Expected HTTP rejection before upgrade for {status}");
-            };
-            let expected = if status.is_success() {
-                StatusCode::UPGRADE_REQUIRED
-            } else {
-                status
-            };
-            assert_eq!(response.status(), expected, "{status}");
-        }
-        assert_eq!(f.b.upgrades.load(Ordering::Relaxed), 2);
-        assert!(f.a.requests.lock().unwrap().is_empty());
+        let request = (f.gateway.url.replace("http:", "ws:") + "/raw")
+            .into_client_request()
+            .unwrap();
+        let tungstenite::Error::Http(response) = connect_async(request).await.unwrap_err() else {
+            panic!("Expected HTTP rejection for {status}");
+        };
+        let expected = if status.is_success() {
+            StatusCode::UPGRADE_REQUIRED
+        } else {
+            status
+        };
+        assert_eq!(response.status(), expected, "{status}");
+        assert_eq!(f.b.upgrades.load(Ordering::Relaxed), 1);
         assert!(f.b.requests.lock().unwrap().is_empty());
     }
 }
@@ -695,7 +688,7 @@ async fn initial_auth_and_transient_upgrade_failures_preserve_status() {
 }
 
 #[tokio::test]
-async fn no_hint_rejects_unsupported_route_fallback_before_downstream_upgrade() {
+async fn no_hint_rejects_unsupported_route_fallback_before_upgrade() {
     let f = fixture_with_handshakes(
         StatusCode::METHOD_NOT_ALLOWED,
         StatusCode::SWITCHING_PROTOCOLS,
@@ -703,18 +696,17 @@ async fn no_hint_rejects_unsupported_route_fallback_before_downstream_upgrade() 
     .await;
     let tungstenite::Error::Http(response) = connect_async(handshake(&f, None)).await.unwrap_err()
     else {
-        panic!("Expected the route fallback's upgrade rejection");
+        panic!("Expected HTTP rejection before upgrade");
     };
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(f.a.upgrades.load(Ordering::Relaxed), 1);
-    assert_eq!(f.b.upgrades.load(Ordering::Relaxed), 0);
     assert!(f.a.requests.lock().unwrap().is_empty());
-    assert!(f.b.requests.lock().unwrap().is_empty());
 }
 
-fn unsupported_statuses() -> [StatusCode; 7] {
+fn unsupported_statuses() -> [StatusCode; 8] {
     [
         StatusCode::OK,
+        StatusCode::BAD_REQUEST,
         StatusCode::CREATED,
         StatusCode::NO_CONTENT,
         StatusCode::NOT_FOUND,
@@ -727,10 +719,10 @@ fn unsupported_statuses() -> [StatusCode; 7] {
 #[tokio::test]
 async fn client_can_explicitly_retry_http_after_websocket_upgrade_is_rejected() {
     let f = fixture(StatusCode::METHOD_NOT_ALLOWED).await;
-    let tungstenite::Error::Http(response) = connect_async(handshake(&f, Some("worker")))
-        .await
-        .unwrap_err()
-    else {
+    let request = (f.gateway.url.replace("http:", "ws:") + "/raw")
+        .into_client_request()
+        .unwrap();
+    let tungstenite::Error::Http(response) = connect_async(request).await.unwrap_err() else {
         panic!("Expected HTTP rejection before upgrade");
     };
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
@@ -759,30 +751,96 @@ async fn client_can_explicitly_retry_http_after_websocket_upgrade_is_rejected() 
 }
 
 #[tokio::test]
-async fn switched_unsupported_websocket_emits_error_then_close_without_http_inference() {
+async fn opted_in_upgrade_failures_preserve_errors_on_fresh_and_reused_sockets() {
     for status in unsupported_statuses() {
         let f = fixture(status).await;
-        let (mut socket, _) = connect_async(handshake(&f, Some("gpt-test")))
-            .await
-            .unwrap();
-        let response = turn(&mut socket, "worker").await;
-        assert_eq!(response.len(), 1);
-        assert_eq!(response[0]["type"], "error");
         let expected = if status.is_success() {
-            StatusCode::UPGRADE_REQUIRED
+            StatusCode::BAD_GATEWAY
         } else {
             status
         };
-        assert_eq!(response[0]["status"], expected.as_u16());
-        if status.is_success() {
-            assert_eq!(response[0]["error"]["code"], "websocket_upgrade_rejected");
+        let tungstenite::Error::Http(response) = connect_async(handshake(&f, Some("worker")))
+            .await
+            .unwrap_err()
+        else {
+            panic!("Expected HTTP rejection before upgrade for {status}");
+        };
+        assert_eq!(response.status(), expected, "{status}");
+        if !status.is_success() {
+            let body: Value = serde_json::from_slice(response.body().as_ref().unwrap()).unwrap();
+            assert_eq!(body, handshake_error(status));
         }
-        assert_eq!(response[0]["stream_id"], "lane");
+        let (mut socket, _) = connect_async(handshake(&f, Some("gpt-test")))
+            .await
+            .unwrap();
+        let events = turn(&mut socket, "worker").await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "error");
+        assert_eq!(events[0]["status"], expected.as_u16());
+        if !status.is_success() {
+            assert_eq!(events[0]["error"], handshake_error(status)["error"]);
+        }
+        assert_eq!(events[0]["stream_id"], "lane");
         assert_closed(&mut socket).await;
-        assert_eq!(f.b.upgrades.load(Ordering::Relaxed), 1);
-        assert!(f.a.requests.lock().unwrap().is_empty());
         assert!(f.b.requests.lock().unwrap().is_empty());
     }
+}
+
+#[tokio::test]
+async fn http_default_closes_reused_socket_and_rejects_initial_upgrade() {
+    let f = fixture(StatusCode::SWITCHING_PROTOCOLS).await;
+    let root = tempfile::tempdir().unwrap();
+    let config = parse_config(&json!({"clients":{"codex":{"provider":"primary"},"openai":{"provider":"primary"},"anthropic":{"provider":"primary"}},"providers":{
+        "primary":{"base_url":f._servers[0].url,"auth":"passthrough","supports_websocket":true,"models":{"gpt-test":{}}},
+        "custom":{"base_url":format!("{}/v1",f._servers[1].url),"auth":"none","models":{"worker":{}}}
+    },"routes":[{"path":"/responses","action":"model"}]}).to_string(), root.path()).unwrap();
+    let configured = serve(router(config).unwrap()).await;
+    let mut request = handshake(&f, Some("gpt-test"));
+    *request.uri_mut() = (configured.url.replace("http:", "ws:") + "/responses")
+        .parse()
+        .unwrap();
+    let (mut socket, _) = connect_async(request).await.unwrap();
+    socket
+        .send(tungstenite::Message::Text(
+            json!({"type":"response.create","model":"worker","input":[]})
+                .to_string()
+                .into(),
+        ))
+        .await
+        .unwrap();
+    assert_closed(&mut socket).await;
+    assert_eq!(f.b.upgrades.load(Ordering::Relaxed), 0);
+    assert!(f.b.requests.lock().unwrap().is_empty());
+    let mut request = handshake(&f, Some("worker"));
+    *request.uri_mut() = (configured.url.replace("http:", "ws:") + "/responses")
+        .parse()
+        .unwrap();
+    let tungstenite::Error::Http(response) = connect_async(request).await.unwrap_err() else {
+        panic!("Expected HTTP rejection before upgrade");
+    };
+    assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(f.b.upgrades.load(Ordering::Relaxed), 0);
+    assert!(f.b.requests.lock().unwrap().is_empty());
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("{}/responses", configured.url))
+        .header("originator", "codex_cli_rs")
+        .json(&json!({"model":"worker","input":[]}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["id"],
+        "resp_http_retry"
+    );
+    let requests = f.b.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].0);
+    assert!(requests[0].1.is_none());
+    assert_eq!(requests[0].2["model"], "worker");
 }
 
 async fn assert_closed<S>(socket: &mut tokio_tungstenite::WebSocketStream<S>)
@@ -912,8 +970,8 @@ async fn local_summary_finishes_during_switched_handshake() {
     let config = parse_config(&json!({
         "clients":{"codex":{"provider":"primary"},"openai":{"provider":"primary"},"anthropic":{"provider":"primary"}},
         "providers":{
-            "primary":{"base_url":primary.url,"auth":"none","models":{"primary":{}},"capabilities":{"compaction_trigger":false}},
-            "worker":{"base_url":worker.url,"auth":"none","models":{"worker":{}}}
+            "primary":{"base_url":primary.url,"auth":"none","supports_websocket":true,"models":{"primary":{}},"capabilities":{"compaction_trigger":false}},
+            "worker":{"base_url":worker.url,"auth":"none","supports_websocket":true,"models":{"worker":{}}}
         },
         "routes":[{"action":"model"}]
     }).to_string(), root.path()).unwrap();
@@ -1025,8 +1083,8 @@ async fn requests_buffered_during_switch_are_delivered_once_in_order() {
     let config = parse_config(&json!({
         "clients":{"codex":{"provider":"primary"},"openai":{"provider":"primary"},"anthropic":{"provider":"primary"}},
         "providers":{
-            "primary":{"base_url":primary.url,"auth":"none","models":{"primary":{}}},
-            "worker":{"base_url":worker.url,"auth":"none","models":{"worker":{}}}
+            "primary":{"base_url":primary.url,"auth":"none","supports_websocket":true,"models":{"primary":{}}},
+            "worker":{"base_url":worker.url,"auth":"none","supports_websocket":true,"models":{"worker":{}}}
         },
         "routes":[{"action":"model"}]
     }).to_string(), root.path()).unwrap();
@@ -1133,8 +1191,8 @@ async fn partly_written_response_survives_provider_switch() {
     let config = parse_config(
         &json!({
             "providers":{
-                "primary":{"base_url":primary.url,"auth":"none","models":{"primary":{}}},
-                "worker":{"base_url":worker.url,"auth":"none","models":{"worker":{}}}
+                "primary":{"base_url":primary.url,"auth":"none","supports_websocket":true,"models":{"primary":{}}},
+                "worker":{"base_url":worker.url,"auth":"none","supports_websocket":true,"models":{"worker":{}}}
             },
             "routes":[{"action":"model"}]
         })
@@ -1216,7 +1274,7 @@ async fn blocked_upstream_write_allows_local_reply_and_preserves_request_order()
     let root = tempfile::tempdir().unwrap();
     let config = parse_config(
         &json!({
-            "providers":{"primary":{"base_url":primary.url,"auth":"none","models":{"primary":{}}}},
+            "providers":{"primary":{"base_url":primary.url,"auth":"none","supports_websocket":true,"models":{"primary":{}}}},
             "routes":[{"action":"model"}]
         })
         .to_string(),
@@ -1330,8 +1388,8 @@ async fn provider_switch_cancels_blocked_old_writes_and_preserves_later_requests
     let config = parse_config(
         &json!({
             "providers":{
-                "primary":{"base_url":primary.url,"auth":"none","models":{"primary":{}}},
-                "worker":{"base_url":worker.url,"auth":"none","models":{"worker":{}}}
+                "primary":{"base_url":primary.url,"auth":"none","supports_websocket":true,"models":{"primary":{}}},
+                "worker":{"base_url":worker.url,"auth":"none","supports_websocket":true,"models":{"worker":{}}}
             },
             "routes":[{"action":"model"}]
         })
@@ -1440,8 +1498,8 @@ async fn downstream_close_cancels_blocked_initial_and_switched_upstream_writes()
             &json!({
                 "clients":{"codex":{"provider":"primary"}},
                 "providers":{
-                    "primary":{"base_url":primary.url,"auth":"none","models":{"primary":{}}},
-                    "worker":{"base_url":worker.url,"auth":"none","models":{"worker":{}}}
+                    "primary":{"base_url":primary.url,"auth":"none","supports_websocket":true,"models":{"primary":{}}},
+                    "worker":{"base_url":worker.url,"auth":"none","supports_websocket":true,"models":{"worker":{}}}
                 },
                 "routes":[{"action":"model"}]
             })
@@ -1525,8 +1583,8 @@ async fn downstream_close_cancels_pending_switched_handshake() {
     let config = parse_config(&json!({
         "clients":{"codex":{"provider":"primary"},"openai":{"provider":"primary"},"anthropic":{"provider":"primary"}},
         "providers":{
-            "primary":{"base_url":primary.url,"auth":"none","models":{"primary":{}}},
-            "worker":{"base_url":worker.url,"auth":"none","models":{"worker":{}}}
+            "primary":{"base_url":primary.url,"auth":"none","supports_websocket":true,"models":{"primary":{}}},
+            "worker":{"base_url":worker.url,"auth":"none","supports_websocket":true,"models":{"worker":{}}}
         },
         "routes":[{"action":"model"}]
     }).to_string(), root.path()).unwrap();

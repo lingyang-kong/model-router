@@ -125,6 +125,10 @@ async fn open(
     context: WebSocketContext,
     stream_id: Option<Value>,
 ) -> Result<reqwest::Upgraded, Vec<Message>> {
+    if !context.provider.supports_websocket {
+        // Codex retries a closed stream. An application error can stop the retry.
+        return Err(vec![Message::Close(None)]);
+    }
     let reply = match context.connect().await {
         Ok(reply) => reply,
         Err(error) => return Err(connection_failure(error, stream_id.as_ref()).await),
@@ -137,23 +141,11 @@ async fn open(
             }
         };
     }
-    let status = crate::websocket::rejection_status(reply.status());
-    let event = if reply.status().is_success() {
-        let mut event = serde_json::json!({"type":"error","status":status.as_u16(),"error":{
-            "code":error_code::WEBSOCKET_UPGRADE_REJECTED,
-            "message":format!("Upstream rejected WebSocket upgrade (HTTP {}); reconnect using a supported transport", reply.status().as_u16())
-        }});
-        if let Some(stream_id) = stream_id {
-            event[field::STREAM_ID] = stream_id;
-        }
-        event
-    } else {
-        compaction_transport::failure_event(
-            crate::router::stream_response(reply),
-            stream_id.as_ref(),
-        )
-        .await
-    };
+    let event = compaction_transport::failure_event(
+        crate::router::stream_response(reply),
+        stream_id.as_ref(),
+    )
+    .await;
     Err(vec![
         Message::Text(event.to_string().into()),
         Message::Close(None),

@@ -186,7 +186,7 @@ Set `decompress_requests = true` under `[providers.NAME]` to send that provider 
 
 Merged catalogs use gzip when accepted, otherwise uncompressed JSON. Encoding exclusions and explicit identity preferences are respected; rejecting both supported encodings returns 406. Merged responses discard stale lengths, integrity fields, and cache validators, and vary on `Accept-Encoding`, `Originator`, and `Anthropic-Version`.
 
-WebSocket model routes use [Codex WebSocket routing](docs/codex.md#websocket-routing), which supports per-request provider selection. Other WebSocket traffic can use `forward` routes to tunnel bytes to a configured provider. Clients own fallback to HTTP when an upstream rejects WebSocket.
+Codex model routes use HTTP by default. Set `supports_websocket = true` on providers that support WebSockets. When a reused WebSocket selects an HTTP-only provider, the router closes it so Codex can retry. WebSocket `forward` routes tunnel bytes to their configured provider. See [Codex WebSocket routing](docs/codex.md#websocket-routing).
 
 ## Deployment
 

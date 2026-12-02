@@ -20,9 +20,9 @@ async fn concurrent_credentials_select_provider_without_catalog_ownership() {
     let local_server = serve(Router::new().fallback(mock).with_state(local.clone())).await;
     let config = parse_config(&json!({
         "providers": {
-            "chatgpt": {"base_url": chat_server.url, "auth":"passthrough", "catalog":{"path":"/models","format":"codex"}},
-            "openai": {"base_url": api_server.url, "auth":"passthrough", "catalog":{"path":"/models","format":"codex"}},
-            "local": {"base_url":local_server.url,"auth":"none","models":{"local-model":{}}}
+            "chatgpt": {"base_url": chat_server.url, "auth":"passthrough", "supports_websocket":true, "catalog":{"path":"/models","format":"codex"}},
+            "openai": {"base_url": api_server.url, "auth":"passthrough", "supports_websocket":true, "catalog":{"path":"/models","format":"codex"}},
+            "local": {"base_url":local_server.url,"auth":"none","supports_websocket":true,"models":{"local-model":{}}}
         },
         "clients":{"codex":{"provider":{"subscription":"chatgpt","api_key":"openai"}}},
         "routes":[{"method":"GET","path":"/models","action":"catalog"},{"path":"/responses","action":"model"},{"action":"forward"}]

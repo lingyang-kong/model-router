@@ -1,9 +1,11 @@
 [providers.chatgpt]
+supports_websocket = true
 base_url = "https://chatgpt.com/backend-api/codex"
 auth = "passthrough"
 catalog = { path = "/models", format = "codex" }
 
 [providers.openai]
+supports_websocket = true
 base_url = "https://api.openai.com/v1"
 auth = "passthrough"
 
@@ -41,20 +43,29 @@ capabilities = { reasoning_effort_updates = false, tool_search = false }
 reasoning_levels = []
 tool_mode = "direct"
 
-[providers.sglang.models."baidu/ERNIE-5.5-Flash-Preview"]
+[providers.flare]
+base_url = "http://localhost:8000/v1"
+auth = "none"
+catalog = { path = "/models", format = "openai" }
+
+[providers.flare.capabilities]
+responses_lite = false
+compaction_trigger = false
+access_programs = false
+history_notes = false
+agent_message = false
+web_search = false
+
+[providers.flare.models."ERNIE-5.5-Flash-Preview"]
 extends = { provider = "chatgpt", model = "gpt-6.1-terra" }
 name = "ERNIE-5.5-Flash"
 description = "Zero-cost model for coding, 3D modeling, and knowledge work"
+capabilities = { images = false, reasoning_effort_updates = false, tool_search = false }
 reasoning_levels = [
   { level = "low", description = "Fast responses with lighter reasoning" },
   { level = "medium", description = "Balances speed and reasoning depth for everyday tasks" },
   { level = "high", description = "Greater reasoning depth for complex problems" },
 ]
-
-[providers.sglang.models."baidu/ERNIE-5.5-Flash-Preview".capabilities]
-images = false
-reasoning_effort_updates = false
-tool_search = false
 
 [clients.codex]
 provider = { subscription = "chatgpt", api_key = "openai" }

@@ -86,7 +86,7 @@ async fn adapted_websocket_close_cancels_an_upstream_write_blocked_by_client_bac
     )
     .unwrap();
     let config = parse_config(&json!({
-        "clients":{"codex":{"provider":"parent"},"openai":{"provider":"parent"},"anthropic":{"provider":"parent"}},"providers":{"parent":{"base_url":upstream_server.url,"auth":"none","catalog":{"file":"models.json","format":"codex"}}},
+        "clients":{"codex":{"provider":"parent"},"openai":{"provider":"parent"},"anthropic":{"provider":"parent"}},"providers":{"parent":{"base_url":upstream_server.url,"auth":"none","supports_websocket":true,"catalog":{"file":"models.json","format":"codex"}}},
         "routes":[{"action":"model"}]
     }).to_string(), root.path()).unwrap();
     let gateway = serve(router(config).unwrap()).await;
@@ -202,7 +202,7 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
     )
     .unwrap();
     let config = parse_config(&json!({
-        "clients":{"codex":{"provider":"parent"},"openai":{"provider":"parent"},"anthropic":{"provider":"parent"}},"providers":{"parent":{"base_url":upstream_server.url,"auth":"none","catalog":{"file":"models.json","format":"codex"},"capabilities":{"agent_message":false}},"encrypted":{"base_url":encrypted_upstream.url,"auth":"none","capabilities":{"encrypted_agent_message":true},"models":{"encrypted/model":{}}}},
+        "clients":{"codex":{"provider":"parent"},"openai":{"provider":"parent"},"anthropic":{"provider":"parent"}},"providers":{"parent":{"base_url":upstream_server.url,"auth":"none","supports_websocket":true,"catalog":{"file":"models.json","format":"codex"},"capabilities":{"agent_message":false}},"encrypted":{"base_url":encrypted_upstream.url,"auth":"none","supports_websocket":true,"capabilities":{"encrypted_agent_message":true},"models":{"encrypted/model":{}}}},
         "routes":[{"action":"model"}]
     }).to_string(), root.path()).unwrap();
     let gateway = serve(router(config).unwrap()).await;

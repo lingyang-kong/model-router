@@ -251,6 +251,7 @@ async fn fixture_with_provider(
         provider["capabilities"]["agent_message"] = json!(false);
     }
     provider["base_url"] = json!(backend.url);
+    provider["supports_websocket"] = json!(true);
     provider["auth"] = json!("none");
     let config = parse_config(&json!({"clients":{"codex":{"provider":"api"},"openai":{"provider":"api"},"anthropic":{"provider":"api"}},"providers":{"api":provider},"routes":[{"action":"model"}]}).to_string(),root.path()).unwrap();
     let server = serve(router(config).unwrap()).await;

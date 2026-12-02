@@ -18,13 +18,24 @@ async fn catalog_source(State(seen): State<Requests>, request: Request) -> Respo
     seen.lock()
         .unwrap()
         .push((path.clone(), request.headers().clone()));
-    if path == "/chatgpt/models"
+    if matches!(path.as_str(), "/chatgpt/models" | "/example/models")
         && (!request.headers().contains_key("authorization")
             || request.headers().contains_key("x-reject-chatgpt"))
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
     let (document, source) = match path.as_str() {
+        "/example/models" => (
+            json!({"models":[
+                {"slug":"gpt-6-luna", "display_name":"GPT", "description":"Coding model", "native_codex":{"keep":true}},
+                {"slug":"gpt-6.1-terra", "display_name":"Terra", "description":"Coding model"}
+            ], "codex_extension":true}),
+            "codex",
+        ),
+        "/flare/v1/models" => (
+            json!({"object":"list", "data":[{"id":"ERNIE-5.5-Flash-Preview", "object":"model"}], "flare_extension":true}),
+            "openai",
+        ),
         "/chatgpt/models" => (
             json!({"models":[{
                 "slug":"gpt-6-luna", "display_name":"GPT", "description":"Coding model",
@@ -63,9 +74,10 @@ async fn example_catalog_serves_each_client_and_keeps_credentials_scoped() {
     let configuration = include_str!("../../examples/router-config.toml")
         .replace(
             "https://chatgpt.com/backend-api/codex",
-            &(upstream.url.clone() + "/chatgpt"),
+            &(upstream.url.clone() + "/example"),
         )
-        .replace("http://localhost:30000", &upstream.url);
+        .replace("http://localhost:30000", &upstream.url)
+        .replace("http://localhost:8000", &(upstream.url.clone() + "/flare"));
     let root = tempfile::tempdir().unwrap();
     let gateway =
         serve(router(Config::from_toml(&configuration, root.path()).unwrap()).unwrap()).await;
@@ -113,12 +125,16 @@ async fn example_catalog_serves_each_client_and_keeps_credentials_scoped() {
         let rows = document[array].as_array().unwrap();
         assert_eq!(
             rows.len(),
-            if format == "codex" { 2 } else { 1 },
+            if format == "codex" { 4 } else { 2 },
             "{format}: {document}"
         );
         let qwen = rows
             .iter()
             .find(|row| row[id] == "RadixArk/Qwen3.8-Flash-Next-NVFP4")
+            .unwrap();
+        let ernie = rows
+            .iter()
+            .find(|row| row[id] == "ERNIE-5.5-Flash-Preview")
             .unwrap();
         match format {
             "codex" => {
@@ -127,10 +143,11 @@ async fn example_catalog_serves_each_client_and_keeps_credentials_scoped() {
                 assert!(document.get("openai_extension").is_none());
                 assert_eq!(gpt["native_codex"], json!({"keep":true}));
                 assert_eq!(qwen["display_name"], "Qwen3.8-Flash");
+                assert_eq!(ernie["display_name"], "ERNIE-5.5-Flash");
             }
             "openai" => {
                 assert_eq!(document["object"], "list");
-                assert_eq!(document["openai_extension"], true);
+                assert_eq!(document["flare_extension"], true);
                 assert!(document.get("codex_extension").is_none());
                 assert_eq!(qwen["native_openai"], json!({"keep":true}));
                 assert_eq!(qwen["created"], 123);
@@ -169,17 +186,18 @@ async fn example_catalog_serves_each_client_and_keeps_credentials_scoped() {
         if format == "codex" {
             assert_eq!(document["models"], json!([]));
         } else {
-            assert_eq!(document["data"].as_array().unwrap().len(), 1);
-            assert_eq!(
-                document["data"][0]["id"],
-                "RadixArk/Qwen3.8-Flash-Next-NVFP4"
-            );
-            assert_eq!(document["data"][0]["display_name"], "Qwen3.8-Flash");
+            let rows = document["data"].as_array().unwrap();
+            assert_eq!(rows.len(), 2);
+            let qwen = rows
+                .iter()
+                .find(|row| row["id"] == "RadixArk/Qwen3.8-Flash-Next-NVFP4")
+                .unwrap();
+            assert_eq!(qwen["display_name"], "Qwen3.8-Flash");
         }
     }
     let requests = seen.lock().unwrap();
     for (path, headers) in requests.iter() {
-        if path == "/chatgpt/models" && headers.contains_key("originator") {
+        if path == "/example/models" && headers.contains_key("originator") {
             assert_eq!(headers["authorization"], "Bearer chatgpt-credential");
         } else {
             assert!(!headers.contains_key("authorization"), "{path}");

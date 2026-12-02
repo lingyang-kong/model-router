@@ -4,7 +4,7 @@ use axum::{
     body::Body,
     extract::Request,
     http::{HeaderMap, HeaderValue, StatusCode, Version, request::Parts},
-    response::Response,
+    response::{IntoResponse, Response},
 };
 use hyper_util::rt::TokioIo;
 
@@ -44,6 +44,10 @@ pub(crate) async fn forward(
         } => Arc::clone(state.config.provider(name)?),
         _ => state.resolve_provider(model.as_deref(), origin).await?,
     };
+    if adapter.is_some() && !provider.supports_websocket {
+        provider.validate_credential_scope(origin)?;
+        return Ok(StatusCode::UPGRADE_REQUIRED.into_response());
+    }
     let mut downstream = hyper::upgrade::on(&mut request);
     let (mut parts, body) = request.into_parts();
     if let Some(adapter) = adapter {
@@ -116,6 +120,12 @@ pub(crate) async fn connect(
     }
     *request.version_mut() = Version::HTTP_11;
     let response = client.execute(request).await.map_err(Error::bad_gateway)?;
+    if adapted && response.status().is_success() {
+        return Err(Error::bad_gateway(format!(
+            "Upstream returned HTTP {} without upgrading to WebSocket",
+            response.status().as_u16()
+        )));
+    }
     if adapted
         && response.status() == StatusCode::SWITCHING_PROTOCOLS
         && response
@@ -129,7 +139,7 @@ pub(crate) async fn connect(
     Ok(response)
 }
 
-pub(crate) fn rejection_status(status: StatusCode) -> StatusCode {
+fn rejection_status(status: StatusCode) -> StatusCode {
     if status.is_success() {
         StatusCode::UPGRADE_REQUIRED
     } else {
