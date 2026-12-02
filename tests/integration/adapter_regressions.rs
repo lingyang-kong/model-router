@@ -30,7 +30,7 @@ fn deep_schema(depth: usize) -> String {
 
 fn config_for(upstream: &str, catalog: Option<&str>) -> (tempfile::TempDir, model_router::Config) {
     let root = tempfile::tempdir().unwrap();
-    let mut provider = json!({"base_url":upstream,"auth":"none"});
+    let mut provider = json!({"base_url":upstream,"auth":"none","supports_websocket":true});
     if let Some(catalog) = catalog {
         std::fs::write(root.path().join("models.json"), catalog).unwrap();
         provider["catalog"] = json!({"file":"models.json","format":"codex"});

@@ -82,9 +82,9 @@ async fn fixture_with_overrides(
     let config = parse_config(&json!({
         "model_overrides": overrides,
         "providers": {
-            "old": {"base_url": old.url, "auth": "none", "models": {"gpt-5.6-luna": {}}},
+            "old": {"base_url": old.url, "auth": "none", "supports_websocket":true, "models": {"gpt-5.6-luna": {}}},
             "new": {
-                "base_url": new.url, "auth": "none",
+                "base_url": new.url, "auth": "none", "supports_websocket":true,
                 "models": {"gpt-6-luna": {}, "gpt-6.2-sol": {}, "Qwen": {}}
             }
         },

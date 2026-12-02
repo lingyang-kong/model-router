@@ -83,6 +83,8 @@ pub(crate) struct Provider {
     #[serde(flatten)]
     auth: AuthMode,
     #[serde(default)]
+    pub supports_websocket: bool,
+    #[serde(default)]
     pub decompress_requests: bool,
     #[serde(default)]
     pub drop_input_item_types: Vec<String>,
