@@ -1,6 +1,6 @@
 # Model router
 
-A local HTTP/WebSocket proxy that routes requests by rules or native model IDs. Upstreams must implement the client's API; the router does not translate inference APIs. Codex adapters provide catalog inheritance with identity rewriting, capability discovery, multi-agent compatibility, and compaction fallback.
+A local HTTP/WebSocket proxy that routes requests by rules or native model IDs. Upstreams must implement the client's API; the router does not translate inference APIs. Codex adapters provide catalog inheritance with identity rewriting, configured capabilities, multi-agent compatibility, and compaction fallback.
 
 ## Run
 
@@ -148,29 +148,25 @@ Additional metadata keys are merged into source-format rows: objects merge recur
 
 ### Refresh and ownership
 
-Each catalog request builds its response from that request's eligible sources and optional discovery calls. There is no background refresh. Static file metadata is shared. Credential-independent providers (`none` or `bearer`) establish local routes from explicit `models` tables, file catalogs, and successful remote catalog fetches. These routes take priority and strip client credentials. All other model IDs go directly to the selected provider, including before any catalog refresh. Remote passthrough catalogs never establish global ownership of native IDs.
+Each catalog request builds its response from that request's eligible sources. There is no background refresh. Static file metadata is shared. Credential-independent providers (`none` or `bearer`) establish local routes from explicit `models` tables, file catalogs, and successful remote catalog fetches. These routes take priority and strip client credentials. All other model IDs go directly to the selected provider, including before any catalog refresh. Remote passthrough catalogs never establish global ownership of native IDs.
 
 Catalogs are merged on a best-effort basis: transport failures and non-200 responses omit that source, while successful remote catalogs (including empty ones) and file catalogs still contribute. Each remote catalog request has a three-second timeout covering connection, response headers, and body transfer. Models whose inheritance donor's source is unavailable are omitted from Codex output; OpenAI and Anthropic output can still describe them using their own source metadata. If every catalog source fails, the selected provider supplies the error when available; otherwise the first source in provider-name order supplies it.
 
-Successful refreshes update credential-independent local routes. Invalid catalog data and ownership conflicts reject the refresh without publishing changes. Optional discovery failures contribute no capability facts.
+Successful refreshes update credential-independent local routes. Invalid catalog data and ownership conflicts reject the refresh without publishing changes.
 
 Local IDs removed by a later refresh remain routable until restart, but are no longer advertised. Hidden models remain routable. The router never reads client cache files.
 
 ### Hidden models
 
-Global `model_overrides` keys hide matching rows from merged catalogs across providers, including keys with empty destinations and targets absent from the catalog. Hidden rows remain available for inheritance and capability probes skip them. Forwarded catalogs are unchanged.
+Global `model_overrides` keys hide matching rows from merged catalogs across providers, including keys with empty destinations and targets absent from the catalog. Hidden rows remain available for inheritance. Forwarded catalogs are unchanged.
 
 Patterns match whole IDs case-sensitively, and `*` matches `/`. Supported [globset syntax](https://docs.rs/globset/0.4.20/globset/) includes `*`, `?`, character classes, and brace alternatives. Use TOML literal strings to preserve escapes, such as `'model-\*'` for a literal `*`. Bash sequences (`{1..3}`) and gitignore exclusions (`!pattern`) are unsupported. Malformed patterns reject configuration at startup.
 
-## Capability discovery
+## Capabilities
 
-Optional provider `discovery_urls` supply HTTP JSON documents such as model information, OpenAPI schemas, or tool inventories. The router also follows advertised same-origin tool-list GET paths. URLs are deduplicated within a refresh; observations are not cached across requests. A provider-wide negative inventory declaration, or negatives covering every listed model, skips tool-list queries for that refresh.
+Configure capabilities under `[providers.NAME.capabilities]`. For model capabilities, values in `[providers.NAME.defaults.capabilities]` override the provider values and values in `[providers.NAME.models."native/id".capabilities]` take highest precedence.
 
-A provider catalog or discovery document with a nonempty `model_path` and positive integer `max_req_input_len` supplies a runtime input limit for the exact matching model ID. The router uses the lowest positive runtime, source catalog, or model setting limit and emits it as `max_context_window` in Codex catalogs, `max_model_len` in OpenAI catalogs, and `max_input_tokens` in Anthropic catalogs. SGLang exposes these fields at `/server_info`, which can be included in `discovery_urls`.
-
-Optional discovery calls time out after three seconds. Provider credentials are sent only to the provider's origin; explicitly configured external URLs are queried anonymously. Unavailable or inconclusive sources leave capabilities unknown, preserving inherited metadata. These timeouts do not bound the complete catalog refresh.
-
-Override provider-wide facts with `[providers.NAME.capabilities]`. Supported booleans are `service_tiers`, `web_search`, `access_programs`, `history_notes`, `responses_lite`, `tool_search`, `tool_inventory`, `image_detail_original`, `images`, `reasoning_effort_updates`, and `reasoning_summary`.
+Model capability booleans are `service_tiers`, `web_search`, `access_programs`, `history_notes`, `tool_search`, `image_detail_original`, `images`, `reasoning_effort_updates`, `reasoning_summary`, and `verbosity`. Use `service_tier_ids` for tier choices and `reasoning_summary_default` and `verbosity_default` for defaults. Set `agent_message`, `encrypted_agent_message`, `responses_lite`, and `compaction_trigger` at provider scope.
 
 ```toml
 [providers.sglang.capabilities]
@@ -178,9 +174,7 @@ access_programs = false
 history_notes = false
 ```
 
-Configured values take precedence over discovered facts. Model-scoped observations override provider-wide observations, and source-row flags are reapplied before configured overrides. Across discovery documents, later known values overwrite earlier ones, so URL order can matter. Within a schema document, unsupported or conflicting deductions remain unknown.
-
-Discovery refines catalog metadata; it does not translate inference requests or prove that every advertised feature works. Codex output may also send inference-endpoint [capability probes](docs/codex.md#capability-probes). See [Codex metadata](docs/codex.md#model-metadata) for field mappings and limitations.
+See [Codex metadata](docs/codex.md#model-metadata) for capability mappings and [multi-agent compatibility](docs/codex.md#multi-agent-v2-compatibility) for agent-message settings.
 
 ## Transport
 
@@ -213,4 +207,4 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-The main boundaries are routing/authentication in `router.rs` and `config.rs`, catalog snapshots and projection in `catalog.rs` and `adapters/catalog.rs`, evidence collection in `discovery.rs` and `capabilities.rs`, and Codex protocol adaptation under `adapters/codex/`. Keep source metadata separate from client projections, publish local routing changes atomically, and preserve opaque payloads outside the protocol fields being adapted.
+The main boundaries are routing/authentication in `router.rs` and `config.rs`, catalog snapshots and projection in `catalog.rs` and `adapters/catalog.rs`, capability settings in `capabilities.rs`, and Codex protocol adaptation under `adapters/codex/`. Keep source metadata separate from client projections, publish local routing changes atomically, and preserve opaque payloads outside the protocol fields being adapted.

@@ -51,9 +51,28 @@ pub(crate) struct ModelReference {
 pub(crate) struct ModelSettings {
     pub extends: Option<ModelReference>,
     #[serde(rename = "tool_mode")]
-    pub codex_tool_mode: Option<String>,
+    pub codex_tool_mode: Option<CodexToolMode>,
+    pub capabilities: Option<Capabilities>,
     #[serde(flatten)]
     pub metadata: Map<String, Value>,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CodexToolMode {
+    Direct,
+    CodeMode,
+    CodeModeOnly,
+}
+
+impl CodexToolMode {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Direct => "direct",
+            Self::CodeMode => "code_mode",
+            Self::CodeModeOnly => "code_mode_only",
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -68,8 +87,6 @@ pub(crate) struct Provider {
     #[serde(default)]
     pub drop_input_item_types: Vec<String>,
     pub catalog: Option<CatalogSource>,
-    #[serde(default)]
-    pub discovery_urls: Vec<Url>,
     #[serde(default)]
     pub capabilities: Capabilities,
     #[serde(default)]
@@ -308,7 +325,17 @@ impl Config {
                     _ => bail!("Catalog sources require exactly one of file or path"),
                 }
             }
-            for id in provider.models.keys() {
+            if let Some(capabilities) = &provider.defaults.capabilities {
+                capabilities.validate_model_scope().with_context(|| {
+                    format!("Invalid default capabilities in provider {name:?}")
+                })?;
+            }
+            for (id, model) in &provider.models {
+                if let Some(capabilities) = &model.capabilities {
+                    capabilities.validate_model_scope().with_context(|| {
+                        format!("Invalid capabilities for {id:?} in provider {name:?}")
+                    })?;
+                }
                 model_overrides.validate_and_cache(id).with_context(|| {
                     format!("Invalid model override for {id:?} in provider {name:?}")
                 })?;
@@ -374,6 +401,21 @@ impl Config {
 }
 
 impl Provider {
+    pub(crate) fn capabilities_for(&self, model: Option<&str>) -> Cow<'_, Capabilities> {
+        let defaults = self.defaults.capabilities.as_ref();
+        let model = model
+            .and_then(|id| self.models.get(id))
+            .and_then(|settings| settings.capabilities.as_ref());
+        if defaults.is_none() && model.is_none() {
+            return Cow::Borrowed(&self.capabilities);
+        }
+        let mut capabilities = self.capabilities.clone();
+        for overrides in [defaults, model].into_iter().flatten() {
+            capabilities.apply_overrides(overrides);
+        }
+        Cow::Owned(capabilities)
+    }
+
     pub(crate) fn uses_incoming_credentials(&self) -> bool {
         matches!(self.auth, AuthMode::Passthrough {})
     }
@@ -517,6 +559,36 @@ pub(crate) fn sanitize_headers(headers: &mut HeaderMap) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_invalid_codex_configuration() {
+        let base = r#"
+            [providers.api]
+            base_url = "http://localhost:30000"
+            auth = "none"
+            [[routes]]
+            action = "model"
+        "#;
+        for (settings, diagnostic) in [
+            (
+                "[providers.api.models.model]\ntool_mode='invalid'",
+                "unknown variant",
+            ),
+            (
+                "[providers.api.models.model.capabilities]\nagent_message=true",
+                "provider scope",
+            ),
+            (
+                "[providers.api.defaults.capabilities]\nencrypted_agent_message=true",
+                "provider scope",
+            ),
+        ] {
+            let error = Config::from_toml(&format!("{base}\n{settings}"), Path::new("."))
+                .err()
+                .expect("invalid configuration");
+            assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+        }
+    }
 
     #[test]
     fn model_overrides_reject_ambiguous_or_invalid_targets() {

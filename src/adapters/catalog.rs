@@ -475,7 +475,6 @@ mod tests {
             tool_search: Some(false),
             image_detail_original: Some(false),
             images: Some(false),
-            tool_inventory: Some(false),
             ..Default::default()
         };
         let got = CatalogFormat::Codex
@@ -484,7 +483,6 @@ mod tests {
             .unwrap();
         assert!(got.get("use_responses_lite").is_none());
         assert_eq!(got["input_modalities"], json!(["text"]));
-        assert!(got.get("tool_inventory").is_none());
         assert!(got.get("supports_search_tool").is_none());
         assert!(got.get("supports_image_detail_original").is_none());
     }
@@ -527,7 +525,7 @@ mod tests {
     }
 
     #[test]
-    fn image_true_preserves_known_modalities_and_inventory_does_not_set_search() {
+    fn image_true_preserves_known_modalities() {
         let local = json!({"slug":"local","input_modalities":["text","audio"]});
         let got = CatalogFormat::Codex
             .project(
@@ -537,7 +535,6 @@ mod tests {
                 None,
                 &Capabilities {
                     images: Some(true),
-                    tool_inventory: Some(false),
                     ..Default::default()
                 },
             )

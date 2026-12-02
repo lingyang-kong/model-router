@@ -166,7 +166,10 @@ pub(crate) async fn relay(
                         return;
                     }
                     Some(Ok(Message::Ping(_))) => {}
-                    Some(Ok(message)) => outgoing.push_back(client.adapt_websocket_response(message)),
+                    Some(Ok(message)) => {
+                        let encrypted = context.provider.capabilities.encrypted_agent_message == Some(true);
+                        outgoing.push_back(client.adapt_websocket_response(message, encrypted));
+                    }
                     _ => return,
                 }
             }

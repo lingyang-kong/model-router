@@ -47,8 +47,6 @@ const FULL_HISTORY_REQUIRED: &str = "Synthetic compaction requires the complete 
 const SSE_DATA_PREFIX: &[u8] = b"data: ";
 const GPT_IDENTITY_PREFIX: &str = "GPT-";
 const TOOL_MODE: &str = "tool_mode";
-const REASONING_SUMMARIES: &[&str] = &[value::AUTO, "concise", "detailed", value::NONE];
-const VERBOSITIES: &[&str] = &["low", "medium", "high"];
 
 pub(super) fn matches_originator(originator: &str) -> bool {
     originator.to_ascii_lowercase().contains("codex")
@@ -112,7 +110,7 @@ pub(crate) fn apply_configured_tool_mode(
         .as_ref()
         .filter(|_| source != super::CatalogFormat::Codex || row.get(TOOL_MODE).is_none());
     if let Some(mode) = model_mode.or(default_mode) {
-        row[TOOL_MODE] = Value::String(mode.clone());
+        row[TOOL_MODE] = Value::String(mode.as_str().to_owned());
     }
 }
 
@@ -185,10 +183,6 @@ pub(super) fn apply_capabilities(model: &mut Value, capabilities: &Capabilities)
             capabilities.reasoning_effort_updates,
             field::SUPPORTS_REASONING_EFFORT_UPDATES,
         ),
-        (
-            capabilities.reasoning_summary,
-            field::SUPPORTS_REASONING_SUMMARY_PARAMETER,
-        ),
     ] {
         if let Some(value) = fact {
             model[field] = Value::Bool(value);
@@ -250,63 +244,18 @@ pub(super) fn apply_capabilities(model: &mut Value, capabilities: &Capabilities)
 }
 
 fn apply_response_metadata(model: &mut Value, capabilities: &Capabilities) {
+    if let Some(supported) = capabilities.reasoning_summary {
+        model[field::SUPPORTS_REASONING_SUMMARY_PARAMETER] = Value::Bool(supported);
+    }
     if let Some(default) = &capabilities.reasoning_summary_default {
-        if REASONING_SUMMARIES.contains(&default.as_str()) {
-            model[field::DEFAULT_REASONING_SUMMARY] = Value::String(default.clone());
-        } else {
-            model
-                .as_object_mut()
-                .unwrap()
-                .remove(field::DEFAULT_REASONING_SUMMARY);
-        }
+        model[field::DEFAULT_REASONING_SUMMARY] = Value::String(default.clone());
     }
-    if let Some(levels) = &capabilities.reasoning_summary_levels {
-        let current = model
-            .get(field::DEFAULT_REASONING_SUMMARY)
-            .and_then(Value::as_str)
-            .unwrap_or(value::AUTO);
-        if !levels.iter().any(|level| level == current) {
-            if let Some(default) = levels
-                .iter()
-                .find(|level| REASONING_SUMMARIES.contains(&level.as_str()))
-            {
-                model[field::DEFAULT_REASONING_SUMMARY] = Value::String(default.clone());
-            } else {
-                model[field::SUPPORTS_REASONING_SUMMARY_PARAMETER] = Value::Bool(false);
-                model
-                    .as_object_mut()
-                    .unwrap()
-                    .remove(field::DEFAULT_REASONING_SUMMARY);
-            }
-        }
-    }
-    if let Some(levels) = &capabilities.verbosity_levels {
-        model[field::SUPPORT_VERBOSITY] = Value::Bool(
-            levels
-                .iter()
-                .any(|level| VERBOSITIES.contains(&level.as_str())),
-        );
-        remove_excluded_default(model, field::DEFAULT_VERBOSITY, levels);
+
+    if let Some(supported) = capabilities.verbosity {
+        model[field::SUPPORT_VERBOSITY] = Value::Bool(supported);
     }
     if let Some(default) = &capabilities.verbosity_default {
-        if VERBOSITIES.contains(&default.as_str()) {
-            model[field::DEFAULT_VERBOSITY] = Value::String(default.clone());
-        } else {
-            model
-                .as_object_mut()
-                .unwrap()
-                .remove(field::DEFAULT_VERBOSITY);
-        }
-    }
-}
-
-fn remove_excluded_default(model: &mut Value, field: &str, values: &[String]) {
-    if model
-        .get(field)
-        .and_then(Value::as_str)
-        .is_some_and(|value| !values.iter().any(|allowed| allowed == value))
-    {
-        model.as_object_mut().unwrap().remove(field);
+        model[field::DEFAULT_VERBOSITY] = Value::String(default.clone());
     }
 }
 
@@ -317,13 +266,6 @@ fn prune_defaults(model: &mut Value) {
     };
     if fields.get(field::SUPPORTS_REASONING_SUMMARY_PARAMETER) == Some(&Value::Bool(true)) {
         fields.remove(field::SUPPORTS_REASONING_SUMMARY_PARAMETER);
-    }
-    if fields
-        .get(field::DEFAULT_REASONING_SUMMARY)
-        .and_then(Value::as_str)
-        == Some(value::AUTO)
-    {
-        fields.remove(field::DEFAULT_REASONING_SUMMARY);
     }
     for field in [
         field::USE_RESPONSES_LITE,
@@ -680,7 +622,7 @@ mod tests {
     }
 
     #[test]
-    fn schema_tiers_replace_template_choices_and_default() {
+    fn configured_tiers_replace_template_choices_and_default() {
         let template = json!({
             "slug":"m", "additional_speed_tiers":["fast"],
             "service_tiers":[{"id":"old","name":"Old","description":"Old pricing"}],
@@ -715,28 +657,23 @@ mod tests {
     }
 
     #[test]
-    fn excluded_summary_default_uses_an_allowed_mode_not_implicit_auto() {
-        let mut row = json!({"default_reasoning_summary":"auto"});
-        apply_capabilities(
-            &mut row,
-            &Capabilities {
-                reasoning_summary: Some(true),
-                reasoning_summary_levels: Some(vec!["concise".into(), "detailed".into()]),
-                ..Default::default()
-            },
-        );
-        assert_eq!(row["default_reasoning_summary"], "concise");
-        assert!(row.get("supports_reasoning_summary_parameter").is_none());
-
-        apply_capabilities(
-            &mut row,
-            &Capabilities {
-                reasoning_summary: Some(true),
-                reasoning_summary_levels: Some(vec!["unrepresentable".into()]),
-                ..Default::default()
-            },
-        );
+    fn configured_defaults_are_copied_and_omitted_defaults_preserve_the_catalog() {
+        let mut row = json!({"default_reasoning_summary":"auto","default_verbosity":"high"});
+        let mut capabilities = Capabilities {
+            reasoning_summary: Some(false),
+            verbosity: Some(true),
+            ..Default::default()
+        };
+        apply_capabilities(&mut row, &capabilities);
         assert_eq!(row["supports_reasoning_summary_parameter"], false);
-        assert!(row.get("default_reasoning_summary").is_none());
+        assert_eq!(row["support_verbosity"], true);
+        assert_eq!(row["default_reasoning_summary"], "auto");
+        assert_eq!(row["default_verbosity"], "high");
+
+        capabilities.reasoning_summary_default = Some("provider-summary".into());
+        capabilities.verbosity_default = Some("provider-verbosity".into());
+        apply_capabilities(&mut row, &capabilities);
+        assert_eq!(row["default_reasoning_summary"], "provider-summary");
+        assert_eq!(row["default_verbosity"], "provider-verbosity");
     }
 }

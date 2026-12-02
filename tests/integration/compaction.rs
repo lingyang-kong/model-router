@@ -1,9 +1,11 @@
+use std::io::Cursor;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
+use async_compression::tokio::bufread::GzipEncoder;
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
@@ -15,6 +17,7 @@ use axum::{
 use futures_util::{SinkExt, StreamExt};
 use model_router::router;
 use serde_json::{Value, json};
+use tokio::io::{AsyncReadExt, BufReader};
 use tokio::{sync::Notify, time::timeout};
 use tokio_tungstenite::{
     connect_async,
@@ -39,7 +42,7 @@ struct Upstream {
     mode: Arc<Mutex<String>>,
     entered: Arc<Notify>,
     cancelled: Arc<AtomicBool>,
-    probe_mode: Arc<Mutex<String>>,
+    compatibility_mode: Arc<Mutex<String>>,
     close_websocket: Arc<Notify>,
 }
 
@@ -63,7 +66,7 @@ async fn endpoint(State(state): State<Upstream>, request: Request) -> Response {
                 let bytes = match message { Message::Text(t) => t.as_bytes().to_vec(), Message::Binary(b) => b.to_vec(), Message::Close(_) => break, _ => continue };
                 state.seen.lock().unwrap().push(Captured { body: bytes.clone(), path: String::new(), headers: HeaderMap::new() });
                 let value: Value = serde_json::from_slice(&bytes).unwrap();
-                if state.probe_mode.lock().unwrap().as_str() == "native-text-agent"
+                if state.compatibility_mode.lock().unwrap().as_str() == "native-text-agent"
                     && has_agent_message(&value)
                 {
                     let response = json!({"type":"error","status":400,"error":{"message":"Unsupported Responses API input item type: 'agent_message'"}});
@@ -88,32 +91,22 @@ async fn endpoint(State(state): State<Upstream>, request: Request) -> Response {
         headers,
     });
     let value: Value = serde_json::from_slice(&bytes).unwrap();
-    let is_probe = value["input"].as_array().is_some_and(|items| {
-        items
-            .iter()
-            .any(|item| item["type"] == "__model_router_capability_check__")
-    });
-    if is_probe {
-        let mode = state.probe_mode.lock().unwrap().clone();
-        if mode == "native-text-agent" && has_agent_message(&value) {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"Unsupported Responses API input item type: 'agent_message'"}}))).into_response();
-        }
-        if mode == "custom" && value["input"][0]["type"] == "additional_tools" {
-            return (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"Unsupported Responses API input item type: 'additional_tools' None"}}))).into_response();
-        }
-        return match mode.as_str() {
-            "custom" => (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"Unsupported Responses API input item type: 'compaction_trigger'"}}))).into_response(),
-            "unknown" => (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"Invalid input item"}}))).into_response(),
-            _ => (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"Invalid value for max_output_tokens"}}))).into_response(),
-        };
-    }
+    assert!(
+        !value["input"].as_array().is_some_and(|items| {
+            items
+                .iter()
+                .any(|item| item["type"] == "__model_router_capability_check__")
+        }),
+        "unexpected capability probe"
+    );
     let call = state.calls.fetch_add(1, Ordering::SeqCst);
-    if state.probe_mode.lock().unwrap().as_str() == "native-text-agent" && has_agent_message(&value)
+    if state.compatibility_mode.lock().unwrap().as_str() == "native-text-agent"
+        && has_agent_message(&value)
     {
         return (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"Unsupported Responses API input item type: 'agent_message'"}}))).into_response();
     }
     let mode = state.mode.lock().unwrap().clone();
-    if state.probe_mode.lock().unwrap().as_str() != "custom" {
+    if state.compatibility_mode.lock().unwrap().as_str() != "custom" {
         let mut response = Response::new(Body::from(bytes));
         response
             .headers_mut()
@@ -159,6 +152,27 @@ async fn endpoint(State(state): State<Upstream>, request: Request) -> Response {
             )
                 .into_response();
         }
+        if mode == "gzip_400" || mode == "gzip_503" {
+            let mut compressed = Vec::new();
+            GzipEncoder::new(BufReader::new(Cursor::new(
+                br#"{"error":{"message":"unavailable"}}"#.to_vec(),
+            )))
+            .read_to_end(&mut compressed)
+            .await
+            .unwrap();
+            let status = if mode == "gzip_400" {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::SERVICE_UNAVAILABLE
+            };
+            return Response::builder()
+                .status(status)
+                .header("content-type", "application/json")
+                .header("content-encoding", "gzip")
+                .header("retry-after", "30")
+                .body(Body::from(compressed))
+                .unwrap();
+        }
         if mode == "empty" {
             return Json(json!({"status":"completed","output":[]})).into_response();
         }
@@ -195,23 +209,27 @@ struct Fixture {
     pub upstream: Upstream,
     pub client: reqwest::Client,
 }
-async fn fixture(mode: &str, probe_mode: &str) -> Fixture {
+async fn fixture(mode: &str, compatibility_mode: &str) -> Fixture {
     fixture_with_provider(
         mode,
-        probe_mode,
+        compatibility_mode,
         json!({"http_headers":{"x-provider-secret":"local-secret"}}),
     )
     .await
 }
 
-async fn fixture_with_provider(mode: &str, probe_mode: &str, mut provider: Value) -> Fixture {
+async fn fixture_with_provider(
+    mode: &str,
+    compatibility_mode: &str,
+    mut provider: Value,
+) -> Fixture {
     let upstream = Upstream {
         seen: Arc::new(Mutex::new(Vec::new())),
         calls: Arc::new(AtomicUsize::new(0)),
         mode: Arc::new(Mutex::new(mode.into())),
         entered: Arc::new(Notify::new()),
         cancelled: Arc::new(AtomicBool::new(false)),
-        probe_mode: Arc::new(Mutex::new(probe_mode.into())),
+        compatibility_mode: Arc::new(Mutex::new(compatibility_mode.into())),
         close_websocket: Arc::new(Notify::new()),
     };
     let backend = serve(
@@ -221,6 +239,17 @@ async fn fixture_with_provider(mode: &str, probe_mode: &str, mut provider: Value
     )
     .await;
     let root = tempfile::tempdir().unwrap();
+    if provider.get("capabilities").is_none() {
+        provider["capabilities"] = json!({});
+    }
+    if compatibility_mode != "unknown"
+        && provider["capabilities"].get("compaction_trigger").is_none()
+    {
+        provider["capabilities"]["compaction_trigger"] = json!(compatibility_mode != "custom");
+    }
+    if compatibility_mode == "native-text-agent" {
+        provider["capabilities"]["agent_message"] = json!(false);
+    }
     provider["base_url"] = json!(backend.url);
     provider["auth"] = json!("none");
     let config = parse_config(&json!({"clients":{"codex":{"provider":"api"},"openai":{"provider":"api"},"anthropic":{"provider":"api"}},"providers":{"api":provider},"routes":[{"action":"model"}]}).to_string(),root.path()).unwrap();
@@ -266,7 +295,15 @@ fn is_probe(capture: &Captured) -> bool {
 
 #[tokio::test]
 async fn text_trigger_summarizes_on_same_provider_and_streams_one_checkpoint_event() {
-    let f = fixture("ok", "custom").await;
+    let f = fixture_with_provider(
+        "ok",
+        "custom",
+        json!({
+            "http_headers":{"x-provider-secret":"local-secret"},
+            "capabilities":{"compaction_trigger":false}
+        }),
+    )
+    .await;
     let body = request(
         json!([{"type":"message","role":"user","content":"question"},{"type":"function_call","call_id":"call-1","name":"lookup"},{"type":"function_call_output","call_id":"call-1","output":"found"},trigger()]),
         true,
@@ -305,19 +342,7 @@ async fn text_trigger_summarizes_on_same_provider_and_streams_one_checkpoint_eve
     );
     let seen = f.upstream.seen.lock().unwrap();
     assert_eq!(summary_requests(&seen).len(), 1);
-    let probes: Vec<_> = seen.iter().filter(|capture| is_probe(capture)).collect();
-    assert_eq!(probes.len(), 1);
-    assert!(!probes[0].headers.contains_key("idempotency-key"));
-    let probe: Value = serde_json::from_slice(&probes[0].body).unwrap();
-    assert_eq!(probe["max_output_tokens"], 1);
-    assert_eq!(probe["store"], false);
-    let probe_input = probe["input"].as_array().unwrap();
-    assert_eq!(probe_input[0]["type"], "compaction_trigger");
-    assert_eq!(probe_input[1]["type"], "__model_router_capability_check__");
-    assert_eq!(
-        probes[0].headers.get("x-provider-secret").unwrap(),
-        "local-secret"
-    );
+    assert_eq!(seen.len(), 1);
     let summary = summary_requests(&seen)[0].clone();
     assert_eq!(summary["stream"], false);
     assert_eq!(summary["store"], false);
@@ -348,6 +373,38 @@ async fn text_trigger_summarizes_on_same_provider_and_streams_one_checkpoint_eve
 }
 
 #[tokio::test]
+async fn compressed_summary_errors_are_decoded_and_keep_retry_advice() {
+    for (mode, status) in [
+        ("gzip_400", StatusCode::BAD_REQUEST),
+        ("gzip_503", StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let f = fixture(mode, "custom").await;
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .no_gzip()
+            .build()
+            .unwrap();
+        let response = client
+            .post(format!("{}/responses", f.server.url))
+            .header("originator", "codex_cli_rs")
+            .json(&request(
+                json!([{"type":"message","role":"user","content":"question"},trigger()]),
+                false,
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), status);
+        assert!(response.headers().get("content-encoding").is_none());
+        assert_eq!(response.headers()["retry-after"], "30");
+        assert_eq!(
+            response.json::<Value>().await.unwrap(),
+            json!({"error":{"message":"unavailable"}})
+        );
+    }
+}
+
+#[tokio::test]
 async fn provider_configured_idempotency_key_is_removed_from_internal_requests() {
     let f = fixture_with_provider(
         "ok",
@@ -366,7 +423,7 @@ async fn provider_configured_idempotency_key_is_removed_from_internal_requests()
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let seen = f.upstream.seen.lock().unwrap();
-    assert_eq!(seen.len(), 2);
+    assert_eq!(seen.len(), 1);
     assert!(
         seen.iter()
             .all(|capture| !capture.headers.contains_key("idempotency-key"))
@@ -378,7 +435,7 @@ async fn provider_configured_idempotency_key_is_removed_from_internal_requests()
 }
 
 #[tokio::test]
-async fn omitted_http_model_probes_and_summarizes_using_provider_default() {
+async fn omitted_http_model_summarizes_using_provider_default() {
     let f = fixture("ok", "custom").await;
     let mut body = request(
         json!([{"type":"message","role":"user","content":"history"},trigger()]),
@@ -399,9 +456,8 @@ async fn omitted_http_model_probes_and_summarizes_using_provider_default() {
     assert_eq!(response["model"], "provider-default");
     assert_eq!(response["output"][0]["type"], "compaction");
     let seen = f.upstream.seen.lock().unwrap();
-    assert_eq!(seen.len(), 2);
-    assert!(is_probe(&seen[0]));
-    assert!(!is_probe(&seen[1]));
+    assert_eq!(seen.len(), 1);
+    assert!(!is_probe(&seen[0]));
     for capture in seen.iter() {
         let body: Value = serde_json::from_slice(&capture.body).unwrap();
         assert!(body.get("model").is_none());
@@ -410,9 +466,9 @@ async fn omitted_http_model_probes_and_summarizes_using_provider_default() {
 }
 
 #[tokio::test]
-async fn omitted_http_model_native_or_unknown_probe_preserves_bytes_and_caller_key() {
-    for probe_mode in ["native", "unknown"] {
-        let f = fixture("ok", probe_mode).await;
+async fn omitted_http_model_native_preserves_bytes_and_caller_key() {
+    for compatibility_mode in ["native", "unknown"] {
+        let f = fixture("ok", compatibility_mode).await;
         let raw = br#"{ "input": [{"type":"compaction_trigger"}], "stream":false }"#;
         let response = f
             .client
@@ -423,21 +479,17 @@ async fn omitted_http_model_native_or_unknown_probe_preserves_bytes_and_caller_k
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK, "{probe_mode}");
+        assert_eq!(response.status(), StatusCode::OK, "{compatibility_mode}");
         assert_eq!(
             response.bytes().await.unwrap().as_ref(),
             raw,
-            "{probe_mode}"
+            "{compatibility_mode}"
         );
         let seen = f.upstream.seen.lock().unwrap();
-        assert_eq!(seen.len(), 2, "{probe_mode}");
-        assert!(is_probe(&seen[0]));
-        assert!(!seen[0].headers.contains_key("idempotency-key"));
-        let probe: Value = serde_json::from_slice(&seen[0].body).unwrap();
-        assert!(probe.get("model").is_none());
-        assert_eq!(seen[1].body, raw);
+        assert_eq!(seen.len(), 1, "{compatibility_mode}");
+        assert_eq!(seen[0].body, raw);
         assert_eq!(
-            seen[1].headers.get("idempotency-key").unwrap(),
+            seen[0].headers.get("idempotency-key").unwrap(),
             "original-operation"
         );
     }
@@ -457,7 +509,7 @@ async fn native_trigger_and_ordinary_native_request_are_forwarded_unchanged() {
         .unwrap();
     assert_eq!(response.bytes().await.unwrap().as_ref(), raw);
     let seen = f.upstream.seen.lock().unwrap();
-    assert!(seen.iter().any(is_probe));
+    assert!(!seen.iter().any(is_probe));
     assert_eq!(
         seen.iter().find(|capture| !is_probe(capture)).unwrap().body,
         raw
@@ -469,7 +521,7 @@ async fn filters_incompatible_replay_for_http_websocket_and_synthetic_compaction
     let f = fixture_with_provider(
         "ok",
         "custom",
-        json!({"drop_input_item_types":["provider_call"]}),
+        json!({"drop_input_item_types":["provider_call"],"capabilities":{"responses_lite":false}}),
     )
     .await;
     let mut body = request(
@@ -586,7 +638,7 @@ async fn configured_filter_applies_to_responses_without_a_codex_originator() {
 }
 
 #[tokio::test]
-async fn mixed_tool_declarations_survive_an_inconclusive_probe() {
+async fn mixed_tool_declarations_are_forwarded_when_lite_is_unspecified() {
     let f = fixture("ok", "unknown").await;
     let body =
         r#"{ "tools":[], "input":[{"type":"additional_tools","role":"developer","tools":[]}] }"#;
@@ -600,8 +652,8 @@ async fn mixed_tool_declarations_survive_an_inconclusive_probe() {
         .unwrap();
     assert_eq!(response.bytes().await.unwrap(), body.as_bytes());
     let seen = f.upstream.seen.lock().unwrap();
-    assert_eq!(seen.len(), 2);
-    assert!(is_probe(&seen[0]));
+    assert_eq!(seen.len(), 1);
+    assert!(!is_probe(&seen[0]));
 }
 
 #[tokio::test]
@@ -671,7 +723,7 @@ async fn native_compaction_composes_multiagent_adaptation_over_http_and_websocke
             if compact {
                 assert_eq!(adapted["input"][3], trigger());
             }
-            // Only capability probes use HTTP for a native WebSocket request.
+            // Native WebSocket requests use the upstream WebSocket.
             assert_eq!(
                 f.upstream.calls.load(Ordering::SeqCst),
                 if websocket { 0 } else { forwarded.len() }
@@ -820,59 +872,6 @@ async fn unknown_checkpoint_without_trigger_is_passed_to_provider() {
 }
 
 #[tokio::test]
-async fn only_exact_compaction_item_error_enables_fallback_and_probe_is_fresh_per_trigger() {
-    let f = fixture("ok", "unknown").await;
-    let raw = serde_json::to_vec(&request(json!([trigger()]), false)).unwrap();
-    let response = f
-        .client
-        .post(format!("{}/responses", f.server.url))
-        .header("originator", "codex_cli_rs")
-        .body(raw.clone())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let seen = f.upstream.seen.lock().unwrap().clone();
-    assert_eq!(seen.iter().filter(|capture| is_probe(capture)).count(), 1);
-    assert_eq!(
-        seen.iter().find(|capture| !is_probe(capture)).unwrap().body,
-        raw
-    );
-
-    let f = fixture("ok", "custom").await;
-    let first = f
-        .client
-        .post(format!("{}/responses", f.server.url))
-        .header("originator", "codex_cli_rs")
-        .json(&request(json!([trigger()]), false))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(first.status(), StatusCode::OK);
-    *f.upstream.probe_mode.lock().unwrap() = "unknown".into();
-    let raw = serde_json::to_vec(&request(json!([trigger()]), false)).unwrap();
-    let second = f
-        .client
-        .post(format!("{}/responses", f.server.url))
-        .header("originator", "codex_cli_rs")
-        .body(raw.clone())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(second.status(), StatusCode::OK);
-    let seen = f.upstream.seen.lock().unwrap().clone();
-    assert_eq!(seen.iter().filter(|capture| is_probe(capture)).count(), 2);
-    assert_eq!(summary_requests(&seen).len(), 2);
-    assert_eq!(
-        seen.iter()
-            .find(|capture| !is_probe(capture) && capture.body.as_slice() == raw.as_slice())
-            .unwrap()
-            .body,
-        raw
-    );
-}
-
-#[tokio::test]
 async fn dropping_sse_cancels_pending_summary_request() {
     let f = fixture("delay", "custom").await;
     let client = f.client.clone();
@@ -950,9 +949,8 @@ async fn websocket_summary_uses_handshake_model_unless_body_overrides_it() {
             }
         }
         let seen = f.upstream.seen.lock().unwrap().clone();
-        assert_eq!(seen.len(), 2);
-        assert!(is_probe(&seen[0]));
-        assert!(!is_probe(&seen[1]));
+        assert_eq!(seen.len(), 1);
+        assert!(!is_probe(&seen[0]));
         for capture in &seen {
             assert_eq!(capture.path, "/responses");
             let body: Value = serde_json::from_slice(&capture.body).unwrap();

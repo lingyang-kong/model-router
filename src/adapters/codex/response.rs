@@ -17,7 +17,7 @@ use crate::{
 
 const SSE_DATA_FIELD: &str = "data:";
 
-pub(crate) async fn restore(response: reqwest::Response) -> Result<Response> {
+pub(crate) async fn restore(response: reqwest::Response, encrypted: bool) -> Result<Response> {
     if !response.status().is_success()
         || matches!(
             response.status(),
@@ -28,7 +28,7 @@ pub(crate) async fn restore(response: reqwest::Response) -> Result<Response> {
     }
     let content_type = content_type(response.headers());
     if content_type.starts_with(media_type::EVENT_STREAM) {
-        return stream_sse(response);
+        return stream_sse(response, encrypted);
     }
     if content_type.split(';').next().unwrap_or("").trim() != media_type::JSON {
         return Ok(crate::router::stream_response(response));
@@ -38,7 +38,7 @@ pub(crate) async fn restore(response: reqwest::Response) -> Result<Response> {
     let collected = body.collect().await.map_err(Error::bad_gateway)?;
     let trailers = collected.trailers().cloned();
     let original = collected.to_bytes();
-    restore_json(parts.status, parts.headers, original, trailers).await
+    restore_json_with_encryption(parts.status, parts.headers, original, trailers, encrypted).await
 }
 
 /// HTTP content types are case-insensitive; compare the decoded value in lowercase.
@@ -50,11 +50,12 @@ fn content_type(headers: &HeaderMap) -> String {
         .to_ascii_lowercase()
 }
 
-async fn restore_json(
+async fn restore_json_with_encryption(
     status: axum::http::StatusCode,
     headers: HeaderMap,
     original: Bytes,
     trailers: Option<HeaderMap>,
+    encrypted: bool,
 ) -> Result<Response> {
     let decoded = if headers.contains_key(header::CONTENT_ENCODING) {
         Some(
@@ -66,7 +67,7 @@ async fn restore_json(
         None
     };
     let bytes = decoded.as_deref().unwrap_or(&original);
-    if let Ok(Some(output)) = super::multiagent::restore_bytes(bytes) {
+    if let Ok(Some(output)) = super::multiagent::restore_bytes_with_encryption(bytes, encrypted) {
         return Ok(response_from_parts(
             status,
             headers,
@@ -105,24 +106,28 @@ pub(super) fn clean_rewritten_headers(headers: &mut HeaderMap) {
     crate::config::sanitize_headers(headers);
 }
 
-fn stream_sse(response: reqwest::Response) -> Result<Response> {
+fn stream_sse(response: reqwest::Response, encrypted: bool) -> Result<Response> {
     let status = response.status();
     let mut headers = response.headers().clone();
     let reader = crate::body::response_reader(response);
     let reader = decode_reader(reader, &headers).map_err(Error::bad_gateway)?;
     clean_rewritten_headers(&mut headers);
-    let stream = transform_sse(ReaderStream::new(reader));
+    let stream = transform_sse_with_encryption(ReaderStream::new(reader), encrypted);
     let mut response = Response::new(Body::from_stream(stream));
     *response.status_mut() = status;
     *response.headers_mut() = headers;
     Ok(response)
 }
 
-fn transform_sse<S>(input: S) -> impl Stream<Item = std::result::Result<Bytes, io::Error>> + Send
+fn transform_sse_with_encryption<S>(
+    input: S,
+    encrypted: bool,
+) -> impl Stream<Item = std::result::Result<Bytes, io::Error>> + Send
 where
     S: Stream<Item = std::result::Result<Bytes, io::Error>> + Send + 'static,
 {
-    frame_sse(input).map(|result| result.map(transform_event))
+    frame_sse(input)
+        .map(move |result| result.map(|event| transform_event_with_encryption(event, encrypted)))
 }
 
 fn frame_sse<S>(input: S) -> impl Stream<Item = std::result::Result<Bytes, io::Error>> + Send
@@ -246,7 +251,7 @@ impl SseParser {
 }
 
 /// Event field lines have already been normalized to LF by the streaming parser.
-fn transform_event(event: Bytes) -> Bytes {
+fn transform_event_with_encryption(event: Bytes, encrypted: bool) -> Bytes {
     if !super::multiagent::response_may_need_adaptation(&event) {
         return event;
     }
@@ -267,7 +272,9 @@ fn transform_event(event: Bytes) -> Bytes {
         return event;
     }
     let joined = data.join("\n");
-    let Ok(Some(mut rewritten)) = super::multiagent::restore_bytes(joined.as_bytes()) else {
+    let Ok(Some(mut rewritten)) =
+        super::multiagent::restore_bytes_with_encryption(joined.as_bytes(), encrypted)
+    else {
         return event;
     };
     // Valid JSON cannot contain literal CR/LF inside strings. RawValue may keep
@@ -309,7 +316,7 @@ mod tests {
         ] {
             let bytes = Bytes::copy_from_slice(event);
             let pointer = bytes.as_ptr();
-            let output = transform_event(bytes);
+            let output = transform_event_with_encryption(bytes, false);
             assert_eq!(output.as_ref(), event);
             assert_eq!(output.as_ptr(), pointer);
         }
@@ -319,13 +326,13 @@ mod tests {
     fn prefilter_preserves_deltas_and_restores_escaped_namespaces() {
         let ordinary = b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n";
         assert_eq!(
-            transform_event(Bytes::from_static(ordinary)),
+            transform_event_with_encryption(Bytes::from_static(ordinary), false),
             ordinary.as_slice()
         );
         let escaped = br#"data: {"type":"response.output_item.done","item":{"type":"function_call","namespace":"collab\u006fration_compat","name":"spawn_agent","arguments":"unchanged"}}
 
 "#;
-        let output = transform_event(Bytes::from_static(escaped));
+        let output = transform_event_with_encryption(Bytes::from_static(escaped), false);
         let document: Value =
             serde_json::from_slice(output.strip_prefix(b"data: ").unwrap()).unwrap();
         assert_eq!(document["item"]["namespace"], "collaboration");
@@ -338,7 +345,7 @@ mod tests {
         let chunks = raw
             .iter()
             .map(|byte| Ok::<_, io::Error>(Bytes::copy_from_slice(&[*byte])));
-        let output = transform_sse(futures_util::stream::iter(chunks))
+        let output = transform_sse_with_encryption(futures_util::stream::iter(chunks), false)
             .collect::<Vec<_>>()
             .await
             .into_iter()
@@ -379,11 +386,12 @@ mod tests {
                 }
                 let mut trailers = HeaderMap::new();
                 trailers.insert("x-checksum", "kept".parse().unwrap());
-                let response = restore_json(
+                let response = restore_json_with_encryption(
                     axum::http::StatusCode::OK,
                     headers.clone(),
                     Bytes::from(bytes.clone()),
                     Some(trailers),
+                    false,
                 )
                 .await
                 .unwrap();
@@ -401,11 +409,14 @@ mod tests {
             "data: {\"type\":\"response.output_item.added\",\"item\":{\"type\":\"function_call\",\"namespace\":\"collaboration_compat\",\"name\":\"collaboration_compat.spawn_agent\",\"arguments\":\"{\\\"opaque\\\":true}\"}}\n\n",
             "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"namespace\":\"collaboration_compat\",\"name\":\"collaboration_compat.send_message\",\"arguments\":\"literal payload\"}}\n\n"
         );
-        let output = transform_sse(futures_util::stream::iter(
-            raw.as_bytes()
-                .chunks(11)
-                .map(|chunk| Ok::<_, io::Error>(Bytes::copy_from_slice(chunk))),
-        ))
+        let output = transform_sse_with_encryption(
+            futures_util::stream::iter(
+                raw.as_bytes()
+                    .chunks(11)
+                    .map(|chunk| Ok::<_, io::Error>(Bytes::copy_from_slice(chunk))),
+            ),
+            false,
+        )
         .collect::<Vec<_>>()
         .await
         .into_iter()
@@ -441,8 +452,10 @@ mod tests {
             ": keepalive\r\n\r\nevent: response.delta\ndata: {\"delta\":\"雪\"}\n\n".as_bytes(),
         );
         let second = futures_util::stream::pending::<std::result::Result<Bytes, io::Error>>();
-        let output =
-            transform_sse(futures_util::stream::once(async move { Ok(first) }).chain(second));
+        let output = transform_sse_with_encryption(
+            futures_util::stream::once(async move { Ok(first) }).chain(second),
+            false,
+        );
         tokio::pin!(output);
         let emitted = tokio::time::timeout(std::time::Duration::from_millis(100), output.next())
             .await
@@ -463,7 +476,7 @@ mod tests {
             Ok::<_, io::Error>(Bytes::from_static(b":ping\r"))
         });
         let input = first.chain(futures_util::stream::pending());
-        let mut output = Box::pin(transform_sse(input));
+        let mut output = Box::pin(transform_sse_with_encryption(input, false));
         let emitted = tokio::time::timeout(std::time::Duration::from_millis(100), output.next())
             .await
             .unwrap()
@@ -478,11 +491,14 @@ mod tests {
             b"data: one\rdata: two\r: between\r\n\r".as_slice(),
             b"\ndata: three\r\r".as_slice(),
         ];
-        let output = transform_sse(futures_util::stream::iter(
-            chunks
-                .into_iter()
-                .map(|chunk| Ok::<_, io::Error>(Bytes::copy_from_slice(chunk))),
-        ))
+        let output = transform_sse_with_encryption(
+            futures_util::stream::iter(
+                chunks
+                    .into_iter()
+                    .map(|chunk| Ok::<_, io::Error>(Bytes::copy_from_slice(chunk))),
+            ),
+            false,
+        )
         .collect::<Vec<_>>()
         .await
         .into_iter()
@@ -530,16 +546,19 @@ mod tests {
     #[tokio::test]
     async fn leading_bom_allows_first_tool_event_restoration_at_every_split() {
         let event = b"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"namespace\":\"collaboration_compat\",\"name\":\"collaboration_compat.spawn_agent\"}}\n\n";
-        let expected = transform_event(Bytes::from_static(event));
+        let expected = transform_event_with_encryption(Bytes::from_static(event), false);
         assert_ne!(expected, event.as_slice());
         let input = [SseParser::UTF8_BOM, event].concat();
         for split in 0..=input.len() {
             let chunks = [input[..split].to_vec(), input[split..].to_vec()];
-            let output = transform_sse(futures_util::stream::iter(
-                chunks
-                    .into_iter()
-                    .map(|chunk| Ok::<_, io::Error>(Bytes::from(chunk))),
-            ))
+            let output = transform_sse_with_encryption(
+                futures_util::stream::iter(
+                    chunks
+                        .into_iter()
+                        .map(|chunk| Ok::<_, io::Error>(Bytes::from(chunk))),
+                ),
+                false,
+            )
             .collect::<Vec<_>>()
             .await
             .into_iter()
@@ -623,7 +642,7 @@ mod tests {
             r#"{{"type":"response.output_item.done","item":{{"type":"function_call","namespace":"collaboration_compat","name":"spawn_agent"}},"deep":{deep},"opaque":{opaque}}}"#
         );
         let input = format!("data: {}\n\n", json.replace('\n', "\ndata: "));
-        let output = transform_event(Bytes::from(input));
+        let output = transform_event_with_encryption(Bytes::from(input), false);
         let output = std::str::from_utf8(&output).unwrap();
         assert_eq!(
             output
@@ -655,7 +674,10 @@ mod tests {
             b"event: response.delta\ndata: {\"type\":\"response.delta\"}\n\n".as_slice(),
             b"event: response.completed\ndata: {\"type\":\ndata: \"response.completed\"}\n\n",
         ] {
-            assert_eq!(transform_event(Bytes::from_static(event)), event);
+            assert_eq!(
+                transform_event_with_encryption(Bytes::from_static(event), false),
+                event
+            );
         }
     }
 
@@ -667,7 +689,7 @@ mod tests {
         parser.push(event, &mut ready);
         let output: Vec<_> = ready
             .into_iter()
-            .flat_map(|event| transform_event(Bytes::from(event)))
+            .flat_map(|event| transform_event_with_encryption(Bytes::from(event), false))
             .collect();
         assert!(
             output

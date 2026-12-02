@@ -138,7 +138,7 @@ async fn open(
         };
     }
     let status = crate::websocket::rejection_status(reply.status());
-    let event = if status == StatusCode::UPGRADE_REQUIRED {
+    let event = if reply.status().is_success() {
         let mut event = serde_json::json!({"type":"error","status":status.as_u16(),"error":{
             "code":error_code::WEBSOCKET_UPGRADE_REJECTED,
             "message":format!("Upstream rejected WebSocket upgrade (HTTP {}); reconnect using a supported transport", reply.status().as_u16())

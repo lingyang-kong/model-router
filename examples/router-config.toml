@@ -12,20 +12,20 @@ base_url = "http://localhost:30000/v1"
 auth = "none"
 decompress_requests = true
 catalog = { path = "/models", format = "openai" }
-discovery_urls = [
-  "http://localhost:30000/model_info",
-  "http://localhost:30000/server_info",
-  "http://localhost:30000/openapi.json",
-]
 
 [providers.sglang.capabilities]
+responses_lite = false
+compaction_trigger = false
 access_programs = false
 history_notes = false
+agent_message = false
+web_search = false
 
 [providers.sglang.models."RadixArk/Qwen3.8-Flash-Next-NVFP4"]
 extends = { provider = "chatgpt", model = "gpt-6-luna" }
 name = "Qwen3.8-Flash"
 description = "Zero-cost lightweight model with modest capabilities"
+capabilities = { reasoning_effort_updates = false, tool_search = false }
 reasoning_level = "xhigh"
 reasoning_levels = [
   { level = "low", description = "Fast responses with lighter reasoning" },
@@ -37,8 +37,24 @@ reasoning_levels = [
 extends = { provider = "chatgpt", model = "gpt-6.1-terra" }
 name = "MiMo-V2.6-Flash"
 description = "Zero-cost model for coding, visual understanding, and agentic tasks"
+capabilities = { reasoning_effort_updates = false, tool_search = false }
 reasoning_levels = []
 tool_mode = "direct"
+
+[providers.sglang.models."baidu/ERNIE-5.5-Flash-Preview"]
+extends = { provider = "chatgpt", model = "gpt-6.1-terra" }
+name = "ERNIE-5.5-Flash"
+description = "Zero-cost model for coding, 3D modeling, and knowledge work"
+reasoning_levels = [
+  { level = "low", description = "Fast responses with lighter reasoning" },
+  { level = "medium", description = "Balances speed and reasoning depth for everyday tasks" },
+  { level = "high", description = "Greater reasoning depth for complex problems" },
+]
+
+[providers.sglang.models."baidu/ERNIE-5.5-Flash-Preview".capabilities]
+images = false
+reasoning_effort_updates = false
+tool_search = false
 
 [clients.codex]
 provider = { subscription = "chatgpt", api_key = "openai" }

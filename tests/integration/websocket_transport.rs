@@ -48,21 +48,6 @@ impl Drop for LiveConnection {
     }
 }
 
-#[derive(Clone, Default)]
-struct PreparationGate {
-    started: Arc<tokio::sync::Notify>,
-    release: Arc<tokio::sync::Notify>,
-    worker_finish: Arc<tokio::sync::Notify>,
-    worker_closed: Arc<tokio::sync::Notify>,
-    probes: Arc<AtomicUsize>,
-}
-
-#[derive(Clone, Copy)]
-enum DuringPreparation {
-    Complete,
-    Cancel,
-}
-
 #[tokio::test]
 async fn upstream_close_racing_opaque_and_pong_frames_ends_session() {
     for eof in [false, true] {
@@ -132,171 +117,6 @@ async fn upstream_close_racing_opaque_and_pong_frames_ends_session() {
                 assert_eq!(frame.reason, "upstream leaving");
             }
         }
-    }
-}
-
-#[tokio::test]
-async fn pending_preparation_allows_active_response_and_preserves_request_order() {
-    preparation_during_response(DuringPreparation::Complete).await;
-}
-
-#[tokio::test]
-async fn downstream_close_cancels_active_response_during_preparation() {
-    preparation_during_response(DuringPreparation::Cancel).await;
-}
-
-async fn preparation_during_response(during: DuringPreparation) {
-    let gate = PreparationGate::default();
-    let backend = Backend {
-        name: "primary",
-        handshake: StatusCode::SWITCHING_PROTOCOLS,
-        upgrades: Arc::default(),
-        requests: Arc::default(),
-        hints: Arc::default(),
-        live: None,
-    };
-    let primary = serve(Router::new().fallback({
-        let gate = gate.clone();
-        let backend = backend.clone();
-        move |request: Request| {
-            let gate = gate.clone();
-            let backend = backend.clone();
-            async move {
-                if request.headers().contains_key("upgrade") {
-                    backend.upgrades.fetch_add(1, Ordering::Relaxed);
-                    let (mut parts, _) = request.into_parts();
-                    return WebSocketUpgrade::from_request_parts(&mut parts, &()).await.unwrap().on_upgrade(move |mut socket| async move {
-                        socket.recv().await.unwrap().unwrap();
-                        socket.send(Message::Text(json!({"type":"response.created"}).to_string().into())).await.unwrap();
-                        tokio::select! {
-                            _ = gate.worker_finish.notified() => {
-                                socket.send(Message::Text(json!({"type":"response.completed"}).to_string().into())).await.unwrap();
-                            }
-                            _ = socket.recv() => {
-                                gate.worker_closed.notify_one();
-                                return;
-                            }
-                        }
-                        while let Some(Ok(Message::Text(text))) = socket.recv().await {
-                            let body: Value = serde_json::from_str(&text).unwrap();
-                            backend.requests.lock().unwrap().push((true, None, body.clone()));
-                            for event in events(backend.name, &body["model"]) {
-                                if socket.send(Message::Text(event.to_string().into())).await.is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                    });
-                }
-                if gate.probes.fetch_add(1, Ordering::Relaxed) == 0 {
-                    gate.started.notify_one();
-                    gate.release.notified().await;
-                }
-                (StatusCode::UNPROCESSABLE_ENTITY, axum::Json(json!({"error":{"message":"Unsupported Responses API input item type: 'agent_message'"}}))).into_response()
-            }
-        }
-    })).await;
-    let root = tempfile::tempdir().unwrap();
-    std::fs::write(
-        root.path().join("models.json"),
-        json!({"models":[{"slug":"primary"}]}).to_string(),
-    )
-    .unwrap();
-    let config = parse_config(&json!({
-        "clients":{"codex":{"provider":"primary"},"openai":{"provider":"primary"},"anthropic":{"provider":"primary"}},
-        "providers":{
-            "primary":{"base_url":primary.url,"auth":"none","catalog":{"file":"models.json","format":"codex"}}
-        },"routes":[{"action":"model"}]
-    }).to_string(),root.path()).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let mut request = format!("{}/responses", gateway.url.replace("http:", "ws:"))
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("originator", "codex_cli_rs".parse().unwrap());
-    request
-        .headers_mut()
-        .insert("x-codex-routing-hint", "model=primary".parse().unwrap());
-    let (mut socket, _) = connect_async(request).await.unwrap();
-    socket
-        .send(tungstenite::Message::Text(
-            json!({"type":"response.create","model":"primary"})
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
-    let created = timeout(Duration::from_secs(2), socket.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&created.into_data()).unwrap()["type"],
-        "response.created"
-    );
-    socket.send(tungstenite::Message::Text(json!({"type":"response.create","model":"primary","stream_id":"first","tools":[{"type":"namespace","name":"collaboration","tools":[{"type":"function","name":"spawn_agent","description":"d"}]}],"input":[{"type":"agent_message","author":"worker","content":[{"type":"input_text","text":"hello"}]}]}).to_string().into())).await.unwrap();
-    timeout(Duration::from_secs(2), gate.started.notified())
-        .await
-        .unwrap();
-    socket
-        .send(tungstenite::Message::Text(
-            json!({"type":"response.create","model":"primary","stream_id":"second","input":[]})
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
-    if matches!(during, DuringPreparation::Cancel) {
-        socket
-            .send(tungstenite::Message::Close(None))
-            .await
-            .unwrap();
-        timeout(Duration::from_secs(2), gate.worker_closed.notified())
-            .await
-            .expect("active worker was not canceled while preparation was blocked");
-        assert!(backend.requests.lock().unwrap().is_empty());
-    } else {
-        gate.worker_finish.notify_one();
-        let completed = timeout(Duration::from_secs(2), socket.next())
-            .await
-            .expect("active response was starved by preparation")
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            serde_json::from_slice::<Value>(&completed.into_data()).unwrap()["type"],
-            "response.completed"
-        );
-        assert!(backend.requests.lock().unwrap().is_empty());
-        gate.release.notify_one();
-        timeout(Duration::from_secs(2), async {
-            let mut completed = 0;
-            while completed < 2 {
-                let message = socket.next().await.unwrap().unwrap();
-                let event: Value = serde_json::from_slice(&message.into_data()).unwrap();
-                if event["type"] == "response.completed" {
-                    completed += 1;
-                }
-            }
-        })
-        .await
-        .unwrap();
-        let requests = backend.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2);
-        let first = requests
-            .iter()
-            .find(|request| request.2["stream_id"] == "first")
-            .unwrap();
-        let description = first.2["tools"][0]["tools"][0]["description"]
-            .as_str()
-            .unwrap();
-        assert_eq!(description, "d");
-        let ids: Vec<_> = requests
-            .iter()
-            .map(|request| request.2["stream_id"].as_str().unwrap())
-            .collect();
-        assert_eq!(ids, ["first", "second"]);
     }
 }
 
@@ -825,7 +645,7 @@ async fn opaque_json_without_model_stays_on_current_provider() {
 }
 
 #[tokio::test]
-async fn initial_unsupported_websocket_returns_upgrade_required_without_http_inference() {
+async fn initial_unsupported_websocket_preserves_errors_without_http_inference() {
     for status in unsupported_statuses() {
         let f = fixture(status).await;
         for adapted in [true, false] {
@@ -839,7 +659,12 @@ async fn initial_unsupported_websocket_returns_upgrade_required_without_http_inf
             else {
                 panic!("Expected HTTP rejection before upgrade for {status}");
             };
-            assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED, "{status}");
+            let expected = if status.is_success() {
+                StatusCode::UPGRADE_REQUIRED
+            } else {
+                status
+            };
+            assert_eq!(response.status(), expected, "{status}");
         }
         assert_eq!(f.b.upgrades.load(Ordering::Relaxed), 2);
         assert!(f.a.requests.lock().unwrap().is_empty());
@@ -880,7 +705,7 @@ async fn no_hint_rejects_unsupported_route_fallback_before_downstream_upgrade() 
     else {
         panic!("Expected the route fallback's upgrade rejection");
     };
-    assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(f.a.upgrades.load(Ordering::Relaxed), 1);
     assert_eq!(f.b.upgrades.load(Ordering::Relaxed), 0);
     assert!(f.a.requests.lock().unwrap().is_empty());
@@ -908,7 +733,7 @@ async fn client_can_explicitly_retry_http_after_websocket_upgrade_is_rejected() 
     else {
         panic!("Expected HTTP rejection before upgrade");
     };
-    assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert!(f.b.requests.lock().unwrap().is_empty());
 
     let response = reqwest::Client::builder()
@@ -943,8 +768,15 @@ async fn switched_unsupported_websocket_emits_error_then_close_without_http_infe
         let response = turn(&mut socket, "worker").await;
         assert_eq!(response.len(), 1);
         assert_eq!(response[0]["type"], "error");
-        assert_eq!(response[0]["status"], 426);
-        assert_eq!(response[0]["error"]["code"], "websocket_upgrade_rejected");
+        let expected = if status.is_success() {
+            StatusCode::UPGRADE_REQUIRED
+        } else {
+            status
+        };
+        assert_eq!(response[0]["status"], expected.as_u16());
+        if status.is_success() {
+            assert_eq!(response[0]["error"]["code"], "websocket_upgrade_rejected");
+        }
         assert_eq!(response[0]["stream_id"], "lane");
         assert_closed(&mut socket).await;
         assert_eq!(f.b.upgrades.load(Ordering::Relaxed), 1);
@@ -1047,10 +879,6 @@ async fn local_summary_finishes_during_switched_handshake() {
                         }
                     });
                 }
-                let body: Value = serde_json::from_slice(&to_bytes(request.into_body(), usize::MAX).await.unwrap()).unwrap();
-                if body["input"].as_array().is_some_and(|items| items.iter().any(|item| item["type"] == "__model_router_capability_check__")) {
-                    return (StatusCode::BAD_REQUEST, axum::Json(json!({"error":{"message":"Unsupported Responses API input item type: 'compaction_trigger'"}}))).into_response();
-                }
                 summary_started.notify_one();
                 summary_release.notified().await;
                 axum::Json(json!({"id":"upstream-summary","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"remembered state"}]}]})).into_response()
@@ -1084,7 +912,7 @@ async fn local_summary_finishes_during_switched_handshake() {
     let config = parse_config(&json!({
         "clients":{"codex":{"provider":"primary"},"openai":{"provider":"primary"},"anthropic":{"provider":"primary"}},
         "providers":{
-            "primary":{"base_url":primary.url,"auth":"none","models":{"primary":{}}},
+            "primary":{"base_url":primary.url,"auth":"none","models":{"primary":{}},"capabilities":{"compaction_trigger":false}},
             "worker":{"base_url":worker.url,"auth":"none","models":{"worker":{}}}
         },
         "routes":[{"action":"model"}]

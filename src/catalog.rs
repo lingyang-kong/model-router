@@ -7,16 +7,15 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, request::Parts},
     response::{IntoResponse, Response},
 };
-use futures_util::{StreamExt, TryStreamExt, future::try_join_all, stream::FuturesOrdered};
+use futures_util::{StreamExt, TryStreamExt, stream::FuturesOrdered};
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 use tokio_util::io::StreamReader;
 
-use crate::protocol::{encoding, field, header, item_type, media_type};
+use crate::protocol::{encoding, field, header, media_type};
 use crate::{
     Config,
     adapters::{CatalogFormat, adapt_tool_instructions, apply_configured_tool_mode},
-    capabilities::{self, Discovery},
     compression::{accepts_gzip, decode_body, encode_body},
     config::{ModelReference, Provider, RouteAction, header_has_token, remove_body_headers},
     error::{Error, Result},
@@ -33,8 +32,6 @@ pub(crate) struct ModelEntry {
     pub format: CatalogFormat,
     /// Source-format metadata after local settings, before output projection.
     pub metadata: Value,
-    /// Positive limit from the source before settings are overlaid.
-    pub catalog_limit: Option<u64>,
     /// Unlisted IDs remain routable, including retired or unavailable models.
     pub listed: bool,
 }
@@ -124,18 +121,6 @@ pub(crate) fn overlay(target: &mut Value, fields: Cow<'_, Map<String, Value>>) {
     }
 }
 
-fn context_limit(model: &Value, format: CatalogFormat) -> Option<u64> {
-    let fields: &[&str] = match format {
-        CatalogFormat::Openai => &[field::MAX_MODEL_LEN, field::MAX_CONTEXT_WINDOW],
-        CatalogFormat::Codex => &[field::CONTEXT_WINDOW, field::MAX_CONTEXT_WINDOW],
-        CatalogFormat::Anthropic => &[field::MAX_INPUT_TOKENS, field::MAX_CONTEXT_WINDOW],
-    };
-    fields
-        .iter()
-        .filter_map(|key| model.get(*key).and_then(Value::as_u64).filter(|n| *n > 0))
-        .min()
-}
-
 fn resolve_metadata(provider: &Provider, model: &Value, format: CatalogFormat) -> Result<Value> {
     let id = format.model_id(model)?;
     let mut resolved = Value::Object(format.settings(&provider.defaults.metadata));
@@ -190,7 +175,6 @@ fn load_manual_models(config: &mut Config) -> anyhow::Result<ModelRegistry> {
                     provider: Arc::clone(provider),
                     format: settings.format,
                     metadata,
-                    catalog_limit: context_limit(model, settings.format),
                     listed: true,
                 },
             );
@@ -204,8 +188,6 @@ struct CatalogSnapshot {
     format: CatalogFormat,
     document: Value,
     headers: HeaderMap,
-    discovery: Discovery,
-    catalog_limits: std::collections::BTreeMap<String, u64>,
 }
 
 enum CatalogReply {
@@ -220,9 +202,6 @@ impl RouterState {
         origin: Option<&Arc<Provider>>,
         incoming: Option<&Parts>,
     ) -> Result<CatalogReply> {
-        let discovery_headers = incoming
-            .map(|parts| parts.headers.clone())
-            .unwrap_or_default();
         let source = provider
             .catalog
             .as_ref()
@@ -239,31 +218,11 @@ impl RouterState {
                     .filter(|entry| Arc::ptr_eq(&entry.provider, provider))
                     .map(|entry| entry.metadata.clone()),
             );
-            let initial = capabilities::parse(&document);
-            let discovery = self
-                .discover(
-                    provider,
-                    &discovery_headers,
-                    initial,
-                    format.models(&mut document)?,
-                    format,
-                )
-                .await;
             return Ok(CatalogReply::Catalog(Box::new(CatalogSnapshot {
                 provider: Arc::clone(provider),
                 format,
                 document,
                 headers: HeaderMap::new(),
-                discovery,
-                catalog_limits: self
-                    .catalog
-                    .read()
-                    .await
-                    .models
-                    .iter()
-                    .filter(|(_, entry)| Arc::ptr_eq(&entry.provider, provider))
-                    .filter_map(|(id, entry)| entry.catalog_limit.map(|limit| (id.clone(), limit)))
-                    .collect(),
             })));
         }
 
@@ -330,30 +289,14 @@ impl RouterState {
         };
         let mut document = serde_json::from_slice(&bytes).map_err(Error::bad_gateway)?;
         validate_complete_catalog(&document)?;
-        let mut catalog_limits = std::collections::BTreeMap::new();
         for model in format.models(&mut document)? {
-            if let Some(limit) = context_limit(model, format) {
-                catalog_limits.insert(format.model_id(model)?.to_owned(), limit);
-            }
             *model = resolve_metadata(provider, model, format)?;
         }
-        let initial = capabilities::parse(&document);
-        let discovery = self
-            .discover(
-                provider,
-                &discovery_headers,
-                initial,
-                format.models(&mut document)?,
-                format,
-            )
-            .await;
         Ok(CatalogReply::Catalog(Box::new(CatalogSnapshot {
             provider: Arc::clone(provider),
             format,
             document,
             headers: parts.headers,
-            discovery,
-            catalog_limits,
         })))
     }
 
@@ -364,7 +307,6 @@ impl RouterState {
         output: CatalogFormat,
     ) -> Result<Response> {
         let gzip = accepts_gzip(&parts.headers)?;
-        let incoming_headers = parts.headers.clone();
         // Fetch passthrough catalogs only for the selected credential owner.
         let skipped = |provider: &&Arc<Provider>| {
             provider
@@ -424,7 +366,6 @@ impl RouterState {
                     provider: Arc::clone(provider),
                     format: snapshot.format,
                     metadata,
-                    catalog_limit: snapshot.catalog_limits.get(&id).copied(),
                     listed: true,
                 };
                 donors.insert((Arc::as_ptr(provider) as usize, id.clone()), entry.clone());
@@ -466,23 +407,14 @@ impl RouterState {
                     .any(|source| Arc::ptr_eq(source, provider));
             }
         }
-        let projections = staged.iter().map(|(id, entry)| {
-            let snapshots = &snapshots;
-            let donors = &donors;
-            let incoming_headers = &incoming_headers;
-            async move {
+        let models: Vec<_> = staged
+            .iter()
+            .map(|(id, entry)| {
                 let hidden = self.config.model_overrides.is_match(id);
                 if !entry.listed && output == CatalogFormat::Codex {
                     return Ok(None);
                 }
-                // Discovery lives only in this refresh; previous observations are never reused.
-                let snapshot = snapshots
-                    .iter()
-                    .find(|snapshot| Arc::ptr_eq(&snapshot.provider, &entry.provider))
-                    .expect("staged model source");
-                let mut capabilities = snapshot.discovery.for_model(id);
-                capabilities.merge(capabilities::parse(&entry.metadata).for_model(id));
-                capabilities.merge(snapshot.provider.capabilities.clone());
+                let capabilities = entry.provider.capabilities_for(Some(id));
                 // Generic catalogs can describe the available model directly,
                 // even when its optional inheritance source is unavailable.
                 let base = entry
@@ -515,115 +447,6 @@ impl RouterState {
                     base,
                     &capabilities,
                 )?;
-                if output == CatalogFormat::Codex && !hidden {
-                    let probe_responses_lite = capabilities.responses_lite.is_none()
-                        && projected
-                            .as_ref()
-                            .is_some_and(|model| model[field::USE_RESPONSES_LITE] == true);
-                    let probe_tool_search = capabilities.tool_search.is_none()
-                        && projected
-                            .as_ref()
-                            .is_some_and(|model| model[field::SUPPORTS_SEARCH_TOOL] == true);
-                    let probe_effort_updates = capabilities.reasoning_effort_updates.is_none()
-                        && projected.as_ref().is_some_and(|model| {
-                            model[field::SUPPORTS_REASONING_EFFORT_UPDATES] == true
-                        });
-                    if probe_responses_lite || probe_tool_search || probe_effort_updates {
-                        let empty = HeaderMap::new();
-                        let headers =
-                            if origin.is_some_and(|origin| Arc::ptr_eq(&entry.provider, origin)) {
-                                incoming_headers
-                            } else {
-                                &empty
-                            };
-                        let probe = async |item| {
-                            self.probe_catalog_item(&entry.provider, origin, headers, id, item)
-                                .await
-                        };
-                        let lite = async {
-                            if probe_responses_lite {
-                                probe(crate::discovery::additional_tools_probe()).await
-                            } else {
-                                None
-                            }
-                        };
-                        let search = async {
-                            if probe_tool_search {
-                                probe(serde_json::json!({
-                                    "type":item_type::TOOL_SEARCH_OUTPUT,
-                                    "call_id":"model_router_probe",
-                                    "status":"completed",
-                                    "execution":"client",
-                                    "tools":[],
-                                }))
-                                .await
-                            } else {
-                                None
-                            }
-                        };
-                        let effort_updates = async {
-                            if probe_effort_updates {
-                                probe(serde_json::json!({
-                                    "type":item_type::CONFIGURATION_UPDATE,
-                                    "reasoning":{"effort":"high"},
-                                }))
-                                .await
-                            } else {
-                                None
-                            }
-                        };
-                        let (responses_lite, tool_search, reasoning_effort_updates) =
-                            tokio::join!(lite, search, effort_updates);
-                        let mut changed = false;
-                        for (fact, observed) in [
-                            (&mut capabilities.responses_lite, responses_lite),
-                            (&mut capabilities.tool_search, tool_search),
-                            (
-                                &mut capabilities.reasoning_effort_updates,
-                                reasoning_effort_updates,
-                            ),
-                        ] {
-                            if observed.is_some() {
-                                *fact = observed;
-                                changed = true;
-                            }
-                        }
-                        if changed {
-                            projected = output.project(
-                                &entry.metadata,
-                                provider_name,
-                                entry.format,
-                                base,
-                                &capabilities,
-                            )?;
-                        }
-                    }
-                }
-                if let Some(row) = &mut projected
-                    && let Some(runtime) = snapshot.discovery.context_limits.get(id)
-                {
-                    let limit = [
-                        Some(*runtime),
-                        entry.catalog_limit,
-                        context_limit(&entry.metadata, entry.format),
-                    ]
-                    .into_iter()
-                    .flatten()
-                    .min()
-                    .expect("runtime limit");
-                    let key = match output {
-                        CatalogFormat::Codex => field::MAX_CONTEXT_WINDOW,
-                        CatalogFormat::Openai => field::MAX_MODEL_LEN,
-                        CatalogFormat::Anthropic => field::MAX_INPUT_TOKENS,
-                    };
-                    let object = row.as_object_mut().expect("projected model object");
-                    if output == CatalogFormat::Codex {
-                        object.remove(field::CONTEXT_WINDOW);
-                    } else if object.contains_key(field::MAX_CONTEXT_WINDOW) {
-                        object.insert(field::MAX_CONTEXT_WINDOW.into(), Value::from(limit));
-                    }
-                    object.insert(key.into(), Value::from(limit));
-                }
                 if hidden {
                     return Ok(None);
                 }
@@ -636,13 +459,9 @@ impl RouterState {
                     adapt_tool_instructions(row);
                 }
                 Ok(projected)
-            }
-        });
-        let models: Vec<_> = try_join_all(projections)
-            .await?
-            .into_iter()
-            .flatten()
-            .collect();
+            })
+            .filter_map(Result::transpose)
+            .collect::<Result<_>>()?;
         // Only credential-independent destinations establish shared routes.
         // Remote metadata remains in this request's snapshots.
         let mut catalog = self.catalog.write().await;

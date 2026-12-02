@@ -9,7 +9,6 @@ use futures_util::FutureExt;
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 
-use crate::protocol::item_type;
 use crate::{
     body::BufferedRequest,
     config::Provider,
@@ -39,7 +38,7 @@ pub(crate) async fn forward(
     let decoded = overridden.as_deref().unwrap_or_else(|| buffered.decoded());
     let provider = state.resolve_provider(model, origin).await?;
     provider.validate_credential_scope(origin)?;
-    let plan = prepare_request(state, &provider, origin, &parts, decoded, model).await?;
+    let plan = prepare_request(&provider, decoded, model)?;
     let rewritten = match plan {
         RequestPlan::Replay => {
             return Err(Error::bad_request(super::FULL_HISTORY_REQUIRED));
@@ -74,14 +73,18 @@ pub(crate) async fn forward(
     if parts.method == Method::HEAD {
         return Ok(crate::router::stream_response(upstream));
     }
-    response::restore(upstream).await
+    response::restore(
+        upstream,
+        provider.capabilities.encrypted_agent_message == Some(true),
+    )
+    .await
 }
 
-pub(in crate::adapters) fn adapt_websocket_response(message: Message) -> Message {
+pub(in crate::adapters) fn adapt_websocket_response(message: Message, encrypted: bool) -> Message {
     let Message::Text(text) = message else {
         return message;
     };
-    let rewritten = multiagent::restore_bytes(text.as_bytes());
+    let rewritten = multiagent::restore_bytes_with_encryption(text.as_bytes(), encrypted);
     match rewritten {
         Ok(Some(bytes)) => Message::Text(String::from_utf8(bytes).expect("JSON is UTF-8").into()),
         Ok(None) | Err(_) => Message::Text(text),
@@ -100,16 +103,7 @@ pub(in crate::adapters) async fn websocket_request(
         .unwrap();
     *request.headers_mut() = context.headers.clone();
     let (parts, _) = request.into_parts();
-    let prepared = match prepare_request(
-        &context.state,
-        &context.provider,
-        context.origin.as_ref(),
-        &parts,
-        text.as_bytes(),
-        model,
-    )
-    .await
-    {
+    let prepared = match prepare_request(&context.provider, text.as_bytes(), model) {
         Ok(prepared) => prepared,
         Err(error) => return websocket::failure(error, stream_id),
     };
@@ -157,30 +151,17 @@ pub(in crate::adapters) async fn websocket_request(
     )
 }
 
-async fn prepare_request(
-    state: &RouterState,
-    provider: &Arc<Provider>,
-    origin: Option<&Arc<Provider>>,
-    parts: &Parts,
+fn prepare_request(
+    provider: &Provider,
     bytes: &[u8],
     model: Option<&str>,
 ) -> crate::error::Result<RequestPlan> {
-    let filtered = history::prepare(state, provider, origin, parts, bytes, model).await?;
+    let capabilities = provider.capabilities_for(model);
+    let filtered = history::prepare(provider, bytes, &capabilities)?;
     let bytes = filtered.as_deref().unwrap_or(bytes);
     let mut prepared = compaction::prepare(bytes, compaction::Mode::Native, model)?;
     let mut mode = compaction::Mode::Native;
-    if prepared.native_trigger
-        && state
-            .probe_response_item(
-                provider,
-                origin,
-                parts,
-                model,
-                serde_json::json!({"type":item_type::COMPACTION_TRIGGER}),
-            )
-            .await
-            == Some(false)
-    {
+    if prepared.native_trigger && capabilities.compaction_trigger == Some(false) {
         mode = compaction::Mode::Text;
     }
     if compaction::needs_full_history(bytes, mode)? {
@@ -194,33 +175,17 @@ async fn prepare_request(
     }
     let bytes = prepared.rewritten.as_deref().unwrap_or(bytes);
     if multiagent::request_may_need_adaptation(bytes) {
-        let rewritten = prepare_multiagent(state, provider, origin, parts, bytes, model).await?;
+        let rewritten = prepare_multiagent(provider, bytes)?;
         prepared.rewritten = rewritten.or(prepared.rewritten);
     }
     Ok(RequestPlan::Forward(prepared.rewritten.or(filtered)))
 }
 
-pub(super) async fn prepare_multiagent(
-    state: &RouterState,
-    provider: &Arc<Provider>,
-    origin: Option<&Arc<Provider>>,
-    parts: &Parts,
-    bytes: &[u8],
-    model: Option<&str>,
-) -> Result<Option<Vec<u8>>> {
-    let convert = multiagent::has_convertible_agent_message(bytes).map_err(Error::bad_request)?
-        && state
-            .probe_response_item(
-                provider,
-                origin,
-                parts,
-                model,
-                serde_json::json!({
-                    "type":item_type::AGENT_MESSAGE, "author":"/root", "recipient":"/root/worker",
-                    "content":[{"type":item_type::INPUT_TEXT,"text":"probe"}]
-                }),
-            )
-            .await
-            == Some(false);
-    multiagent::prepare_bytes(bytes, convert).map_err(Error::bad_request)
+pub(super) fn prepare_multiagent(provider: &Provider, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
+    multiagent::prepare_bytes_with_encryption(
+        bytes,
+        provider.capabilities.agent_message == Some(false),
+        provider.capabilities.encrypted_agent_message == Some(true),
+    )
+    .map_err(Error::bad_request)
 }

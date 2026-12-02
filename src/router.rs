@@ -15,7 +15,7 @@ use crate::{
     adapters::{CatalogFormat, Client, ClientKind},
     body::{BufferedRequest, stream_body},
     catalog::CatalogState,
-    config::{Provider, RouteAction, header_has_token, is_loopback_url, sanitize_headers},
+    config::{Provider, RouteAction, header_has_token, sanitize_headers},
     error::{Error, Result},
     websocket,
 };
@@ -28,14 +28,6 @@ pub(crate) struct RouterState {
 }
 
 impl RouterState {
-    pub(crate) fn discovery_client(&self, url: &url::Url) -> &reqwest::Client {
-        if is_loopback_url(url) {
-            &self.loopback_client
-        } else {
-            &self.client
-        }
-    }
-
     pub async fn resolve_provider(
         &self,
         model: Option<&str>,
