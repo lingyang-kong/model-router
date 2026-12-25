@@ -56,18 +56,21 @@ auth = "none"
 catalog = { path = "/models", format = "openai" }
 
 [providers.flare.capabilities]
+websocket = true
 responses_lite = false
 compaction_trigger = false
 access_programs = false
 history_notes = false
-agent_message = false
 web_search = false
+tool_search = false
+image_generation = false
+standalone_tool_output = false
 
 [providers.flare.models."ERNIE-5.5-Flash-Preview"]
 extends = { provider = "chatgpt", model = "gpt-6.1-terra" }
 name = "ERNIE-5.5-Flash"
 description = "Balanced, unlimited text-only model for agentic coding and professional work"
-capabilities = { images = false, reasoning_effort_updates = false, tool_search = false }
+capabilities = { images = false, reasoning_effort_updates = false }
 reasoning_levels = [
   { level = "low", description = "Fast responses with lighter reasoning" },
   { level = "medium", description = "Balances speed and reasoning depth for everyday tasks" },

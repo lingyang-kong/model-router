@@ -15,7 +15,7 @@ const COLLABORATION: NamespacePair = NamespacePair {
     upstream: "collaboration_compat",
 };
 
-pub(crate) fn request_may_need_adaptation(bytes: &[u8]) -> bool {
+fn request_may_need_adaptation(bytes: &[u8]) -> bool {
     has_json_unicode_escape(bytes)
         || contains(bytes, COLLABORATION.client.as_bytes())
         || contains(bytes, COLLABORATION.upstream.as_bytes())
@@ -69,6 +69,9 @@ pub(super) fn prepare_bytes_with_encryption(
     text_agent_messages: bool,
     encrypted: bool,
 ) -> serde_json::Result<Option<Vec<u8>>> {
+    if !request_may_need_adaptation(bytes) {
+        return Ok(None);
+    }
     let Some(mut object) = parse_object_bytes::<Box<RawValue>>(bytes)? else {
         return Ok(None);
     };
@@ -196,8 +199,10 @@ fn prepare_input(
         };
         let kind = string(item.get(field::TYPE));
         let mut item_changed = false;
-        if kind.as_deref() == Some(item_type::ADDITIONAL_TOOLS)
-            && let Some(tools) = item.get(field::TOOLS)
+        if matches!(
+            kind.as_deref(),
+            Some(item_type::ADDITIONAL_TOOLS | item_type::TOOL_SEARCH_OUTPUT)
+        ) && let Some(tools) = item.get(field::TOOLS)
             && let Some(tools) = parse_array(tools)?
         {
             let (tools, tools_changed) = prepare_tools(tools, encrypted)?;
@@ -209,7 +214,12 @@ fn prepare_input(
         }
         if matches!(
             kind.as_deref(),
-            Some(item_type::FUNCTION_CALL | item_type::CUSTOM_TOOL_CALL)
+            Some(
+                item_type::FUNCTION_CALL
+                    | item_type::CUSTOM_TOOL_CALL
+                    | item_type::FUNCTION_CALL_OUTPUT
+                    | item_type::CUSTOM_TOOL_CALL_OUTPUT
+            )
         ) {
             item_changed |=
                 rewrite_identity(&mut item, COLLABORATION.client, COLLABORATION.upstream);
@@ -437,6 +447,33 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn adapts_replayed_search_definitions_and_named_outputs() {
+        let request = br#"{"input":[
+            {"type":"tool_search_output","call_id":"search","tools":[
+                {"type":"namespace","name":"collaboration","tools":[
+                    {"type":"function","name":"spawn_agent","parameters":{"properties":{"message":{"encrypted":true}}}}
+                ]}
+            ]},
+            {"type":"function_call","call_id":"spawn","namespace":"collaboration","name":"spawn_agent"},
+            {"type":"function_call_output","call_id":"spawn","namespace":"collaboration","name":"spawn_agent","output":"ok"}
+        ]}"#;
+        let rewritten = prepare_bytes_with_encryption(request, false, false)
+            .unwrap()
+            .unwrap();
+        let request: serde_json::Value = serde_json::from_slice(&rewritten).unwrap();
+        let input = request["input"].as_array().unwrap();
+        assert_eq!(input[0]["tools"][0]["name"], "collaboration_compat");
+        assert!(
+            input[0]["tools"][0]["tools"][0]["parameters"]["properties"]["message"]
+                .get("encrypted")
+                .is_none()
+        );
+        assert_eq!(input[1]["namespace"], "collaboration_compat");
+        assert_eq!(input[2]["namespace"], "collaboration_compat");
+        assert_eq!(input[1]["call_id"], input[2]["call_id"]);
+    }
+
     #[test]
     fn encrypted_agent_messages_remain_unchanged_even_when_native_items_are_rejected() {
         let input = br#"{"input":[{"type":"agent_message","author":"worker","recipient":"parent","content":[{"type":"input_text","text":"context"},{"type":"encrypted_content","encrypted_content":"opaque-ciphertext"}]}]}"#;

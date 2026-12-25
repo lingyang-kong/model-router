@@ -166,7 +166,7 @@ Patterns match whole IDs case-sensitively, and `*` matches `/`. Supported [globs
 
 Configure capabilities under `[providers.NAME.capabilities]`. For model capabilities, values in `[providers.NAME.defaults.capabilities]` override the provider values and values in `[providers.NAME.models."native/id".capabilities]` take highest precedence.
 
-Model capability booleans are `service_tiers`, `web_search`, `access_programs`, `history_notes`, `responses_lite`, `tool_search`, `image_detail_original`, `images`, `reasoning_effort_updates`, `reasoning_summary`, and `verbosity`. Use `service_tier_ids` for tier choices and `reasoning_summary_default` and `verbosity_default` for defaults. Codex request compatibility also supports per-model `image_generation`. Set `agent_message`, `encrypted_agent_message`, `compaction_trigger`, `websocket`, and `compressed_requests` at provider scope.
+Model capability booleans are `service_tiers`, `web_search`, `access_programs`, `history_notes`, `responses_lite`, `tool_search`, `image_detail_original`, `images`, `reasoning_effort_updates`, `reasoning_summary`, and `verbosity`. Use `service_tier_ids` for tier choices and `reasoning_summary_default` and `verbosity_default` for defaults. Codex request compatibility also supports per-model `image_generation`, `standalone_tool_output`, and `tool_call_namespace`. Set `agent_message`, `encrypted_agent_message`, `compaction_trigger`, `websocket`, and `compressed_requests` at provider scope.
 
 ```toml
 [providers.sglang.capabilities]

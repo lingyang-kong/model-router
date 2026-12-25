@@ -12,6 +12,7 @@ mod compaction_transport;
 mod history;
 mod lite;
 mod multiagent;
+mod replay;
 mod response;
 mod tools;
 mod transport;

@@ -62,6 +62,8 @@ Set `responses_lite = false` for a provider or model that requires classic Respo
 - `web_search = false` removes hosted web-search declarations and `web_search_call` items.
 - `tool_search = false` removes native tool-discovery declarations and `tool_search_call` and `tool_search_output` items.
 - `image_generation = false` removes hosted image-generation declarations and `image_generation_call` items.
+- `standalone_tool_output = false` converts readable `function_call_output` items without a nonempty `call_id` to labeled messages with `role: "tool"`. Use this only on endpoints that accept tool messages, such as Flare. Encrypted output stays opaque.
+- `tool_call_namespace = false` removes `namespace` from replayed function and custom tool calls and outputs after the router normalizes collaboration names. For example, `collaboration.spawn_agent` becomes `spawn_agent` with the same call ID. Leave this unset on Flare, which uses namespaces to distinguish tools with the same name.
 - `reasoning_effort_updates = false` omits `configuration_update` items.
 
 The router filters declarations in both top-level `tools` and `additional_tools`. A declaration-only item is removed when filtering empties it. A `tool_choice` for a disabled tool falls back to `auto`. For additional unsupported replay item types, use the [provider input filter](../README.md#transport). The Codex compaction adapter handles triggers and router checkpoints.

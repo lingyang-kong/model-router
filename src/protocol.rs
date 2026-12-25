@@ -198,9 +198,11 @@ pub(crate) mod item_type {
     pub const COMPACTION: &str = "compaction";
     pub const COMPACTION_TRIGGER: &str = "compaction_trigger";
     pub const CONFIGURATION_UPDATE: &str = "configuration_update";
+    pub const CUSTOM_TOOL_CALL_OUTPUT: &str = "custom_tool_call_output";
     pub const CUSTOM_TOOL_CALL: &str = "custom_tool_call";
     pub const ENCRYPTED_CONTENT: &str = "encrypted_content";
     pub const FUNCTION_CALL: &str = "function_call";
+    pub const FUNCTION_CALL_OUTPUT: &str = "function_call_output";
     pub const IMAGE_GENERATION: &str = "image_generation";
     pub const IMAGE_GENERATION_CALL: &str = "image_generation_call";
     pub const INPUT_TEXT: &str = "input_text";
@@ -223,5 +225,6 @@ pub(crate) mod role {
     pub const ASSISTANT: &str = "assistant";
     pub const DEVELOPER: &str = "developer";
     pub const SYSTEM: &str = "system";
+    pub const TOOL: &str = "tool";
     pub const USER: &str = "user";
 }

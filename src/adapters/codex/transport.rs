@@ -19,7 +19,7 @@ use crate::{
 };
 
 use super::{
-    compaction, compaction_transport, history, lite, multiagent, response, tools, websocket,
+    compaction, compaction_transport, history, lite, multiagent, replay, response, tools, websocket,
 };
 use crate::adapters::websocket::{WebSocketAction, WebSocketContext};
 
@@ -191,19 +191,8 @@ fn prepare_request(
     if let Some(summary) = prepared.summary {
         return Ok(RequestPlan::Summary(summary));
     }
-    let bytes = prepared.rewritten.as_deref().unwrap_or(bytes);
-    if multiagent::request_may_need_adaptation(bytes) {
-        let rewritten = prepare_multiagent(provider, bytes)?;
-        prepared.rewritten = rewritten.or(prepared.rewritten);
-    }
-    Ok(RequestPlan::Forward(prepared.rewritten.or(filtered)))
-}
-
-pub(super) fn prepare_multiagent(provider: &Provider, bytes: &[u8]) -> Result<Option<Vec<u8>>> {
-    multiagent::prepare_bytes_with_encryption(
-        bytes,
-        provider.capabilities.agent_message == Some(false),
-        provider.capabilities.encrypted_agent_message == Some(true),
-    )
-    .map_err(Error::bad_request)
+    let replayed = replay::prepare(prepared.rewritten.as_deref().unwrap_or(bytes), capabilities)?;
+    Ok(RequestPlan::Forward(
+        replayed.or(prepared.rewritten).or(filtered),
+    ))
 }

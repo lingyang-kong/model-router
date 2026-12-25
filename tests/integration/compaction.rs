@@ -525,7 +525,8 @@ async fn filters_incompatible_replay_for_http_websocket_and_synthetic_compaction
     let f = fixture_with_provider(
         "ok",
         "custom",
-        json!({"drop_input_item_types":["provider_call"],"capabilities":{"responses_lite":false}}),
+        json!({"drop_input_item_types":["provider_call"],"capabilities":{"responses_lite":false},
+            "models":{"gpt-test":{"capabilities":{"tool_call_namespace":false}}}}),
     )
     .await;
     let mut body = request(
@@ -533,11 +534,16 @@ async fn filters_incompatible_replay_for_http_websocket_and_synthetic_compaction
             {"type":"additional_tools","role":"developer","tools":[{"name":"parent-only"}]},
             {"type":"provider_call","call_id":"old-call","role":{"provider":"custom"}},
             {"type":"function_call_output","call_id":"old-call","output":"old result"},
-            {"type":"message","role":"user","content":"provider_call"}
+            {"type":"message","role":"user","content":"provider_call"},
+            {"type":"function_call","name":"collaboration.spawn_agent","call_id":"spawn","arguments":"{}"},
+            {"type":"function_call_output","name":"collaboration.spawn_agent","call_id":"spawn","output":"done"}
         ]),
         false,
     );
-    let expected_input = body["input"].as_array().unwrap()[3..].to_vec();
+    let mut expected_input = body["input"].as_array().unwrap()[3..].to_vec();
+    for item in &mut expected_input[1..] {
+        item["name"] = json!("spawn_agent");
+    }
     let response = f
         .client
         .post(format!("{}/responses", f.server.url))

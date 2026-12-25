@@ -12,9 +12,8 @@ use tokio_util::io::StreamReader;
 
 use super::{
     compaction::{self, SummaryRequest},
-    lite,
+    lite, replay,
     response::clean_rewritten_headers,
-    transport::prepare_multiagent,
 };
 use crate::protocol::{field, header, media_type};
 use crate::{compression::decode_body, config::Provider, error::Error, router::RouterState};
@@ -40,7 +39,7 @@ pub(super) async fn summarize(
     let capabilities = provider.capabilities_for(summary.model.as_deref());
     loop {
         let body = summary.body().map_err(IntoResponse::into_response)?;
-        let body = prepare_multiagent(&provider, &body)
+        let body = replay::prepare(&body, &capabilities)
             .map_err(IntoResponse::into_response)?
             .unwrap_or(body);
         let (client, mut request) = state

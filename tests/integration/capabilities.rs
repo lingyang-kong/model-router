@@ -224,3 +224,88 @@ async fn codex_filters_unsupported_search_in_fork_history() {
     filtered["type"] = json!("response.create");
     assert_eq!(received, filtered);
 }
+
+#[tokio::test]
+async fn codex_adapts_unsupported_replayed_items() {
+    let fixture = Fixture::new().await;
+    let config = parse_config(&json!({
+        "clients":{"codex":{"provider":"local"},"openai":{"provider":"local"}},
+        "providers":{"local":{"base_url":fixture._live_server.url,"auth":"none","capabilities":{"websocket":true},
+            "models":{"limited":{"capabilities":{"standalone_tool_output":false,"tool_call_namespace":false,"image_generation":false}},"native":{}}}},
+        "routes":[{"path":"/responses","action":"model"}]
+    }).to_string(), fixture.root.path()).unwrap();
+    let gateway = serve(router(config).unwrap()).await;
+    let body = json!({
+        "model":"limited",
+        "tools":[{"type":"image_generation"},{"type":"function","name":"inspect","parameters":{"type":"object"}}],
+        "input":[
+            {"type":"additional_tools","tools":[{"type":"image_generation"},{"type":"function","name":"inspect","parameters":{"type":"object"}}]},
+            {"type":"image_generation_call","id":"ig_1","status":"completed","result":"data"},
+            {"type":"function_call_output","name":"automation","output":"scheduled result"},
+            {"type":"function_call","name":"inspect","namespace":"scope","call_id":"fc1","arguments":"{}"},
+            {"type":"function_call_output","name":"inspect","namespace":"scope","call_id":"fc1","output":"found"},
+            {"type":"custom_tool_call","name":"apply","namespace":"scope","call_id":"ct1","input":"x"},
+            {"type":"custom_tool_call_output","name":"apply","namespace":"scope","call_id":"ct1","output":"done"}
+        ]
+    });
+    let post = |body: Value| {
+        let request = fixture
+            .client
+            .post(format!("{}/responses", gateway.url))
+            .header("originator", "codex_cli_rs")
+            .json(&body);
+        async move {
+            let response = request.send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let response: Value = response.json().await.unwrap();
+            serde_json::from_str::<Value>(response["body"].as_str().unwrap()).unwrap()
+        }
+    };
+    let mut native = body.clone();
+    native["model"] = json!("native");
+    assert_eq!(post(native.clone()).await, native);
+    let adapted = post(body.clone()).await;
+    assert_eq!(adapted["tools"], json!([body["tools"][1]]));
+    let input = adapted["input"].as_array().unwrap();
+    assert_eq!(input.len(), 6);
+    assert_eq!(input[0]["tools"], json!([body["input"][0]["tools"][1]]));
+    assert_eq!(input[1]["type"], "message");
+    assert_eq!(input[1]["role"], "tool");
+    let content = input[1]["content"].to_string();
+    assert!(content.contains("scheduled result"));
+    assert!(content.contains("automation"));
+    for (actual, original) in input[2..]
+        .iter()
+        .zip(&body["input"].as_array().unwrap()[3..])
+    {
+        let mut expected = original.clone();
+        expected.as_object_mut().unwrap().remove("namespace");
+        assert_eq!(actual, &expected);
+    }
+    let mut request = format!("{}/responses", gateway.url.replace("http:", "ws:"))
+        .into_client_request()
+        .unwrap();
+    request
+        .headers_mut()
+        .insert("originator", "codex_cli_rs".parse().unwrap());
+    request
+        .headers_mut()
+        .insert("x-codex-routing-hint", "model=limited".parse().unwrap());
+    let (mut socket, _) = connect_async(request).await.unwrap();
+    let mut frame = body;
+    frame["type"] = json!("response.create");
+    socket
+        .send(Message::Text(frame.to_string().into()))
+        .await
+        .unwrap();
+    let received = timeout(Duration::from_secs(2), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let echoed: Value = serde_json::from_str(received.to_text().unwrap()).unwrap();
+    let received: Value = serde_json::from_str(echoed["body"].as_str().unwrap()).unwrap();
+    let mut expected = adapted;
+    expected["type"] = json!("response.create");
+    assert_eq!(received, expected);
+}
