@@ -22,8 +22,14 @@ pub(super) fn prepare(
     if capabilities.reasoning_effort_updates == Some(false) {
         unsupported.insert(item_type::CONFIGURATION_UPDATE);
     }
-    if capabilities.responses_lite == Some(false) {
-        unsupported.insert(item_type::ADDITIONAL_TOOLS);
+    if capabilities.image_generation == Some(false) {
+        unsupported.insert(item_type::IMAGE_GENERATION_CALL);
+    }
+    if capabilities.web_search == Some(false) {
+        unsupported.insert(item_type::WEB_SEARCH_CALL);
+    }
+    if capabilities.tool_search == Some(false) {
+        unsupported.extend([item_type::TOOL_SEARCH_CALL, item_type::TOOL_SEARCH_OUTPUT]);
     }
     let mut candidates = unsupported.iter().copied();
     if provider.drop_input_item_types.is_empty()

@@ -11,18 +11,22 @@ use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 
 use crate::{
     body::BufferedRequest,
+    capabilities::Capabilities,
     config::Provider,
     error::{Error, Result},
+    protocol::header,
     router::RouterState,
 };
 
-use super::{compaction, compaction_transport, history, multiagent, response, websocket};
+use super::{
+    compaction, compaction_transport, history, lite, multiagent, response, tools, websocket,
+};
 use crate::adapters::websocket::{WebSocketAction, WebSocketContext};
 
 enum RequestPlan {
     Forward(Option<Vec<u8>>),
     Summary(compaction::SummaryRequest),
-    Replay,
+    Replay(&'static str),
 }
 
 pub(crate) async fn forward(
@@ -38,11 +42,11 @@ pub(crate) async fn forward(
     let decoded = overridden.as_deref().unwrap_or_else(|| buffered.decoded());
     let provider = state.resolve_provider(model, origin).await?;
     provider.validate_credential_scope(origin)?;
-    let plan = prepare_request(&provider, decoded, model)?;
+    let capabilities = provider.capabilities_for(model);
+    let lite_request = lite::http_enabled(&parts.headers);
+    let plan = prepare_request(&provider, decoded, model, &capabilities, lite_request)?;
     let rewritten = match plan {
-        RequestPlan::Replay => {
-            return Err(Error::bad_request(super::FULL_HISTORY_REQUIRED));
-        }
+        RequestPlan::Replay(message) => return Err(Error::bad_request(message)),
         RequestPlan::Forward(rewritten) => rewritten,
         RequestPlan::Summary(summary) => {
             let stream = summary.stream;
@@ -65,10 +69,11 @@ pub(crate) async fn forward(
     };
     let body = buffered.into_forward_body(
         rewritten.or(overridden),
-        provider.decompress_requests,
+        provider.capabilities.requires_uncompressed_requests(),
         &mut parts.headers,
     );
-    let (client, request) = state.prepare_request(&provider, origin, &parts, body)?;
+    let (client, mut request) = state.prepare_request(&provider, origin, &parts, body)?;
+    lite::filter_http_header(request.headers_mut(), &capabilities);
     let upstream = client.execute(request).await.map_err(Error::bad_gateway)?;
     if parts.method == Method::HEAD {
         return Ok(crate::router::stream_response(upstream));
@@ -97,22 +102,15 @@ pub(in crate::adapters) async fn websocket_request(
     model: Option<&str>,
     stream_id: Option<Value>,
 ) -> WebSocketAction {
-    let mut request = axum::http::Request::builder()
-        .uri(context.uri.clone())
-        .body(())
-        .unwrap();
-    *request.headers_mut() = context.headers.clone();
-    let (parts, _) = request.into_parts();
-    let prepared = match prepare_request(&context.provider, text.as_bytes(), model) {
+    let provider = &context.provider;
+    let capabilities = provider.capabilities_for(model);
+    let prepared = match prepare_request(provider, text.as_bytes(), model, &capabilities, false) {
         Ok(prepared) => prepared,
         Err(error) => return websocket::failure(error, stream_id),
     };
     let summary = match prepared {
-        RequestPlan::Replay => {
-            return websocket::previous_response_not_found(
-                "Synthetic compaction requires full input; retry without previous_response_id",
-                stream_id,
-            );
+        RequestPlan::Replay(message) => {
+            return websocket::previous_response_not_found(message, stream_id);
         }
         RequestPlan::Forward(rewritten) => {
             return WebSocketAction::Forward(match rewritten {
@@ -124,8 +122,15 @@ pub(in crate::adapters) async fn websocket_request(
         }
         RequestPlan::Summary(summary) => summary,
     };
+    let mut request = axum::http::Request::builder()
+        .uri(context.uri.clone())
+        .body(())
+        .unwrap();
+    *request.headers_mut() = context.headers.clone();
+    request.headers_mut().remove(header::CODEX_RESPONSES_LITE);
+    let (parts, _) = request.into_parts();
     let state = Arc::clone(&context.state);
-    let provider = Arc::clone(&context.provider);
+    let provider = Arc::clone(provider);
     WebSocketAction::Respond(
         async move {
             let events = match compaction_transport::summarize(
@@ -155,9 +160,22 @@ fn prepare_request(
     provider: &Provider,
     bytes: &[u8],
     model: Option<&str>,
+    capabilities: &Capabilities,
+    lite_request: bool,
 ) -> crate::error::Result<RequestPlan> {
-    let capabilities = provider.capabilities_for(model);
-    let filtered = history::prepare(provider, bytes, &capabilities)?;
+    if capabilities.responses_lite == Some(false) && lite::needs_full_history(bytes, lite_request)?
+    {
+        return Ok(RequestPlan::Replay(
+            "Responses Lite translation requires full input; retry without previous_response_id",
+        ));
+    }
+    let filtered = history::prepare(provider, bytes, capabilities)?;
+    let filtered = tools::prepare(
+        filtered.as_deref().unwrap_or(bytes),
+        capabilities,
+        lite_request,
+    )?
+    .or(filtered);
     let bytes = filtered.as_deref().unwrap_or(bytes);
     let mut prepared = compaction::prepare(bytes, compaction::Mode::Native, model)?;
     let mut mode = compaction::Mode::Native;
@@ -165,7 +183,7 @@ fn prepare_request(
         mode = compaction::Mode::Text;
     }
     if compaction::needs_full_history(bytes, mode)? {
-        return Ok(RequestPlan::Replay);
+        return Ok(RequestPlan::Replay(super::FULL_HISTORY_REQUIRED));
     }
     if mode == compaction::Mode::Text {
         prepared = compaction::prepare(bytes, mode, model)?;

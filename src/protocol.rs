@@ -12,6 +12,8 @@ pub(crate) mod header {
     pub const ANTHROPIC_VERSION: HeaderName = HeaderName::from_static("anthropic-version");
     pub const API_KEY: HeaderName = HeaderName::from_static("api-key");
     pub const CHATGPT_ACCOUNT_ID: HeaderName = HeaderName::from_static("chatgpt-account-id");
+    pub const CODEX_RESPONSES_LITE: HeaderName =
+        HeaderName::from_static("x-openai-internal-codex-responses-lite");
     pub const CONTENT_DIGEST: HeaderName = HeaderName::from_static("content-digest");
     pub const CONTENT_MD5: HeaderName = HeaderName::from_static("content-md5");
     pub const DIGEST: HeaderName = HeaderName::from_static("digest");
@@ -114,6 +116,7 @@ pub(crate) mod field {
     pub const AVAILABLE_ACCESS_PROGRAMS: &str = "available_access_programs";
     pub const BASE_INSTRUCTIONS: &str = "base_instructions";
     pub const CALL_ID: &str = "call_id";
+    pub const CLIENT_METADATA: &str = "client_metadata";
     pub const CODE: &str = "code";
     pub const CONTENT: &str = "content";
     pub const CONTEXT_WINDOW: &str = "context_window";
@@ -180,6 +183,7 @@ pub(crate) mod field {
     pub const SUPPORTS_SEARCH_TOOL: &str = "supports_search_tool";
     pub const SUPPORT_VERBOSITY: &str = "support_verbosity";
     pub const TEXT: &str = "text";
+    pub const TOOL_CHOICE: &str = "tool_choice";
     pub const TOOLS: &str = "tools";
     pub const TYPE: &str = "type";
     pub const USAGE: &str = "usage";
@@ -197,6 +201,8 @@ pub(crate) mod item_type {
     pub const CUSTOM_TOOL_CALL: &str = "custom_tool_call";
     pub const ENCRYPTED_CONTENT: &str = "encrypted_content";
     pub const FUNCTION_CALL: &str = "function_call";
+    pub const IMAGE_GENERATION: &str = "image_generation";
+    pub const IMAGE_GENERATION_CALL: &str = "image_generation_call";
     pub const INPUT_TEXT: &str = "input_text";
     pub const INSTRUCTIONS: &str = "instructions";
     pub const MESSAGE: &str = "message";
@@ -204,6 +210,12 @@ pub(crate) mod item_type {
     pub const OUTPUT_TEXT: &str = "output_text";
     pub const REASONING: &str = "reasoning";
     pub const REFUSAL: &str = "refusal";
+    pub const TOOL_SEARCH: &str = "tool_search";
+    pub const TOOL_SEARCH_CALL: &str = "tool_search_call";
+    pub const TOOL_SEARCH_OUTPUT: &str = "tool_search_output";
+    pub const WEB_SEARCH: &str = "web_search";
+    pub const WEB_SEARCH_CALL: &str = "web_search_call";
+    pub const WEB_SEARCH_PREVIEW: &str = "web_search_preview";
 }
 
 /// Message roles shared by request adaptation.

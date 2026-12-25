@@ -125,7 +125,7 @@ async fn open(
     context: WebSocketContext,
     stream_id: Option<Value>,
 ) -> Result<reqwest::Upgraded, Vec<Message>> {
-    if !context.provider.supports_websocket {
+    if !context.provider.capabilities.supports_websocket() {
         // Codex retries a closed stream. An application error can stop the retry.
         return Err(vec![Message::Close(None)]);
     }

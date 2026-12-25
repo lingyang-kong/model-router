@@ -55,9 +55,16 @@ Setting `web_search = false` clears the hosted web-search metadata. Codex interp
 
 ## Replayed input compatibility
 
-The router filters replayed input on Codex model routes, including compaction. Set `responses_lite = false` for a provider or model to omit `additional_tools` even when it is the only tool declaration. Set `reasoning_effort_updates = false` to omit `configuration_update` items.
+The router applies the destination's capabilities to replayed input on Codex model routes, including compaction.
 
-For other item types, use the [provider input filter](../README.md#transport). The Codex compaction adapter handles triggers and router checkpoints itself.
+Set `responses_lite = false` for a provider or model that requires classic Responses. An explicit top-level `tools` array takes precedence. Otherwise, the router promotes a current Lite tool list or reconstructs one from the declarations and standard removal notices in the supplied history. Promoted tools in Codex's default `functions` namespace become top-level functions or custom tools. The router removes the Lite transport markers and requests full input when a marked Lite continuation uses `previous_response_id`. Translation uses the schemas Codex sent and depends on Codex for tool execution.
+
+- `web_search = false` removes hosted web-search declarations and `web_search_call` items.
+- `tool_search = false` removes native tool-discovery declarations and `tool_search_call` and `tool_search_output` items.
+- `image_generation = false` removes hosted image-generation declarations and `image_generation_call` items.
+- `reasoning_effort_updates = false` omits `configuration_update` items.
+
+The router filters declarations in both top-level `tools` and `additional_tools`. A declaration-only item is removed when filtering empties it. A `tool_choice` for a disabled tool falls back to `auto`. For additional unsupported replay item types, use the [provider input filter](../README.md#transport). The Codex compaction adapter handles triggers and router checkpoints.
 
 ## Multi-agent v2 compatibility
 
@@ -81,7 +88,7 @@ HTTP JSON, SSE, and WebSocket replies are supported. Summary generation always u
 
 ## WebSocket routing
 
-Codex's native routing hint selects a recognized local model's provider for the initial handshake. The request's authentication selects the provider when the hint is absent or unrecognized. Providers default to HTTP. Set `supports_websocket = true` to allow the router to attempt a WebSocket upgrade. Otherwise, the router returns HTTP 426 without contacting the provider. If an opted-in provider rejects the handshake, the router forwards its status and error. A successful response without an upgrade returns HTTP 502.
+Codex's native routing hint selects a recognized local model's provider for the initial handshake. The request's authentication selects the provider when the hint is absent or unrecognized. Providers default to HTTP. Set `websocket = true` under `[providers.NAME.capabilities]` to allow the router to attempt a WebSocket upgrade on Codex model routes. Otherwise, the router returns HTTP 426 without contacting the provider. If an opted-in provider rejects the handshake, the router forwards its status and error. A successful response without an upgrade returns HTTP 502.
 
 Every model request is routed again. The router reuses an upstream WebSocket for requests to the same provider. When a request selects a different provider, the router cancels unfinished inference and queued upstream writes before connecting to the new provider. If the new provider requires HTTP, the router sends a Close frame so Codex can retry. On a fresh handshake that selects the HTTP-only provider, Codex receives HTTP 426 and can resend the request as an HTTP POST.
 

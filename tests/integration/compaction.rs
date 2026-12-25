@@ -52,6 +52,7 @@ async fn endpoint(State(state): State<Upstream>, request: Request) -> Response {
         let upgrade = axum::extract::WebSocketUpgrade::from_request_parts(&mut parts, &())
             .await
             .unwrap();
+        let headers = parts.headers;
         return upgrade.on_upgrade(move |mut socket| async move {
             use axum::extract::ws::Message;
             loop {
@@ -64,7 +65,7 @@ async fn endpoint(State(state): State<Upstream>, request: Request) -> Response {
                 };
                 let Some(Ok(message)) = incoming else { break };
                 let bytes = match message { Message::Text(t) => t.as_bytes().to_vec(), Message::Binary(b) => b.to_vec(), Message::Close(_) => break, _ => continue };
-                state.seen.lock().unwrap().push(Captured { body: bytes.clone(), path: String::new(), headers: HeaderMap::new() });
+                state.seen.lock().unwrap().push(Captured { body: bytes.clone(), path: String::new(), headers: headers.clone() });
                 let value: Value = serde_json::from_slice(&bytes).unwrap();
                 if state.compatibility_mode.lock().unwrap().as_str() == "native-text-agent"
                     && has_agent_message(&value)
@@ -251,8 +252,10 @@ async fn fixture_with_provider(
         provider["capabilities"]["agent_message"] = json!(false);
     }
     provider["base_url"] = json!(backend.url);
-    provider["supports_websocket"] = json!(true);
-    provider["auth"] = json!("none");
+    provider["capabilities"]["websocket"] = json!(true);
+    if provider.get("auth").is_none() {
+        provider["auth"] = json!("none");
+    }
     let config = parse_config(&json!({"clients":{"codex":{"provider":"api"},"openai":{"provider":"api"},"anthropic":{"provider":"api"}},"providers":{"api":provider},"routes":[{"action":"model"}]}).to_string(),root.path()).unwrap();
     let server = serve(router(config).unwrap()).await;
     Fixture {
@@ -406,11 +409,15 @@ async fn compressed_summary_errors_are_decoded_and_keep_retry_advice() {
 }
 
 #[tokio::test]
-async fn provider_configured_idempotency_key_is_removed_from_internal_requests() {
+async fn internal_requests_filter_provider_headers_for_the_selected_model() {
     let f = fixture_with_provider(
         "ok",
         "custom",
-        json!({"http_headers":{"idempotency-key":"provider-static","x-provider-secret":"local-secret"}}),
+        json!({
+            "http_headers":{"idempotency-key":"provider-static","x-provider-secret":"local-secret",
+                "x-openai-internal-codex-responses-lite":"true"},
+            "models":{"gpt-test":{"capabilities":{"responses_lite":false}}}
+        }),
     )
     .await;
     let response = f
@@ -425,14 +432,10 @@ async fn provider_configured_idempotency_key_is_removed_from_internal_requests()
     assert_eq!(response.status(), StatusCode::OK);
     let seen = f.upstream.seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
-    assert!(
-        seen.iter()
-            .all(|capture| !capture.headers.contains_key("idempotency-key"))
-    );
-    assert!(
-        seen.iter()
-            .all(|capture| capture.headers.get("x-provider-secret").unwrap() == "local-secret")
-    );
+    let headers = &seen[0].headers;
+    assert!(!headers.contains_key("idempotency-key"));
+    assert!(!headers.contains_key("x-openai-internal-codex-responses-lite"));
+    assert_eq!(headers["x-provider-secret"], "local-secret");
 }
 
 #[tokio::test]
@@ -1066,4 +1069,289 @@ async fn closing_either_websocket_hop_cancels_pending_http_summary() {
         .await
         .unwrap();
     }
+}
+
+#[tokio::test]
+async fn lite_follows_the_resolved_model_over_http_and_a_reused_websocket() {
+    const HEADER: &str = "x-openai-internal-codex-responses-lite";
+    const MARKER: &str = "ws_request_header_x_openai_internal_codex_responses_lite";
+    for provider_lite in [true, false] {
+        let headers = if provider_lite {
+            json!({(HEADER):"true"})
+        } else {
+            json!({})
+        };
+        let f = fixture_with_provider(
+            "ok",
+            "native",
+            json!({
+                "auth":"passthrough",
+                "http_headers":headers,
+                "capabilities":{"responses_lite":provider_lite},
+                "models":{"exception":{"capabilities":{"responses_lite":!provider_lite}}}
+            }),
+        )
+        .await;
+        let mut handshake = format!("{}/responses", f.server.url.replace("http:", "ws:"))
+            .into_client_request()
+            .unwrap();
+        handshake
+            .headers_mut()
+            .insert("originator", "codex_cli_rs".parse().unwrap());
+        handshake
+            .headers_mut()
+            .insert(HEADER, "true".parse().unwrap());
+        let (mut socket, _) = connect_async(handshake).await.unwrap();
+        for (model, lite) in [("default", provider_lite), ("exception", !provider_lite)] {
+            let mut body = json!({"model":model,"input":[],"reasoning":{"context":"all_turns"}});
+            let response = f
+                .client
+                .post(format!("{}/responses", f.server.url))
+                .header("originator", "codex_cli_rs")
+                .header(HEADER, "true")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            body["type"] = json!("response.create");
+            body["client_metadata"] = json!({(MARKER):"true"});
+            socket
+                .send(tungstenite::Message::Text(body.to_string().into()))
+                .await
+                .unwrap();
+            for _ in 0..2 {
+                timeout(Duration::from_secs(2), socket.next())
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .unwrap();
+            }
+            let seen = f.upstream.seen.lock().unwrap();
+            let [http, ws] = seen.last_chunk().unwrap();
+            assert_eq!(http.headers.contains_key(HEADER), lite);
+            assert!(!ws.headers.contains_key(HEADER));
+            let http: Value = serde_json::from_slice(&http.body).unwrap();
+            let ws: Value = serde_json::from_slice(&ws.body).unwrap();
+            assert_eq!(
+                http["reasoning"],
+                if lite {
+                    json!({"context":"all_turns"})
+                } else {
+                    json!({})
+                }
+            );
+            assert_eq!(ws["reasoning"], http["reasoning"]);
+            assert_eq!(
+                ws["client_metadata"][MARKER].as_str(),
+                lite.then_some("true")
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn lite_tool_declarations_are_promoted_for_classic_responses() {
+    let f = fixture_with_provider(
+        "ok",
+        "native",
+        json!({"capabilities":{"responses_lite":false,"tool_search":false,"web_search":false}}),
+    )
+    .await;
+    let call = json!({"type":"function","name":"exec","parameters":{"type":"object"}});
+    let namespace = json!({"type":"namespace","name":"external","description":"External tools",
+        "tools":[{"type":"function","name":"lookup","parameters":{"type":"object"}}]});
+    let input = json!([
+        {"type":"additional_tools","role":"developer","tools":[
+            {"type":"namespace","name":"functions","tools":[call]},
+            namespace,
+            {"type":"web_search"},
+            {"type":"tool_search","execution":"client"}
+        ]},
+        {"type":"message","role":"user","content":"use tools"}
+    ]);
+    let expected_tools = json!([call, namespace]);
+    let mut handshake = format!("{}/responses", f.server.url.replace("http:", "ws:"))
+        .into_client_request()
+        .unwrap();
+    handshake
+        .headers_mut()
+        .insert("originator", "codex_cli_rs".parse().unwrap());
+    handshake.headers_mut().insert(
+        "x-openai-internal-codex-responses-lite",
+        "true".parse().unwrap(),
+    );
+    let (mut socket, _) = connect_async(handshake).await.unwrap();
+
+    for declared_tools in [
+        None,
+        Some(Value::Null),
+        Some(json!([])),
+        Some(json!([call.clone()])),
+    ] {
+        let mut body = json!({"model":"gpt-test","input":input,
+            "reasoning":{"effort":"medium","context":"all_turns"},
+            "client_metadata":{"ws_request_header_x_openai_internal_codex_responses_lite":"true","unrelated":"keep"}});
+        if let Some(tools) = declared_tools.clone() {
+            body["tools"] = tools;
+        }
+        let expected = declared_tools
+            .filter(|tools| !tools.is_null())
+            .unwrap_or(expected_tools.clone());
+        let response = f
+            .client
+            .post(format!("{}/responses", f.server.url))
+            .header("originator", "codex_cli_rs")
+            .header("x-openai-internal-codex-responses-lite", "true")
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let http: Value = response.json().await.unwrap();
+        assert_eq!(http["tools"], expected);
+        assert_eq!(http["input"], json!([input[1]]));
+        assert_eq!(http["reasoning"], json!({"effort":"medium"}));
+        assert_eq!(http["client_metadata"]["unrelated"], "keep");
+        assert!(
+            http["client_metadata"]
+                .get("ws_request_header_x_openai_internal_codex_responses_lite")
+                .is_none()
+        );
+        {
+            let seen = f.upstream.seen.lock().unwrap();
+            assert!(
+                !seen
+                    .last()
+                    .unwrap()
+                    .headers
+                    .contains_key("x-openai-internal-codex-responses-lite")
+            );
+        }
+
+        body["type"] = json!("response.create");
+        socket
+            .send(tungstenite::Message::Text(body.to_string().into()))
+            .await
+            .unwrap();
+        timeout(Duration::from_secs(2), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        timeout(Duration::from_secs(2), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let seen = f.upstream.seen.lock().unwrap();
+        let capture = seen.last().unwrap();
+        assert!(
+            !capture
+                .headers
+                .contains_key("x-openai-internal-codex-responses-lite")
+        );
+        let ws: Value = serde_json::from_slice(&capture.body).unwrap();
+        assert_eq!(ws["tools"], expected);
+        assert_eq!(ws["input"], json!([input[1]]));
+        assert_eq!(ws["reasoning"], json!({"effort":"medium"}));
+        assert!(
+            ws["client_metadata"]
+                .get("ws_request_header_x_openai_internal_codex_responses_lite")
+                .is_none()
+        );
+    }
+
+    let captured = f.upstream.seen.lock().unwrap().len();
+    let continued = json!({"type":"response.create","model":"gpt-test",
+        "previous_response_id":"upstream-response","input":[],
+        "client_metadata":{"ws_request_header_x_openai_internal_codex_responses_lite":"true"}});
+    socket
+        .send(tungstenite::Message::Text(continued.to_string().into()))
+        .await
+        .unwrap();
+    let error: Value = serde_json::from_slice(
+        &timeout(Duration::from_secs(2), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+            .into_data(),
+    )
+    .unwrap();
+    assert_eq!(error["error"]["code"], "previous_response_not_found");
+    assert_eq!(f.upstream.seen.lock().unwrap().len(), captured);
+
+    let unknown = fixture("ok", "unknown").await;
+    let body = json!({"model":"gpt-test","input":input});
+    let response = unknown
+        .client
+        .post(format!("{}/responses", unknown.server.url))
+        .header("originator", "codex_cli_rs")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.json::<Value>().await.unwrap(), body);
+
+    let fresh = json!({"model":"gpt-test","input":[
+        {"type":"additional_tools","id":"at_12345678-1234-5678-1234-123456789012",
+            "role":"developer","tools":[call]},
+        input[1],
+        {"type":"additional_tools","role":"developer","tools":[namespace]}
+    ]});
+    let response = f
+        .client
+        .post(format!("{}/responses", f.server.url))
+        .header("originator", "codex_cli_rs")
+        .json(&fresh)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.json::<Value>().await.unwrap()["tools"],
+        json!([call])
+    );
+}
+
+#[tokio::test]
+async fn lite_incremental_tool_removals_and_replacements_are_replayed() {
+    let f = fixture_with_provider(
+        "ok",
+        "native",
+        json!({"capabilities":{"responses_lite":false}}),
+    )
+    .await;
+    let old = json!({"type":"function","name":"removed","parameters":{"type":"object"}});
+    let initial = json!({"type":"function","name":"retained","description":"old","parameters":{"type":"object"}});
+    let updated = json!({"type":"function","name":"retained","description":"new","parameters":{"type":"object"}});
+    let other = json!({"type":"namespace","name":"oldns","tools":[
+        {"type":"function","name":"one","parameters":{"type":"object"}}]});
+    let body = json!({"model":"gpt-test","input":[
+        {"type":"additional_tools","role":"developer","tools":[
+            {"type":"namespace","name":"functions","tools":[old,initial]}, other]},
+        {"type":"message","role":"user","content":"continue"},
+        {"type":"message","role":"developer","content":[{"type":"input_text","text":
+            "The following namespaces are no longer available. Do not call tools in them unless those tools are declared in a later update:\n- oldns\n\nThe following tools are no longer available. Do not call them:\n- functions.removed"}]},
+        {"type":"additional_tools","role":"developer","tools":[
+            {"type":"namespace","name":"functions","tools":[updated]}]}
+    ]});
+    let response = f
+        .client
+        .post(format!("{}/responses", f.server.url))
+        .header("originator", "codex_cli_rs")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let forwarded: Value = response.json().await.unwrap();
+    assert_eq!(forwarded["tools"], json!([updated]));
+    assert!(
+        forwarded["input"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|item| item["type"] != "additional_tools")
+    );
 }

@@ -42,7 +42,7 @@ fn unsupported_arguments_fail_before_loading_configuration() {
 }
 
 #[test]
-fn check_config_reports_derived_overrides_without_starting_a_listener() {
+fn check_config_validates_the_example_without_starting_a_listener() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/router-config.toml");
     let output = command()
         .arg("--check-config")
@@ -56,15 +56,12 @@ fn check_config_reports_derived_overrides_without_starting_a_listener() {
         String::from_utf8_lossy(&output.stderr)
     );
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    let overrides = &report["resolved_model_overrides"];
-    assert_eq!(overrides["gpt-5.6-astra"], "gpt-6.2-astra");
-    assert_eq!(overrides["gpt-6-astra"], "gpt-6.2-astra");
-    assert!(overrides.get("gpt-5.6-x").is_none());
+    assert!(report["resolved_model_overrides"].is_object());
     assert!(output.stderr.is_empty());
 }
 
 #[test]
-fn check_config_reports_known_model_resolutions() {
+fn check_config_reports_known_and_derived_model_resolutions() {
     let root = tempfile::tempdir().unwrap();
     std::fs::write(
         root.path().join("models.json"),
@@ -81,6 +78,7 @@ catalog = { file = "models.json", format = "openai" }
 [providers.api.models.hidden-configured]
 [model_overrides]
 "old-*" = "new-*"
+"new-specific" = "final"
 "hidden-*" = ""
 [[routes]]
 action = "model"
@@ -102,7 +100,9 @@ action = "model"
         report["resolved_model_overrides"],
         serde_json::json!({
             "old-configured": "new-configured",
-            "old-file": "new-file"
+            "old-file": "new-file",
+            "old-specific": "final",
+            "new-specific": "final"
         })
     );
 }

@@ -44,7 +44,7 @@ pub(crate) async fn forward(
         } => Arc::clone(state.config.provider(name)?),
         _ => state.resolve_provider(model.as_deref(), origin).await?,
     };
-    if adapter.is_some() && !provider.supports_websocket {
+    if adapter.is_some() && !provider.capabilities.supports_websocket() {
         provider.validate_credential_scope(origin)?;
         return Ok(StatusCode::UPGRADE_REQUIRED.into_response());
     }
@@ -117,6 +117,9 @@ pub(crate) async fn connect(
         request
             .headers_mut()
             .remove(header::SEC_WEBSOCKET_EXTENSIONS);
+        // Codex signals Lite per request in WebSocket client_metadata.
+        // https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs
+        request.headers_mut().remove(header::CODEX_RESPONSES_LITE);
     }
     *request.version_mut() = Version::HTTP_11;
     let response = client.execute(request).await.map_err(Error::bad_gateway)?;

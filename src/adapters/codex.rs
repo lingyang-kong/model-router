@@ -10,8 +10,10 @@ use serde_json::Map;
 mod compaction;
 mod compaction_transport;
 mod history;
+mod lite;
 mod multiagent;
 mod response;
+mod tools;
 mod transport;
 mod websocket;
 

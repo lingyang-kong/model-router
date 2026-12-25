@@ -166,7 +166,7 @@ Patterns match whole IDs case-sensitively, and `*` matches `/`. Supported [globs
 
 Configure capabilities under `[providers.NAME.capabilities]`. For model capabilities, values in `[providers.NAME.defaults.capabilities]` override the provider values and values in `[providers.NAME.models."native/id".capabilities]` take highest precedence.
 
-Model capability booleans are `service_tiers`, `web_search`, `access_programs`, `history_notes`, `responses_lite`, `tool_search`, `image_detail_original`, `images`, `reasoning_effort_updates`, `reasoning_summary`, and `verbosity`. Use `service_tier_ids` for tier choices and `reasoning_summary_default` and `verbosity_default` for defaults. Set `agent_message`, `encrypted_agent_message`, and `compaction_trigger` at provider scope.
+Model capability booleans are `service_tiers`, `web_search`, `access_programs`, `history_notes`, `responses_lite`, `tool_search`, `image_detail_original`, `images`, `reasoning_effort_updates`, `reasoning_summary`, and `verbosity`. Use `service_tier_ids` for tier choices and `reasoning_summary_default` and `verbosity_default` for defaults. Codex request compatibility also supports per-model `image_generation`. Set `agent_message`, `encrypted_agent_message`, `compaction_trigger`, `websocket`, and `compressed_requests` at provider scope.
 
 ```toml
 [providers.sglang.capabilities]
@@ -176,17 +176,19 @@ history_notes = false
 
 See [Codex metadata](docs/codex.md#model-metadata) for capability mappings and [multi-agent compatibility](docs/codex.md#multi-agent-v2-compatibility) for agent-message settings.
 
+To migrate an existing provider, move both transport settings into `[providers.NAME.capabilities]`. Rename `supports_websocket` to `websocket` and keep its value. Rename `decompress_requests` to `compressed_requests` and invert its value. For example, `decompress_requests = true` becomes `compressed_requests = false`.
+
 ## Transport
 
 Set `drop_input_item_types = ["web_search_call"]` on a destination provider to omit specific Responses input item types on HTTP model routes and Codex WebSocket model routes. The filter matches exact types in the `input` array and also removes items sharing a dropped item's nonempty `call_id`. Use it for history the endpoint can safely omit.
 
 HTTP model routing buffers requests to read `model`. Forward routes stream requests by default. Inference responses stream except for Codex JSON responses that require inspection. Unchanged traffic preserves payload bytes and trailers. The router adds no payload or concurrency cap.
 
-Set `decompress_requests = true` under `[providers.NAME]` to send that provider uncompressed HTTP request bodies on `model` and `forward` routes. The selected destination provider controls this setting, which defaults to `false`. Clients can continue sending compressed requests. The router buffers and decodes the body according to `Content-Encoding` and drops the encoding and stale body metadata before forwarding. Unreadable or unsupported encodings return HTTP 400.
+By default, `compressed_requests = true` lets the router preserve compression on unchanged HTTP requests. Set `compressed_requests = false` under `[providers.NAME.capabilities]` if the destination requires uncompressed bodies on `model` and `forward` routes. Clients can still send compressed requests. The router buffers and decodes those bodies according to `Content-Encoding` and drops the encoding and stale body metadata before forwarding. Unreadable or unsupported encodings return HTTP 400.
 
 Merged catalogs use gzip when accepted, otherwise uncompressed JSON. Encoding exclusions and explicit identity preferences are respected; rejecting both supported encodings returns 406. Merged responses discard stale lengths, integrity fields, and cache validators, and vary on `Accept-Encoding`, `Originator`, and `Anthropic-Version`.
 
-Codex model routes use HTTP by default. Set `supports_websocket = true` on providers that support WebSockets. When a reused WebSocket selects an HTTP-only provider, the router closes it so Codex can retry. WebSocket `forward` routes tunnel bytes to their configured provider. See [Codex WebSocket routing](docs/codex.md#websocket-routing).
+Codex `model` routes use HTTP by default. Set `websocket = true` under `[providers.NAME.capabilities]` to allow WebSocket upgrades for that provider. When a reused WebSocket selects an HTTP-only provider, the router closes it so Codex can retry. WebSocket `forward` routes tunnel bytes regardless of this setting. See [Codex WebSocket routing](docs/codex.md#websocket-routing).
 
 ## Deployment
 

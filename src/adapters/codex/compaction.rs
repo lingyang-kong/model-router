@@ -59,7 +59,7 @@ struct TextContent<'a> {
 }
 
 pub(super) struct SummaryRequest {
-    model: Option<String>,
+    pub(super) model: Option<String>,
     instructions: Option<Box<RawValue>>,
     reasoning: Option<Box<RawValue>>,
     max_output_tokens: Option<Box<RawValue>>,

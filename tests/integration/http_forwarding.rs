@@ -375,7 +375,7 @@ async fn request_bodies_and_checksums_survive_forward_and_model_routes() {
 }
 
 #[tokio::test]
-async fn request_decompression_uses_the_destination_providers_setting() {
+async fn request_decompression_uses_the_destination_providers_capabilities() {
     async fn inspect(request: Request) -> Json<Value> {
         let (parts, body) = request.into_parts();
         let body = body.collect().await.unwrap();
@@ -395,7 +395,7 @@ async fn request_decompression_uses_the_destination_providers_setting() {
                 "plain": {
                     "base_url": upstream.url,
                     "auth": "none",
-                    "decompress_requests": true,
+                    "capabilities": {"compressed_requests": false},
                     "models": {"local": {}},
                 },
             },

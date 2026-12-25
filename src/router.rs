@@ -149,7 +149,7 @@ async fn forward_http(
                 .transpose()?
                 .or(origin)
                 .expect("forward route has a provider");
-            let body = if provider.decompress_requests
+            let body = if provider.capabilities.requires_uncompressed_requests()
                 && parts.headers.contains_key(header::CONTENT_ENCODING)
             {
                 provider.validate_credential_scope(origin)?;
@@ -184,7 +184,7 @@ async fn forward_http(
             };
             let body = buffered.into_forward_body(
                 rewritten,
-                provider.decompress_requests,
+                provider.capabilities.requires_uncompressed_requests(),
                 &mut parts.headers,
             );
             (provider, body)

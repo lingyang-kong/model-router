@@ -83,10 +83,6 @@ pub(crate) struct Provider {
     #[serde(flatten)]
     auth: AuthMode,
     #[serde(default)]
-    pub supports_websocket: bool,
-    #[serde(default)]
-    pub decompress_requests: bool,
-    #[serde(default)]
     pub drop_input_item_types: Vec<String>,
     pub catalog: Option<CatalogSource>,
     #[serde(default)]
@@ -492,7 +488,7 @@ impl Provider {
                 })?,
             );
         }
-        if self.decompress_requests {
+        if self.capabilities.requires_uncompressed_requests() {
             headers.remove(header::CONTENT_ENCODING);
         }
         Ok(headers)
@@ -562,41 +558,63 @@ pub(crate) fn sanitize_headers(headers: &mut HeaderMap) {
 mod tests {
     use super::*;
 
-    #[test]
-    fn rejects_invalid_codex_configuration() {
-        let base = r#"
+    fn config_with_provider_settings(settings: &str) -> anyhow::Result<Config> {
+        let text = format!(
+            r#"
             [providers.api]
             base_url = "http://localhost:30000"
             auth = "none"
+            {settings}
             [[routes]]
             action = "model"
-        "#;
+            "#
+        );
+        Config::from_toml(&text, Path::new("."))
+    }
+
+    #[test]
+    fn rejects_invalid_provider_settings() {
         for (settings, diagnostic) in [
-            (
-                "[providers.api.models.model]\ntool_mode='invalid'",
-                "unknown variant",
-            ),
-            (
-                "[providers.api.models.model.capabilities]\nagent_message=true",
-                "provider scope",
-            ),
-            (
-                "[providers.api.defaults.capabilities]\nencrypted_agent_message=true",
-                "provider scope",
-            ),
-            (
-                "[providers.api.models.model.capabilities]\ncompaction_trigger=false",
-                "compaction_trigger must be set at provider scope",
-            ),
-            (
-                "[providers.api.defaults.capabilities]\ncompaction_trigger=true",
-                "compaction_trigger must be set at provider scope",
-            ),
+            ("models.model.tool_mode='invalid'", "unknown variant"),
+            ("supports_websocket=true", "unknown field"),
+            ("decompress_requests=true", "unknown field"),
         ] {
-            let error = Config::from_toml(&format!("{base}\n{settings}"), Path::new("."))
+            let error = config_with_provider_settings(settings)
                 .err()
                 .expect("invalid configuration");
             assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn rejects_provider_only_capabilities_on_models_and_defaults() {
+        for setting in [
+            "websocket=false",
+            "compressed_requests=true",
+            "agent_message=true",
+            "encrypted_agent_message=true",
+            "compaction_trigger=false",
+        ] {
+            for scope in ["defaults", "models.model"] {
+                let settings = format!("{scope}.capabilities.{setting}");
+                let error = config_with_provider_settings(&settings)
+                    .err()
+                    .expect("invalid capability scope");
+                assert!(format!("{error:#}").contains("provider scope"), "{error:#}");
+            }
+        }
+    }
+
+    #[test]
+    fn transport_capabilities_default_to_http_and_allow_compressed_requests() {
+        for settings in [
+            "",
+            "capabilities = { websocket = false, compressed_requests = true }",
+        ] {
+            let config = config_with_provider_settings(settings).unwrap();
+            let capabilities = &config.providers["api"].capabilities;
+            assert!(!capabilities.supports_websocket());
+            assert!(!capabilities.requires_uncompressed_requests());
         }
     }
 

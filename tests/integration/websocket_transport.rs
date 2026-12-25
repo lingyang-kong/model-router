@@ -76,7 +76,7 @@ async fn upstream_close_racing_opaque_and_pong_frames_ends_session() {
         let root = tempfile::tempdir().unwrap();
         let config = parse_config(&json!({
             "clients":{"codex":{"provider":"primary"},"openai":{"provider":"primary"},"anthropic":{"provider":"primary"}},
-            "providers":{"primary":{"base_url":primary.url,"auth":"none","supports_websocket":true,"models":{"primary":{}}}},
+            "providers":{"primary":{"base_url":primary.url,"auth":"none","capabilities":{"websocket":true},"models":{"primary":{}}}},
             "routes":[{"action":"model"}]
         }).to_string(), root.path()).unwrap();
         let gateway = serve(router(config).unwrap()).await;
@@ -163,7 +163,7 @@ async fn original_response_loss(eof: bool, started: bool, concurrent: bool, stre
     let config = parse_config(
         &json!({
             "providers":{
-                "primary":{"base_url":primary.url,"auth":"none","supports_websocket":true,"models":{"primary":{}}}
+                "primary":{"base_url":primary.url,"auth":"none","capabilities":{"websocket":true},"models":{"primary":{}}}
             },"routes":[{"action":"model"}]
         })
         .to_string(),
@@ -269,7 +269,7 @@ async fn idle_upstream_loss_after_local_reply_ends_session() {
             .await;
             let root = tempfile::tempdir().unwrap();
             let config = parse_config(&json!({
-                "providers":{"primary":{"base_url":primary.url,"auth":"none","supports_websocket":true,"models":{"primary":{}}}},
+                "providers":{"primary":{"base_url":primary.url,"auth":"none","capabilities":{"websocket":true},"models":{"primary":{}}}},
                 "routes":[{"action":"model"}]
             }).to_string(), root.path()).unwrap();
             let gateway = serve(router(config).unwrap()).await;
@@ -430,8 +430,8 @@ async fn fixture_with_handshakes(first: StatusCode, second: StatusCode) -> Fixtu
     let root = tempfile::tempdir().unwrap();
     let config = parse_config(
         &json!({"clients":{"codex":{"provider":"primary"},"openai":{"provider":"primary"},"anthropic":{"provider":"primary"}},"providers":{
-        "primary":{"base_url":first.url,"auth":"passthrough","supports_websocket":true,"models":{"gpt-test":{}}},
-        "custom":{"base_url":format!("{}/v1",second.url),"auth":"none","supports_websocket":true,"models":{"worker":{}}}
+        "primary":{"base_url":first.url,"auth":"passthrough","capabilities":{"websocket":true},"models":{"gpt-test":{}}},
+        "custom":{"base_url":format!("{}/v1",second.url),"auth":"none","capabilities":{"websocket":true},"models":{"worker":{}}}
     },"routes":[
         {"path":"/responses","action":"model"},
         {"path":"/raw","action":"forward","provider":"custom"}
@@ -791,7 +791,7 @@ async fn http_default_closes_reused_socket_and_rejects_initial_upgrade() {
     let f = fixture(StatusCode::SWITCHING_PROTOCOLS).await;
     let root = tempfile::tempdir().unwrap();
     let config = parse_config(&json!({"clients":{"codex":{"provider":"primary"},"openai":{"provider":"primary"},"anthropic":{"provider":"primary"}},"providers":{
-        "primary":{"base_url":f._servers[0].url,"auth":"passthrough","supports_websocket":true,"models":{"gpt-test":{}}},
+        "primary":{"base_url":f._servers[0].url,"auth":"passthrough","capabilities":{"websocket":true},"models":{"gpt-test":{}}},
         "custom":{"base_url":format!("{}/v1",f._servers[1].url),"auth":"none","models":{"worker":{}}}
     },"routes":[{"path":"/responses","action":"model"}]}).to_string(), root.path()).unwrap();
     let configured = serve(router(config).unwrap()).await;
@@ -970,8 +970,8 @@ async fn local_summary_finishes_during_switched_handshake() {
     let config = parse_config(&json!({
         "clients":{"codex":{"provider":"primary"},"openai":{"provider":"primary"},"anthropic":{"provider":"primary"}},
         "providers":{
-            "primary":{"base_url":primary.url,"auth":"none","supports_websocket":true,"models":{"primary":{}},"capabilities":{"compaction_trigger":false}},
-            "worker":{"base_url":worker.url,"auth":"none","supports_websocket":true,"models":{"worker":{}}}
+            "primary":{"base_url":primary.url,"auth":"none","models":{"primary":{}},"capabilities":{"websocket":true,"compaction_trigger":false}},
+            "worker":{"base_url":worker.url,"auth":"none","capabilities":{"websocket":true},"models":{"worker":{}}}
         },
         "routes":[{"action":"model"}]
     }).to_string(), root.path()).unwrap();
@@ -1083,8 +1083,8 @@ async fn requests_buffered_during_switch_are_delivered_once_in_order() {
     let config = parse_config(&json!({
         "clients":{"codex":{"provider":"primary"},"openai":{"provider":"primary"},"anthropic":{"provider":"primary"}},
         "providers":{
-            "primary":{"base_url":primary.url,"auth":"none","supports_websocket":true,"models":{"primary":{}}},
-            "worker":{"base_url":worker.url,"auth":"none","supports_websocket":true,"models":{"worker":{}}}
+            "primary":{"base_url":primary.url,"auth":"none","capabilities":{"websocket":true},"models":{"primary":{}}},
+            "worker":{"base_url":worker.url,"auth":"none","capabilities":{"websocket":true},"models":{"worker":{}}}
         },
         "routes":[{"action":"model"}]
     }).to_string(), root.path()).unwrap();
@@ -1191,8 +1191,8 @@ async fn partly_written_response_survives_provider_switch() {
     let config = parse_config(
         &json!({
             "providers":{
-                "primary":{"base_url":primary.url,"auth":"none","supports_websocket":true,"models":{"primary":{}}},
-                "worker":{"base_url":worker.url,"auth":"none","supports_websocket":true,"models":{"worker":{}}}
+                "primary":{"base_url":primary.url,"auth":"none","capabilities":{"websocket":true},"models":{"primary":{}}},
+                "worker":{"base_url":worker.url,"auth":"none","capabilities":{"websocket":true},"models":{"worker":{}}}
             },
             "routes":[{"action":"model"}]
         })
@@ -1274,7 +1274,7 @@ async fn blocked_upstream_write_allows_local_reply_and_preserves_request_order()
     let root = tempfile::tempdir().unwrap();
     let config = parse_config(
         &json!({
-            "providers":{"primary":{"base_url":primary.url,"auth":"none","supports_websocket":true,"models":{"primary":{}}}},
+            "providers":{"primary":{"base_url":primary.url,"auth":"none","capabilities":{"websocket":true},"models":{"primary":{}}}},
             "routes":[{"action":"model"}]
         })
         .to_string(),
@@ -1388,8 +1388,8 @@ async fn provider_switch_cancels_blocked_old_writes_and_preserves_later_requests
     let config = parse_config(
         &json!({
             "providers":{
-                "primary":{"base_url":primary.url,"auth":"none","supports_websocket":true,"models":{"primary":{}}},
-                "worker":{"base_url":worker.url,"auth":"none","supports_websocket":true,"models":{"worker":{}}}
+                "primary":{"base_url":primary.url,"auth":"none","capabilities":{"websocket":true},"models":{"primary":{}}},
+                "worker":{"base_url":worker.url,"auth":"none","capabilities":{"websocket":true},"models":{"worker":{}}}
             },
             "routes":[{"action":"model"}]
         })
@@ -1498,8 +1498,8 @@ async fn downstream_close_cancels_blocked_initial_and_switched_upstream_writes()
             &json!({
                 "clients":{"codex":{"provider":"primary"}},
                 "providers":{
-                    "primary":{"base_url":primary.url,"auth":"none","supports_websocket":true,"models":{"primary":{}}},
-                    "worker":{"base_url":worker.url,"auth":"none","supports_websocket":true,"models":{"worker":{}}}
+                    "primary":{"base_url":primary.url,"auth":"none","capabilities":{"websocket":true},"models":{"primary":{}}},
+                    "worker":{"base_url":worker.url,"auth":"none","capabilities":{"websocket":true},"models":{"worker":{}}}
                 },
                 "routes":[{"action":"model"}]
             })
@@ -1583,8 +1583,8 @@ async fn downstream_close_cancels_pending_switched_handshake() {
     let config = parse_config(&json!({
         "clients":{"codex":{"provider":"primary"},"openai":{"provider":"primary"},"anthropic":{"provider":"primary"}},
         "providers":{
-            "primary":{"base_url":primary.url,"auth":"none","supports_websocket":true,"models":{"primary":{}}},
-            "worker":{"base_url":worker.url,"auth":"none","supports_websocket":true,"models":{"worker":{}}}
+            "primary":{"base_url":primary.url,"auth":"none","capabilities":{"websocket":true},"models":{"primary":{}}},
+            "worker":{"base_url":worker.url,"auth":"none","capabilities":{"websocket":true},"models":{"worker":{}}}
         },
         "routes":[{"action":"model"}]
     }).to_string(), root.path()).unwrap();

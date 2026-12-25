@@ -12,6 +12,7 @@ use tokio_util::io::StreamReader;
 
 use super::{
     compaction::{self, SummaryRequest},
+    lite,
     response::clean_rewritten_headers,
     transport::prepare_multiagent,
 };
@@ -36,6 +37,7 @@ pub(super) async fn summarize(
     parts
         .headers
         .insert(header::ACCEPT, media_type::JSON.parse().unwrap());
+    let capabilities = provider.capabilities_for(summary.model.as_deref());
     loop {
         let body = summary.body().map_err(IntoResponse::into_response)?;
         let body = prepare_multiagent(&provider, &body)
@@ -46,6 +48,7 @@ pub(super) async fn summarize(
             .map_err(IntoResponse::into_response)?;
         // Internal summaries and retries use distinct payloads and cannot share an idempotency key.
         request.headers_mut().remove(header::IDEMPOTENCY_KEY);
+        lite::filter_http_header(request.headers_mut(), &capabilities);
         let response = client
             .execute(request)
             .await
