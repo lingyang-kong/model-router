@@ -94,8 +94,6 @@ pub(super) fn apply_context_window(
     }
 }
 
-/// A native Codex row takes precedence over provider defaults. For a projected
-/// row the existing mode belongs to the donor, so local defaults take precedence.
 pub(crate) fn apply_configured_tool_mode(
     row: &mut Value,
     provider: &crate::config::Provider,
@@ -168,7 +166,6 @@ pub(super) const CATALOG: CatalogLayout = CatalogLayout {
     id: field::SLUG,
 };
 
-/// Apply resolved capability facts to a projected Codex row.
 pub(super) fn apply_capabilities(model: &mut Value, capabilities: &Capabilities) {
     for (fact, field) in [
         (capabilities.responses_lite, field::USE_RESPONSES_LITE),
@@ -236,7 +233,8 @@ pub(super) fn apply_capabilities(model: &mut Value, capabilities: &Capabilities)
                     values.push(Value::String(value::IMAGE.into()));
                 }
             }
-            // Codex's omission default already includes both text and image.
+            // Codex's default_input_modalities includes text and image.
+            // https://github.com/openai/codex/blob/main/codex-rs/protocol/src/openai_models.rs
             (true, None) => {}
             (_, Some(_)) => {}
         }
@@ -261,7 +259,6 @@ fn apply_response_metadata(model: &mut Value, capabilities: &Capabilities) {
     }
 }
 
-/// Keep projected catalogs compact where Codex itself treats omission as the default.
 fn prune_defaults(model: &mut Value) {
     let Some(fields) = model.as_object_mut() else {
         return;
@@ -390,7 +387,6 @@ pub(super) fn override_model_hint(
     if overrides.is_empty() {
         return Ok(());
     }
-    // Preserve unrelated hint fields and repeated headers.
     let mut changed = false;
     let values = headers
         .get_all(ROUTING_HINT_HEADER)

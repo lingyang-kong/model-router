@@ -289,8 +289,6 @@ async fn idle_upstream_loss_after_local_reply_ends_session() {
                     terminal
                 );
             }
-            // A locally generated reply previously enabled permanent Close suppression,
-            // even with only one upstream connection and no inference in progress.
             assert_eq!(
                 turn(&mut socket, "missing").await.last().unwrap()["type"],
                 "error"

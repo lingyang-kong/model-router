@@ -1,5 +1,3 @@
-//! Wire vocabulary shared by transport and discovery code.
-
 pub(crate) mod header {
     pub use axum::http::header::{
         ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_ENCODING,
@@ -28,7 +26,6 @@ pub(crate) mod header {
     pub const X_OPENAI_ORGANIZATION: HeaderName = HeaderName::from_static("x-openai-organization");
     pub const X_OPENAI_PROJECT: HeaderName = HeaderName::from_static("x-openai-project");
 
-    /// Credential and tenant headers used by authentication.
     pub const CREDENTIALS: [HeaderName; 6] = [
         AUTHORIZATION,
         COOKIE,
@@ -50,11 +47,9 @@ pub(crate) mod header {
         PROXY_CONNECTION,
     ];
 
-    /// Integrity metadata becomes stale whenever body bytes change.
     pub const BODY_INTEGRITY: [HeaderName; 5] =
         [CONTENT_MD5, DIGEST, CONTENT_DIGEST, REPR_DIGEST, TRAILER];
 
-    /// Handshake-only fields must not accompany ordinary HTTP requests.
     pub const WEBSOCKET_HANDSHAKE: [HeaderName; 4] = [
         SEC_WEBSOCKET_KEY,
         SEC_WEBSOCKET_VERSION,
@@ -94,7 +89,6 @@ pub(crate) mod pointer {
     pub const INSTRUCTIONS_TEMPLATE: &str = "/model_messages/instructions_template";
 }
 
-/// Scalar values shared by Responses payloads and catalog projections.
 pub(crate) mod value {
     pub const AUTO: &str = "auto";
     pub const DEFAULT: &str = "default";
@@ -108,8 +102,6 @@ pub(crate) mod value {
     pub const RESPONSE: &str = "response";
 }
 
-/// JSON field names shared by payload construction, inspection, and catalog projection.
-/// Serde attributes retain literals because its derive macros require them.
 pub(crate) mod field {
     pub const ADDITIONAL_SPEED_TIERS: &str = "additional_speed_tiers";
     pub const AUTHOR: &str = "author";
@@ -191,7 +183,6 @@ pub(crate) mod field {
     pub const WEB_SEARCH_TOOL_TYPE: &str = "web_search_tool_type";
 }
 
-/// Responses item, content, and tool discriminators.
 pub(crate) mod item_type {
     pub const ADDITIONAL_TOOLS: &str = "additional_tools";
     pub const AGENT_MESSAGE: &str = "agent_message";
@@ -220,7 +211,6 @@ pub(crate) mod item_type {
     pub const WEB_SEARCH_PREVIEW: &str = "web_search_preview";
 }
 
-/// Message roles shared by request adaptation.
 pub(crate) mod role {
     pub const ASSISTANT: &str = "assistant";
     pub const DEVELOPER: &str = "developer";

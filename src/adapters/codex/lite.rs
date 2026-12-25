@@ -33,8 +33,9 @@ pub(super) fn ws_enabled(metadata: &Object<'_>) -> bool {
         .is_some_and(|value| value.get() == "true" || text(value).as_deref() == Some("true"))
 }
 
-// Codex builds this item from the current full tool list and gives it a v5 UUID.
-// Incremental declarations are recorded in history, with ordinary history IDs.
+// Codex uses id_by_content (UUIDv5) for the full tool list and next_item (UUIDv7) for history.
+// https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs
+// https://github.com/openai/codex/blob/main/codex-rs/thread-context-ids/src/lib.rs
 pub(super) fn current_prefix(item: &RawValue) -> bool {
     let Ok(item) = serde_json::from_str::<Object<'_>>(item.get()) else {
         return false;
@@ -211,8 +212,8 @@ impl<'a> Catalog<'a> {
     }
 }
 
-// The Lite client requests all-turns reasoning explicitly. Classic Codex leaves
-// the request-level context at the model's default.
+// Codex's build_reasoning requests AllTurns only for Lite.
+// https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs
 pub(super) fn classic_reasoning(raw: Option<&RawValue>) -> Result<Option<Box<RawValue>>> {
     let Some(mut reasoning) = metadata(raw)? else {
         return Ok(None);

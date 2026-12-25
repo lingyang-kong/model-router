@@ -41,7 +41,6 @@ pub(crate) async fn restore(response: reqwest::Response, encrypted: bool) -> Res
     restore_json_with_encryption(parts.status, parts.headers, original, trailers, encrypted).await
 }
 
-/// HTTP content types are case-insensitive; compare the decoded value in lowercase.
 fn content_type(headers: &HeaderMap) -> String {
     headers
         .get(header::CONTENT_TYPE)
@@ -184,7 +183,6 @@ impl SseParser {
                 self.scanned += 1;
             }
             if !self.prefix_checked {
-                // SSE ignores one leading UTF-8 BOM, even across chunk boundaries.
                 if byte == Self::UTF8_BOM[self.bom_prefix] {
                     self.bom_prefix += 1;
                     self.prefix_checked = self.bom_prefix == Self::UTF8_BOM.len();
@@ -209,11 +207,10 @@ impl SseParser {
 
     fn complete_line(&mut self, ready: &mut VecDeque<Vec<u8>>) {
         let blank = self.line.is_empty();
-        // Normalize logical terminators before moving comments. Otherwise a CR
-        // field ending and LF blank line can merge into CRLF across a removed comment.
+        // Removing a comment between CR and LF can merge two SSE line endings.
+        // https://html.spec.whatwg.org/multipage/server-sent-events.html#parsing-an-event-stream
         self.line.push(b'\n');
         if self.line.first() == Some(&b':') {
-            // Comments carry no event data; send keepalives before buffered data.
             ready.push_back(std::mem::take(&mut self.line));
             return;
         }
@@ -250,7 +247,6 @@ impl SseParser {
     }
 }
 
-/// Event field lines have already been normalized to LF by the streaming parser.
 fn transform_event_with_encryption(event: Bytes, encrypted: bool) -> Bytes {
     if !super::multiagent::response_may_need_adaptation(&event) {
         return event;
@@ -277,8 +273,8 @@ fn transform_event_with_encryption(event: Bytes, encrypted: bool) -> Bytes {
     else {
         return event;
     };
-    // Valid JSON cannot contain literal CR/LF inside strings. RawValue may keep
-    // them as formatting whitespace; escaped newlines and all string bytes survive.
+    // Literal CR and LF can only occur outside JSON strings.
+    // https://www.rfc-editor.org/rfc/rfc8259.html#section-7
     rewritten.retain(|byte| !matches!(byte, b'\r' | b'\n'));
     let mut out = Vec::new();
     let mut replaced = false;
@@ -609,8 +605,7 @@ mod tests {
                     let input = format!(
                         "id: first{field}data: one{field}: heartbeat{comment}{blank}id: second\ndata: two\n\n"
                     );
-                    // Adjacent CR and LF are one terminator in the input itself:
-                    // this combination has no blank line, so it is not a two-event fixture.
+                    // CRLF is a single line ending under the SSE grammar used by complete_line.
                     if comment == "\r" && blank == "\n" {
                         continue;
                     }
@@ -622,7 +617,6 @@ mod tests {
                             parser.push(chunk, &mut ready);
                             output.extend(ready.drain(..).flatten());
                         }
-                        // Both events must be dispatched without waiting for EOF.
                         assert_eq!(
                             output,
                             b": heartbeat\nid: first\ndata: one\n\nid: second\ndata: two\n\n",

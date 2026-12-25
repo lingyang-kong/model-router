@@ -28,9 +28,8 @@ fn contains(haystack: &[u8], needle: &[u8]) -> bool {
     memchr::memmem::find(haystack, needle).is_some()
 }
 
-// Open only the protocol envelopes we edit. Raw values keep arbitrary schema
-// and payload depth out of recursive deserialization, serialization, and drop.
-// Borrow raw values for inspection; own them in editing paths.
+// RawValue avoids recursion through deeply nested tool schemas.
+// https://docs.rs/serde_json/latest/serde_json/value/struct.RawValue.html
 fn parse_object(raw: &RawValue) -> serde_json::Result<Option<BTreeMap<String, Box<RawValue>>>> {
     parse_object_bytes(raw.get().as_bytes())
 }
@@ -376,7 +375,8 @@ fn restore_call(
         )
         && !item.contains_key(field::ENCRYPTED_FUNCTION_ARGS)
     {
-        // Codex treats an absent marker as encrypted, even for plaintext arguments.
+        // Codex's direct_source requires an explicit empty list for plaintext messages.
+        // https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/router.rs
         item.insert(
             field::ENCRYPTED_FUNCTION_ARGS.into(),
             encode_json(&[] as &[String])?,

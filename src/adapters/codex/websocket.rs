@@ -1,4 +1,3 @@
-//! Select the upstream for each request; the relay owns connection replacement.
 use std::sync::Arc;
 
 use axum::{http::StatusCode, response::IntoResponse};
@@ -34,7 +33,6 @@ pub(in crate::adapters) async fn route(
     let Ok(selector) = serde_json::from_str::<Selector>(&text) else {
         return WebSocketAction::Forward(Message::Text(text));
     };
-    // Control and unknown protocol events belong to the current connection.
     if selector
         .kind
         .as_deref()

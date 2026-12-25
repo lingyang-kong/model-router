@@ -1,8 +1,3 @@
-//! Codex Remote V2 compaction support.
-//!
-//! Prompt templates come from the Codex revision pinned in build.rs.
-//! Their Apache-2.0 license is fetched alongside them into Cargo's build output.
-
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 use std::{
@@ -111,8 +106,6 @@ impl SummaryRequest {
         serde_json::to_vec(&body).map_err(Error::bad_request)
     }
 
-    /// Remove the oldest eligible item and its paired call/result items.
-    /// Preserve instructions and the latest user segment; return false if no removal is possible.
     pub(super) fn trim_oldest(&mut self) -> bool {
         if self.history.len() <= 1 {
             return false;
@@ -397,8 +390,6 @@ pub(super) fn prepare(bytes: &[u8], mode: Mode, effective_model: Option<&str>) -
     })
 }
 
-/// Detect `previous_response_id` references that require full-history replay.
-/// Upstreams cannot resolve router IDs, and text compaction needs the input history.
 pub(super) fn needs_full_history(bytes: &[u8], mode: Mode) -> Result<bool> {
     if !may_contain(bytes, field::PREVIOUS_RESPONSE_ID.as_bytes()) {
         return Ok(false);

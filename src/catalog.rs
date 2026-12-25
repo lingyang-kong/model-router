@@ -23,7 +23,6 @@ use crate::{
 };
 
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(3);
-// Preserve the wire spelling while keeping the catalog's cache dimensions together.
 const VARY_HEADERS: [&str; 3] = ["Accept-Encoding", "Originator", "Anthropic-Version"];
 
 #[derive(Clone)]
@@ -400,8 +399,6 @@ impl RouterState {
         for (id, entry) in &mut staged {
             if let Some(reference) = entry.reference(id) {
                 let provider = self.config.provider(&reference.provider)?;
-                // Keep dependent IDs routable, but do not advertise incomplete
-                // inherited metadata to Codex.
                 entry.listed = !unavailable
                     .iter()
                     .any(|source| Arc::ptr_eq(source, provider));
@@ -415,8 +412,6 @@ impl RouterState {
                     return Ok(None);
                 }
                 let capabilities = entry.provider.capabilities_for(Some(id));
-                // Generic catalogs can describe the available model directly,
-                // even when its optional inheritance source is unavailable.
                 let base = entry
                     .reference(id)
                     .filter(|_| entry.listed)
@@ -483,8 +478,6 @@ impl RouterState {
             }
         }
         drop(catalog);
-        // FuturesOrdered preserves provider-name order. File sources supply rows
-        // only; credentials never determine the response envelope.
         let matching = snapshots.iter().position(|snapshot| {
             snapshot.format == output
                 && !snapshot

@@ -70,8 +70,6 @@ impl WebSocketContext {
 pub(crate) struct WebSocketSwitch {
     pub context: WebSocketContext,
     pub request: Message,
-    // The adapter formats handshake errors for its protocol. The relay owns
-    // when this future runs and the lifetime of the resulting connection.
     pub opening: BoxFuture<'static, Result<reqwest::Upgraded, Vec<Message>>>,
 }
 
@@ -143,9 +141,6 @@ pub(crate) async fn relay(
                     WebSocketAction::Forward(message) => outbound.push_back(message),
                     WebSocketAction::Respond(job) => jobs.push(job),
                     WebSocketAction::Switch(change) => {
-                        // A provider change abandons any writes accepted by the
-                        // old sink. Retiring both halves first cancels the old
-                        // inference without flushing those frames on the way out.
                         outbound.clear();
                         upstream_writing = false;
                         drop(upstream_sink.take().unwrap());
@@ -182,7 +177,6 @@ pub(crate) async fn relay(
                         upstream_sink = Some(sink);
                         upstream_stream = Some(stream);
                         context = Arc::new(change.context);
-                        // Preparation runs against the new connection exactly once.
                         pending.push_front(change.request);
                     }
                     Err(messages) => {
@@ -200,8 +194,8 @@ pub(crate) async fn relay(
     }
 }
 
-// Keep the frame in the queue until accepted, then remember the pending flush
-// across select iterations. Neither cancellation nor a switch can resend it.
+// If select! cancels a write after start_send, only the flush remains.
+// https://docs.rs/tokio/latest/tokio/macro.select.html#cancellation-safety
 fn poll_write<S: Sink<Message> + Unpin>(
     sink: &mut S,
     messages: &mut VecDeque<Message>,
@@ -236,12 +230,10 @@ async fn finish_close<S, D>(
     S: AsyncRead + AsyncWrite + Unpin,
     D: AsyncRead + AsyncWrite + Unpin,
 {
-    // Finish both hops normally, but do not retain a cancelled session forever
-    // if either peer has stopped reading. This grace applies only after Close.
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
         let _ = tokio::join!(source.flush(), destination.send(close));
-        // A simultaneous peer Close can reject send() while its automatic
-        // reply is still queued. Flush that reply as well.
+        // A simultaneous Close can leave an automatic reply queued after send fails.
+        // https://docs.rs/tungstenite/latest/tungstenite/protocol/struct.WebSocket.html#method.read
         let _ = destination.flush().await;
     })
     .await;

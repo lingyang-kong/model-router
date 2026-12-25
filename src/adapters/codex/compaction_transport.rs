@@ -94,7 +94,6 @@ fn sse_chunks(
     work: impl std::future::Future<Output = Result<Value, Box<Response>>> + Send + 'static,
     heartbeat: tokio::time::Interval,
 ) -> impl Stream<Item = Result<Bytes, io::Error>> + Send {
-    // The error body may still be arriving after the upstream sends its status.
     let terminal_event = async move {
         match work.await {
             Ok(response) => encode_sse(compaction::events(&response, None)),
