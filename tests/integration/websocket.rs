@@ -49,14 +49,7 @@ async fn websocket_upgrade_accepts_token_lists_and_repeated_headers() {
             })
     }
     let backend = serve(Router::new().fallback(accept)).await;
-    let root = tempfile::tempdir().unwrap();
-    let config = test_config(
-        json!({"upstream":{"base_url":backend.url,"auth":"none"}}),
-        Some("upstream"),
-        None,
-        root.path(),
-    );
-    let gateway = serve(router(config).unwrap()).await;
+    let gateway = forward_to(&backend.url).await;
     for values in [
         vec!["websocket"],
         vec!["h2c, WebSocket"],
@@ -99,6 +92,19 @@ async fn websocket_upgrade_accepts_token_lists_and_repeated_headers() {
 #[tokio::test]
 async fn catalog_refresh_does_not_change_a_websocket_destination() {
     let fixture = Fixture::new().await;
+    let refresh = async |expected: &str| {
+        let response = fixture
+            .client
+            .get(format!("{}/models", fixture.routed.url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let catalog: Value = response.json().await.unwrap();
+        let rows = catalog["models"].as_array().unwrap();
+        assert!(rows.iter().any(|row| row["slug"] == expected), "{catalog}");
+    };
+    refresh("gpt-test").await;
     let (mut socket, _) = connect_async(ws_request(
         fixture.routed.url.replace("http:", "ws:") + "/responses",
         "service-a",
@@ -117,16 +123,7 @@ async fn catalog_refresh_does_not_change_a_websocket_destination() {
         "service-a"
     );
     *fixture.live.models.lock().unwrap() = vec![json!({"slug":"new-websocket-model"})];
-    assert_eq!(
-        fixture
-            .client
-            .get(fixture.routed.url.clone() + "/models")
-            .send()
-            .await
-            .unwrap()
-            .status(),
-        StatusCode::OK
-    );
+    refresh("new-websocket-model").await;
     socket
         .send(tungstenite::Message::Binary(
             json!({"model":"new-websocket-model"})
@@ -150,19 +147,27 @@ async fn catalog_refresh_does_not_change_a_websocket_destination() {
 #[tokio::test]
 async fn model_websockets_select_a_provider_from_handshake_hints() {
     let fixture = Fixture::new().await;
-    let config=parse_config(&json!({"clients":{"codex":{"format":"codex"},"openai":{"format":"codex"},"anthropic":{"format":"codex"}},"providers":{
-        "live":{"base_url":fixture._live_server.url,"auth":"none","capabilities":{"websocket":true},"catalog":{"path":"/models","format":"codex"}},
-        "manual":{"base_url":fixture._manual_server.url,"auth":"none","capabilities":{"websocket":true},"catalog":{"file":"models.json","format":"codex"}}
-    },"routes":[
-        {"method":"GET","path":"/models","action":"catalog"},
-        {"action":"model"}
-    ]}).to_string(),fixture.root.path()).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
+    let gateway = serve_router_in(json!({
+        "clients": {"openai": {"format": "codex"}},
+        "providers": {
+            "live": {
+                "base_url": fixture.live_server.url, "auth": "none", "capabilities": {"websocket": true},
+                "catalog": {"path": "/models", "format": "codex"}
+            },
+            "manual": {
+                "base_url": fixture.manual_server.url, "auth": "none", "capabilities": {"websocket": true},
+                "catalog": {"file": "models.json", "format": "codex"}
+            }
+        },
+        "routes": [{"method": "GET", "path": "/models", "action": "catalog"}, {"action": "model"}]
+    }), fixture.root.path()).await;
     fixture
         .client
         .get(gateway.url.clone() + "/models")
         .send()
         .await
+        .unwrap()
+        .error_for_status()
         .unwrap();
     let url = gateway.url.replace("http:", "ws:") + "/responses";
     for (hint, expected_status) in [
@@ -170,10 +175,7 @@ async fn model_websockets_select_a_provider_from_handshake_hints() {
         (Some("model=unknown"), 404),
         (Some("model="), 400),
     ] {
-        let mut request = url.clone().into_client_request().unwrap();
-        request
-            .headers_mut()
-            .insert("originator", "codex_cli_rs".parse().unwrap());
+        let mut request = codex_ws_request(&gateway, None);
         if let Some(hint) = hint {
             request
                 .headers_mut()
@@ -184,8 +186,7 @@ async fn model_websockets_select_a_provider_from_handshake_hints() {
         };
         assert_eq!(response.status().as_u16(), expected_status);
     }
-    // Originator identifies Codex; a routing hint alone does not identify another client.
-    let mut request = url.clone().into_client_request().unwrap();
+    let mut request = url.into_client_request().unwrap();
     request
         .headers_mut()
         .insert("x-codex-routing-hint", "model=gpt-test".parse().unwrap());
@@ -194,14 +195,7 @@ async fn model_websockets_select_a_provider_from_handshake_hints() {
     };
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     for hint in ["model=gpt-test", "model=publisher/model;model=gpt-test"] {
-        let mut request = url.clone().into_client_request().unwrap();
-        request
-            .headers_mut()
-            .insert("originator", "codex_cli_rs".parse().unwrap());
-        request.headers_mut().append(
-            "x-codex-routing-hint",
-            "model=publisher/model".parse().unwrap(),
-        );
+        let mut request = codex_ws_request(&gateway, Some("publisher/model"));
         request
             .headers_mut()
             .append("x-codex-routing-hint", hint.parse().unwrap());
@@ -210,10 +204,7 @@ async fn model_websockets_select_a_provider_from_handshake_hints() {
         };
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
-    let mut codex_request = url.clone().into_client_request().unwrap();
-    codex_request
-        .headers_mut()
-        .insert("originator", "codex_cli_rs".parse().unwrap());
+    let mut codex_request = codex_ws_request(&gateway, None);
     codex_request.headers_mut().insert(
         "x-codex-routing-hint",
         "model=publisher/model;tier=priority".parse().unwrap(),
@@ -291,28 +282,19 @@ async fn rejects_duplicate_manual_ownership_and_unknown_websocket_providers() {
         panic!("expected HTTP rejection");
     };
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    let server = serve(
-        Router::new()
-            .fallback(mock)
-            .with_state(Mock::new("service-c", "publisher/model")),
-    )
-    .await;
-    let descriptor = json!({"models":[{"slug":"publisher/model"}]});
-    std::fs::write(
-        fixture.root.path().join("another.json"),
-        descriptor.to_string(),
+    let config = parse_config(
+        &json!({
+            "providers": {
+                "first": {"base_url": fixture.live_server.url, "auth": "none",
+                          "catalog": {"file": "models.json", "format": "codex"}},
+                "second": {"base_url": fixture.manual_server.url, "auth": "none",
+                           "catalog": {"file": "models.json", "format": "codex"}}
+            },
+            "routes": [{"action": "model"}]
+        }),
+        fixture.root.path(),
     )
     .unwrap();
-    let config = test_config(
-        json!({
-            "live":{"base_url":fixture._live_server.url,"auth":"none"},
-            "first":{"base_url":fixture._manual_server.url,"auth":"none","catalog":{"file":"models.json","format":"codex"}},
-            "second":{"base_url":server.url,"auth":"none","catalog":{"file":"another.json","format":"codex"}}
-        }),
-        None,
-        Some("live"),
-        fixture.root.path(),
-    );
     let error = router(config).expect_err("conflicting manual owners were accepted");
     assert!(error.to_string().contains("multiple providers"));
 }
@@ -320,11 +302,7 @@ async fn rejects_duplicate_manual_ownership_and_unknown_websocket_providers() {
 #[tokio::test]
 async fn websocket_preserves_handshake_status_and_retry_headers() {
     let fixture = Fixture::new().await;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .no_gzip()
-        .build()
-        .unwrap();
+    let client = raw_client();
     for status in [401, 429] {
         let url = fixture.routed.url.replace("http:", "ws:") + "/responses";
         let mut request = ws_request(url, "service-a");
@@ -335,7 +313,7 @@ async fn websocket_preserves_handshake_status_and_retry_headers() {
             .headers_mut()
             .insert("x-compress", "1".parse().unwrap());
         let direct = client
-            .get(fixture._live_server.url.clone() + "/responses")
+            .get(fixture.live_server.url.clone() + "/responses")
             .headers(request.headers().clone())
             .send()
             .await
@@ -358,7 +336,6 @@ async fn websocket_preserves_handshake_status_and_retry_headers() {
 
 #[tokio::test]
 async fn client_disconnect_cancels_a_pending_upstream_handshake() {
-    let root = tempfile::tempdir().unwrap();
     let listener = TcpListener::bind(("localhost", 0)).await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (accepted_tx, accepted_rx) = oneshot::channel();
@@ -371,13 +348,7 @@ async fn client_disconnect_cancels_a_pending_upstream_handshake() {
         accepted_tx.send(()).unwrap();
         socket.read_u8().await.is_err()
     });
-    let config = test_config(
-        json!({"named-service":{"base_url":format!("http://localhost:{port}"),"auth":"none"}}),
-        Some("named-service"),
-        None,
-        root.path(),
-    );
-    let gateway = serve(router(config).unwrap()).await;
+    let gateway = forward_to(&format!("http://localhost:{port}")).await;
     use tokio::io::AsyncWriteExt;
     let gateway_url: url::Url = gateway.url.parse().unwrap();
     let mut socket = tokio::net::TcpStream::connect(("localhost", gateway_url.port().unwrap()))
@@ -419,9 +390,15 @@ async fn profile_forward_websockets_use_client_provider_without_model_hints() {
         })
     }
     let backend = serve(Router::new().fallback(upgrade)).await;
-    let root = tempfile::tempdir().unwrap();
-    let config = parse_config(&json!({"clients":{"codex":{"provider":"codex"},"openai":{"provider":"openai"}},"providers":{"codex":{"base_url":format!("{}/codex",backend.url),"auth":"none"},"openai":{"base_url":format!("{}/openai",backend.url),"auth":"none"}},"routes":[{"action":"forward"}]}).to_string(), root.path()).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
+    let gateway = serve_router(json!({
+        "clients": {"codex": {"provider": "codex"}, "openai": {"provider": "openai"}},
+        "providers": {
+            "codex": {"base_url": format!("{}/codex", backend.url), "auth": "none"},
+            "openai": {"base_url": format!("{}/openai", backend.url), "auth": "none"}
+        },
+        "routes": [{"action": "forward"}]
+    }))
+    .await;
     let url = gateway.url.replace("http:", "ws:") + "/webtools";
     for (originator, expected) in [
         ("codex_cli_rs", "/codex/webtools"),
@@ -485,13 +462,17 @@ async fn forwarding_rule_relays_non_json_websocket_frames() {
     }
     let backend = serve(Router::new().fallback(upgrade)).await;
     let root = tempfile::tempdir().unwrap();
-    let config = parse_config(
-        &json!({"providers":{"frames":{"base_url":backend.url,"auth":"none","catalog":{"file":"missing.json","format":"codex"}}},"routes":[{"action":"forward","provider":"frames"}]})
-            .to_string(),
+    let gateway = serve_router_in(
+        json!({
+            "providers": {"frames": {
+                "base_url": backend.url, "auth": "none",
+                "catalog": {"file": "missing.json", "format": "codex"}
+            }},
+            "routes": [{"action": "forward", "provider": "frames"}]
+        }),
         root.path(),
     )
-    .unwrap();
-    let gateway = serve(router(config).unwrap()).await;
+    .await;
     let (mut socket, _) = connect_async(gateway.url.replace("http:", "ws:") + "/custom/ws")
         .await
         .unwrap();
@@ -540,14 +521,7 @@ async fn websocket_relays_server_first_messages_and_upstream_subprotocol() {
         response
     }
     let upstream = serve(Router::new().fallback(greet)).await;
-    let root = tempfile::tempdir().unwrap();
-    let config = test_config(
-        json!({"api":{"base_url":upstream.url,"auth":"none"}}),
-        Some("api"),
-        None,
-        root.path(),
-    );
-    let gateway = serve(router(config).unwrap()).await;
+    let gateway = forward_to(&upstream.url).await;
     let mut request = gateway
         .url
         .replace("http:", "ws:")

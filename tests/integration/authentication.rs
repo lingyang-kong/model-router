@@ -1,6 +1,5 @@
-use axum::{Router, http::StatusCode};
+use axum::http::StatusCode;
 use futures_util::{SinkExt, StreamExt};
-use model_router::router;
 use serde_json::{Value, json};
 use tokio_tungstenite::{
     connect_async,
@@ -11,14 +10,13 @@ use crate::common::*;
 
 #[tokio::test]
 async fn concurrent_credentials_select_provider_without_catalog_ownership() {
-    let root = tempfile::tempdir().unwrap();
     let chat = Mock::new("chat", "shared-native");
     let api = Mock::new("api", "shared-native");
     let local = Mock::new("local", "local-model");
-    let chat_server = serve(Router::new().fallback(mock).with_state(chat.clone())).await;
-    let api_server = serve(Router::new().fallback(mock).with_state(api.clone())).await;
-    let local_server = serve(Router::new().fallback(mock).with_state(local.clone())).await;
-    let config = parse_config(&json!({
+    let chat_server = chat.serve().await;
+    let api_server = api.serve().await;
+    let local_server = local.serve().await;
+    let gateway = serve_router(json!({
         "providers": {
             "chatgpt": {"base_url": chat_server.url, "auth":"passthrough", "capabilities":{"websocket":true}, "catalog":{"path":"/models","format":"codex"}},
             "openai": {"base_url": api_server.url, "auth":"passthrough", "capabilities":{"websocket":true}, "catalog":{"path":"/models","format":"codex"}},
@@ -26,9 +24,8 @@ async fn concurrent_credentials_select_provider_without_catalog_ownership() {
         },
         "clients":{"codex":{"provider":{"subscription":"chatgpt","api_key":"openai"}}},
         "routes":[{"method":"GET","path":"/models","action":"catalog"},{"path":"/responses","action":"model"},{"action":"forward"}]
-    }).to_string(), root.path()).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    })).await;
+    let client = http_client();
     let a = client
         .post(gateway.url.clone() + "/responses")
         .header("originator", "codex_cli_rs")
@@ -123,12 +120,7 @@ async fn concurrent_credentials_select_provider_without_catalog_ownership() {
             .await
             .unwrap();
         assert_eq!(response["provider"], expected);
-        let mut request = (gateway.url.replace("http:", "ws:") + "/responses")
-            .into_client_request()
-            .unwrap();
-        request
-            .headers_mut()
-            .insert("originator", "codex_cli_rs".parse().unwrap());
+        let mut request = codex_ws_request(&gateway, None);
         request
             .headers_mut()
             .insert("authorization", format!("Bearer {key}").parse().unwrap());
@@ -175,26 +167,19 @@ async fn concurrent_credentials_select_provider_without_catalog_ownership() {
 
 #[tokio::test]
 async fn ambiguous_authentication_is_rejected_without_contacting_upstreams() {
-    let root = tempfile::tempdir().unwrap();
     let chat = Mock::new("chat", "m");
     let api = Mock::new("api", "m");
-    let chat_server = serve(Router::new().fallback(mock).with_state(chat.clone())).await;
-    let api_server = serve(Router::new().fallback(mock).with_state(api.clone())).await;
-    let config = parse_config(
-        &json!({
+    let chat_server = chat.serve().await;
+    let api_server = api.serve().await;
+    let gateway = serve_router(json!({
             "providers":{
                 "chatgpt":{"base_url":chat_server.url,"auth":"passthrough","catalog":{"path":"/models","format":"codex"}},
                 "openai":{"base_url":api_server.url,"auth":"passthrough"}
             },
             "clients":{"codex":{"provider":{"subscription":"chatgpt","api_key":"openai"}}},
             "routes":[{"path":"/models","action":"catalog"},{"path":"/other","action":"forward","provider":"openai"},{"action":"forward"}]
-        })
-        .to_string(),
-        root.path(),
-    )
-    .unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        })).await;
+    let client = http_client();
     for headers in [
         vec![],
         vec![("authorization", "Bearer unknown")],
@@ -283,22 +268,20 @@ async fn ambiguous_authentication_is_rejected_without_contacting_upstreams() {
 #[tokio::test]
 async fn rejected_catalog_credentials_are_not_retried_against_another_provider() {
     use std::sync::atomic::Ordering;
-    let root = tempfile::tempdir().unwrap();
     let chat = Mock::new("chat", "m");
     let api = Mock::new("api", "m");
     chat.status.store(401, Ordering::SeqCst);
-    let chat_server = serve(Router::new().fallback(mock).with_state(chat.clone())).await;
-    let api_server = serve(Router::new().fallback(mock).with_state(api.clone())).await;
-    let config = parse_config(&json!({
+    let chat_server = chat.serve().await;
+    let api_server = api.serve().await;
+    let gateway = serve_router(json!({
         "providers":{
             "chatgpt":{"base_url":chat_server.url,"auth":"passthrough","catalog":{"path":"/models","format":"codex"}},
             "openai":{"base_url":api_server.url,"auth":"passthrough","catalog":{"path":"/models","format":"codex"}}
         },
         "clients":{"codex":{"provider":{"subscription":"chatgpt","api_key":"openai"}}},
         "routes":[{"action":"catalog"}]
-    }).to_string(), root.path()).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    })).await;
+    let client = http_client();
     let response = client
         .get(gateway.url.clone() + "/models")
         .header("originator", "codex_cli_rs")
@@ -314,10 +297,9 @@ async fn rejected_catalog_credentials_are_not_retried_against_another_provider()
 
 #[tokio::test]
 async fn partial_authentication_mappings_reject_unmapped_credentials() {
-    let root = tempfile::tempdir().unwrap();
     let upstream = Mock::new("selected", "m");
-    let backend = serve(Router::new().fallback(mock).with_state(upstream.clone())).await;
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let backend = upstream.serve().await;
+    let client = http_client();
     for (mapping, allowed, rejected) in [
         (
             json!({"subscription":"selected"}),
@@ -330,12 +312,11 @@ async fn partial_authentication_mappings_reject_unmapped_credentials() {
             ("chat-token", Some("account")),
         ),
     ] {
-        let config = parse_config(&json!({
+        let gateway = serve_router(json!({
             "providers":{"selected":{"base_url":backend.url,"auth":"passthrough"}},
             "clients":{"codex":{"provider":mapping}},
             "routes":[{"path":"/direct","action":"forward","provider":"selected"},{"action":"model"}]
-        }).to_string(), root.path()).unwrap();
-        let gateway = serve(router(config).unwrap()).await;
+        })).await;
         let send = |path: &str, (key, account): (&str, Option<&str>)| {
             let mut request = client
                 .post(gateway.url.clone() + path)
@@ -360,17 +341,12 @@ async fn partial_authentication_mappings_reject_unmapped_credentials() {
         }
         assert_eq!(upstream.seen.lock().unwrap().len(), count);
     }
-    let config = parse_config(
-        &json!({
-            "providers":{"selected":{"base_url":backend.url,"auth":"passthrough"}},
-            "clients":{"codex":{"provider":{}}},
-            "routes":[{"action":"forward","provider":"selected"}]
-        })
-        .to_string(),
-        root.path(),
-    )
-    .unwrap();
-    let gateway = serve(router(config).unwrap()).await;
+    let gateway = serve_router(json!({
+        "providers":{"selected":{"base_url":backend.url,"auth":"passthrough"}},
+        "clients":{"codex":{"provider":{}}},
+        "routes":[{"action":"forward","provider":"selected"}]
+    }))
+    .await;
     let count = upstream.seen.lock().unwrap().len();
     for (key, account) in [("sk-api", None), ("chat-token", Some("account"))] {
         let mut request = client
@@ -398,6 +374,6 @@ fn authentication_mapping_validates_kinds_and_provider_names() {
             "clients":{"codex":{"provider":mapping}},
             "routes":[{"action":"forward"}]
         });
-        assert!(parse_config(&config.to_string(), root.path()).is_err());
+        assert!(parse_config(&config, root.path()).is_err());
     }
 }

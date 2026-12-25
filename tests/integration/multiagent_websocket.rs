@@ -7,14 +7,12 @@ use axum::{
     response::Response,
 };
 use futures_util::{SinkExt, StreamExt};
-use model_router::router;
 use serde_json::{Value, json};
 use tokio::{sync::Notify, time::timeout};
 use tokio_tungstenite::{
     connect_async,
     tungstenite::{
         self,
-        client::IntoClientRequest,
         protocol::frame::{
             Frame,
             coding::{Data, OpCode},
@@ -22,7 +20,7 @@ use tokio_tungstenite::{
     },
 };
 
-use crate::common::{parse_config, serve};
+use crate::common::*;
 
 type CloseRecord = Option<(u16, String)>;
 
@@ -73,33 +71,18 @@ async fn adapted_websocket_close_cancels_an_upstream_write_blocked_by_client_bac
     let upstream_server = serve(
         Router::new()
             .fallback(flooding_upstream)
-            .with_state(FloodState {
-                started: state.started.clone(),
-                finished: state.finished.clone(),
-            }),
+            .with_state(state.clone()),
     )
     .await;
-    let root = tempfile::tempdir().unwrap();
-    std::fs::write(
-        root.path().join("models.json"),
-        json!({"models":[{"slug":"publisher/model"}]}).to_string(),
-    )
-    .unwrap();
-    let config = parse_config(&json!({
-        "clients":{"codex":{"provider":"parent"},"openai":{"provider":"parent"},"anthropic":{"provider":"parent"}},"providers":{"parent":{"base_url":upstream_server.url,"auth":"none","capabilities":{"websocket":true},"catalog":{"file":"models.json","format":"codex"}}},
-        "routes":[{"action":"model"}]
-    }).to_string(), root.path()).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let mut request = (gateway.url.replace("http:", "ws:") + "/responses")
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("originator", "codex_cli_rs".parse().unwrap());
-    request.headers_mut().insert(
-        "x-codex-routing-hint",
-        "model=publisher/model".parse().unwrap(),
-    );
+    let gateway = serve_router(json!({
+        "providers": {"parent": {
+            "base_url": upstream_server.url, "auth": "none",
+            "capabilities": {"websocket": true}, "models": {"publisher/model": {}}
+        }},
+        "routes": [{"action": "model"}]
+    }))
+    .await;
+    let request = codex_ws_request(&gateway, Some("publisher/model"));
     let (mut socket, _) = connect_async(request).await.unwrap();
     timeout(Duration::from_secs(2), state.started.notified())
         .await
@@ -195,27 +178,24 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
     .await;
     let encrypted_upstream =
         serve(Router::new().fallback(upstream).with_state(capture.clone())).await;
-    let root = tempfile::tempdir().unwrap();
-    std::fs::write(
-        root.path().join("models.json"),
-        json!({"models":[{"slug":"publisher/model"},{"slug":"alternate/model"}]}).to_string(),
-    )
-    .unwrap();
-    let config = parse_config(&json!({
-        "clients":{"codex":{"provider":"parent"},"openai":{"provider":"parent"},"anthropic":{"provider":"parent"}},"providers":{"parent":{"base_url":upstream_server.url,"auth":"none","catalog":{"file":"models.json","format":"codex"},"capabilities":{"websocket":true,"agent_message":false}},"encrypted":{"base_url":encrypted_upstream.url,"auth":"none","capabilities":{"websocket":true,"encrypted_agent_message":true},"models":{"encrypted/model":{}}}},
-        "routes":[{"action":"model"}]
-    }).to_string(), root.path()).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let mut request = (gateway.url.replace("http:", "ws:") + "/responses")
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("originator", "codex_cli_rs".parse().unwrap());
-    request.headers_mut().insert(
-        "x-codex-routing-hint",
-        "model=alternate/model".parse().unwrap(),
-    );
+    let gateway = serve_router(json!({
+        "clients": {"codex": {"provider": "parent"}},
+        "providers": {
+            "parent": {
+                "base_url": upstream_server.url, "auth": "none",
+                "capabilities": {"websocket": true, "agent_message": false},
+                "models": {"publisher/model": {}, "alternate/model": {}}
+            },
+            "encrypted": {
+                "base_url": encrypted_upstream.url, "auth": "none",
+                "capabilities": {"websocket": true, "encrypted_agent_message": true},
+                "models": {"encrypted/model": {}}
+            }
+        },
+        "routes": [{"action": "model"}]
+    }))
+    .await;
+    let mut request = codex_ws_request(&gateway, Some("alternate/model"));
     request.headers_mut().insert(
         "sec-websocket-extensions",
         "permessage-deflate; client_max_window_bits"

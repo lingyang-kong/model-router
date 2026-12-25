@@ -1,6 +1,5 @@
-use std::{io::Cursor, time::Duration};
+use std::time::Duration;
 
-use async_compression::tokio::bufread::GzipEncoder;
 use axum::{
     Json, Router,
     body::to_bytes,
@@ -9,16 +8,10 @@ use axum::{
 };
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncReadExt, BufReader},
-    time::timeout,
-};
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{self, client::IntoClientRequest},
-};
+use tokio::time::timeout;
+use tokio_tungstenite::{connect_async, tungstenite};
 
-use crate::common::{parse_config, serve};
+use crate::common::*;
 
 async fn capture(name: &'static str, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
@@ -52,11 +45,7 @@ async fn capture(name: &'static str, request: Request) -> Response {
         .into_response()
 }
 
-async fn fixture() -> (
-    crate::common::Server,
-    crate::common::Server,
-    crate::common::Server,
-) {
+async fn fixture() -> (Server, Server, Server) {
     fixture_with_overrides(json!({
         "gpt-5.6-*": "gpt-6-*",
         "gpt-{6,6.1}-sol": "gpt-6.2-sol",
@@ -69,17 +58,10 @@ async fn fixture() -> (
     .await
 }
 
-async fn fixture_with_overrides(
-    overrides: Value,
-) -> (
-    crate::common::Server,
-    crate::common::Server,
-    crate::common::Server,
-) {
+async fn fixture_with_overrides(overrides: Value) -> (Server, Server, Server) {
     let old = serve(Router::new().fallback(|request| capture("old", request))).await;
     let new = serve(Router::new().fallback(|request| capture("new", request))).await;
-    let root = tempfile::tempdir().unwrap();
-    let config = parse_config(&json!({
+    let gateway = serve_router(json!({
         "model_overrides": overrides,
         "providers": {
             "old": {"base_url": old.url, "auth": "none", "capabilities":{"websocket":true}, "models": {"gpt-5.6-luna": {}}},
@@ -90,15 +72,14 @@ async fn fixture_with_overrides(
         },
         "clients": {"codex": {"provider": "old"}, "openai": {"provider": "old"}, "anthropic": {"provider": "old"}},
         "routes": [{"path": "/responses", "action": "model"}, {"action": "forward"}]
-    }).to_string(), root.path()).unwrap();
-    let gateway = serve(model_router::router(config).unwrap()).await;
+    })).await;
     (gateway, old, new)
 }
 
 #[tokio::test]
 async fn http_overrides_follow_final_ownership_and_preserve_forward_requests() {
     let (gateway, _old, _new) = fixture().await;
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let client = http_client();
     for (header, value) in [
         ("originator", "codex_cli_rs"),
         ("originator", "other"),
@@ -158,11 +139,7 @@ async fn http_overrides_follow_final_ownership_and_preserve_forward_requests() {
         assert_eq!(response["body"], input);
     }
     let input = br#"{"model":"gpt-5.6-luna","input":"compressed"}"#;
-    let mut compressed = Vec::new();
-    GzipEncoder::new(BufReader::new(Cursor::new(input)))
-        .read_to_end(&mut compressed)
-        .await
-        .unwrap();
+    let compressed = gzip(input).await;
     for originator in ["codex_cli_rs", "other"] {
         let response: Value = client
             .post(gateway.url.clone() + "/responses")
@@ -189,15 +166,7 @@ async fn http_overrides_follow_final_ownership_and_preserve_forward_requests() {
 #[tokio::test]
 async fn websocket_override_rewrites_hint_and_frames_and_switches_provider() {
     let (gateway, _old, _new) = fixture().await;
-    let mut request = (gateway.url.replace("http:", "ws:") + "/responses")
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("originator", "codex_cli_rs".parse().unwrap());
-    request
-        .headers_mut()
-        .insert("x-codex-routing-hint", "model=gpt-5.6-sol".parse().unwrap());
+    let request = codex_ws_request(&gateway, Some("gpt-5.6-sol"));
     let (mut socket, _) = connect_async(request).await.unwrap();
     for (body, expected_provider, expected_model, expected_hint) in [
         (
@@ -270,7 +239,7 @@ async fn websocket_override_rewrites_hint_and_frames_and_switches_provider() {
 async fn conflicts_outside_startup_analysis_fail_before_http_and_websocket_inference() {
     for (rules, expected_error) in [(json!({"a[0-9]*":"one", "*[0-9]x":"two"}), "Conflicting")] {
         let (gateway, _old, _new) = fixture_with_overrides(rules).await;
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let client = http_client();
         for originator in ["codex_cli_rs", "other"] {
             let response = client
                 .post(gateway.url.clone() + "/responses")
@@ -292,12 +261,7 @@ async fn conflicts_outside_startup_analysis_fail_before_http_and_websocket_infer
             .unwrap();
         assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
         assert!(response.text().await.unwrap().contains(expected_error));
-        let mut request = (gateway.url.replace("http:", "ws:") + "/responses")
-            .into_client_request()
-            .unwrap();
-        request
-            .headers_mut()
-            .insert("originator", "codex_cli_rs".parse().unwrap());
+        let mut request = codex_ws_request(&gateway, None);
         let (mut socket, _) = connect_async(request.clone()).await.unwrap();
         socket
             .send(tungstenite::Message::Text(

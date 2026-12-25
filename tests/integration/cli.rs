@@ -11,6 +11,29 @@ fn command() -> Command {
     command
 }
 
+fn inline_config(config: &str) -> Command {
+    let mut command = command();
+    command
+        .env_remove("MODEL_ROUTER_CONFIG")
+        .env("MODEL_ROUTER_CONFIG_TOML", config);
+    command
+}
+
+fn check_config(mut command: Command) -> serde_json::Value {
+    let output = command
+        .arg("--check-config")
+        .env("MODEL_ROUTER_PORT", "unused-by-check-config")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stderr.is_empty());
+    serde_json::from_slice(&output.stdout).unwrap()
+}
+
 #[test]
 fn help_and_version_work_without_configuration() {
     for (flag, expected) in [
@@ -41,23 +64,27 @@ fn unsupported_arguments_fail_before_loading_configuration() {
     }
 }
 
+const REMOTE_CATALOG: &str = r#"
+[providers.api]
+base_url = "http://localhost:1"
+auth = "none"
+catalog = { path = "/models", format = "openai" }
+
+[[routes]]
+action = "catalog"
+"#;
+
 #[test]
-fn check_config_validates_the_example_without_starting_a_listener() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/router-config.toml");
-    let output = command()
-        .arg("--check-config")
-        .env("MODEL_ROUTER_CONFIG", path)
-        .env("MODEL_ROUTER_PORT", "unused-by-check-config")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
+fn check_config_accepts_remote_catalogs_without_starting_a_listener() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("router.toml");
+    std::fs::write(&path, REMOTE_CATALOG).unwrap();
+    let mut command = command();
+    command.env("MODEL_ROUTER_CONFIG", path);
+    assert_eq!(
+        check_config(command)["resolved_model_overrides"],
+        serde_json::json!({})
     );
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert!(report["resolved_model_overrides"].is_object());
-    assert!(output.stderr.is_empty());
 }
 
 #[test]
@@ -83,21 +110,10 @@ catalog = { file = "models.json", format = "openai" }
 [[routes]]
 action = "model"
 "#;
-    let output = command()
-        .arg("--check-config")
-        .current_dir(root.path())
-        .env_remove("MODEL_ROUTER_CONFIG")
-        .env("MODEL_ROUTER_CONFIG_TOML", config)
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let mut command = inline_config(config);
+    command.current_dir(root.path());
     assert_eq!(
-        report["resolved_model_overrides"],
+        check_config(command)["resolved_model_overrides"],
         serde_json::json!({
             "old-configured": "new-configured",
             "old-file": "new-file",
@@ -114,13 +130,11 @@ fn wildcard_cycles_and_growth_fail_at_startup() {
             "[providers.api]\nbase_url = 'http://localhost:1'\nauth = 'none'\n[model_overrides]\n{overrides}\n[[routes]]\naction = 'model'\n"
         );
         for flag in [None, Some("--check-config")] {
-            let mut command = command();
+            let mut command = inline_config(&config);
             if let Some(flag) = flag {
                 command.arg(flag);
             }
             let output = command
-                .env_remove("MODEL_ROUTER_CONFIG")
-                .env("MODEL_ROUTER_CONFIG_TOML", &config)
                 .env("MODEL_ROUTER_PORT", "unused-before-validation")
                 .output()
                 .unwrap();
@@ -163,11 +177,9 @@ fn check_config_validates_overrides_for_known_models() {
             let config = format!(
                 "[providers.api]\nbase_url = 'http://localhost:1'\nauth = 'passthrough'\n{source}\n[model_overrides]\n{rules}\n[[routes]]\n{route}\n"
             );
-            let output = command()
+            let output = inline_config(&config)
                 .arg("--check-config")
                 .current_dir(root.path())
-                .env_remove("MODEL_ROUTER_CONFIG")
-                .env("MODEL_ROUTER_CONFIG_TOML", config)
                 .output()
                 .unwrap();
             assert!(!output.status.success(), "{source} {rules}");
@@ -213,12 +225,21 @@ action = "model"
 }
 
 #[tokio::test]
-async fn supplied_discovery_configuration_loads_without_a_catalog_file() {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples");
-    let text = std::fs::read_to_string(root.join("router-config.toml")).unwrap();
-    let config = model_router::Config::from_toml(&text, &root).unwrap();
+async fn remote_catalog_needs_no_local_file() {
+    let root = tempfile::tempdir().unwrap();
+    let config = model_router::Config::from_toml(REMOTE_CATALOG, root.path()).unwrap();
     assert!(model_router::router(config).is_ok());
-    assert!(model_router::Config::from_toml(r#"{"providers":{},"routes":[]}"#, &root).is_err());
+}
+
+#[test]
+fn inline_configuration_requires_toml() {
+    let valid = toml::from_str::<toml::Value>(REMOTE_CATALOG).unwrap();
+    let output = inline_config(&serde_json::to_string(&valid).unwrap())
+        .arg("--check-config")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("Invalid router configuration"));
 }
 
 #[cfg(unix)]
@@ -264,12 +285,7 @@ async fn sigterm_stops_accepting_and_drains_an_inflight_request() {
         "routes":[{"action":"forward","provider":"api"}]
     });
     let mut process = Process(
-        command()
-            .env_remove("MODEL_ROUTER_CONFIG")
-            .env(
-                "MODEL_ROUTER_CONFIG_TOML",
-                toml::to_string(&config).unwrap(),
-            )
+        inline_config(&toml::to_string(&config).unwrap())
             .env("MODEL_ROUTER_PORT", "0")
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -295,10 +311,7 @@ async fn sigterm_stops_accepting_and_drains_an_inflight_request() {
         .to_owned();
     let port = url::Url::parse(&address).unwrap().port().unwrap();
     let pending = tokio::spawn(async move {
-        reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .unwrap()
+        crate::common::http_client()
             .get(address)
             .send()
             .await

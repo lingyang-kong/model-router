@@ -1,10 +1,9 @@
 use std::{
-    io::Cursor,
+    path::Path,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU16, Ordering},
+        atomic::{AtomicU16, Ordering},
     },
-    time::Duration,
 };
 
 use async_compression::tokio::bufread::GzipEncoder;
@@ -21,11 +20,7 @@ use axum::{
 use model_router::{Config, router};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::{
-    io::{AsyncReadExt, BufReader},
-    net::TcpListener,
-    task::JoinHandle,
-};
+use tokio::{io::AsyncReadExt, net::TcpListener, task::JoinHandle};
 use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
 
 pub(crate) struct Server {
@@ -50,16 +45,73 @@ pub(crate) async fn serve(state: Router) -> Server {
     }
 }
 
+pub(crate) fn http_client() -> reqwest::Client {
+    reqwest::Client::builder().no_proxy().build().unwrap()
+}
+
+pub(crate) fn raw_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .no_gzip()
+        .no_deflate()
+        .no_brotli()
+        .no_zstd()
+        .build()
+        .unwrap()
+}
+
+pub(crate) fn parse_config(document: &Value, root: &Path) -> anyhow::Result<Config> {
+    Config::from_toml(&toml::to_string(document)?, root)
+}
+
+pub(crate) async fn serve_router_in(document: Value, root: &Path) -> Server {
+    let config = parse_config(&document, root).unwrap();
+    serve(router(config).unwrap()).await
+}
+
+pub(crate) async fn serve_router(document: Value) -> Server {
+    serve_router_in(document, Path::new(".")).await
+}
+
+pub(crate) async fn forward_to(url: &str) -> Server {
+    serve_router(json!({
+        "providers": {"api": {"base_url": url, "auth": "none"}},
+        "routes": [{"action": "forward", "provider": "api"}]
+    }))
+    .await
+}
+
+pub(crate) fn codex_ws_request(
+    server: &Server,
+    model: Option<&str>,
+) -> tungstenite::handshake::client::Request {
+    let mut request = (server.url.replace("http:", "ws:") + "/responses")
+        .into_client_request()
+        .unwrap();
+    let headers = request.headers_mut();
+    headers.insert("originator", "codex_cli_rs".parse().unwrap());
+    if let Some(model) = model {
+        headers.insert(
+            "x-codex-routing-hint",
+            format!("model={model}").parse().unwrap(),
+        );
+    }
+    request
+}
+
 #[derive(Clone)]
 pub(crate) struct Mock {
-    pub(crate) name: &'static str,
+    name: &'static str,
     pub(crate) models: Arc<Mutex<Vec<Value>>>,
     pub(crate) status: Arc<AtomicU16>,
     pub(crate) seen: Arc<Mutex<Vec<Value>>>,
-    pub(crate) cancelled: Arc<AtomicBool>,
 }
 
 impl Mock {
+    pub(crate) async fn serve(&self) -> Server {
+        serve(Router::new().fallback(mock).with_state(self.clone())).await
+    }
+
     pub(crate) fn new(name: &'static str, model: &str) -> Self {
         Self {
             name,
@@ -68,20 +120,24 @@ impl Mock {
             ])),
             status: Arc::new(AtomicU16::new(200)),
             seen: Arc::new(Mutex::new(Vec::new())),
-            cancelled: Arc::new(AtomicBool::new(false)),
         }
     }
+}
+
+pub(crate) async fn gzip(bytes: &[u8]) -> Vec<u8> {
+    let mut encoded = Vec::new();
+    GzipEncoder::new(bytes)
+        .read_to_end(&mut encoded)
+        .await
+        .unwrap();
+    encoded
 }
 
 pub(crate) async fn json_response(status: StatusCode, value: Value, compressed: bool) -> Response {
     if !compressed {
         return (status, Json(value)).into_response();
     }
-    let mut encoded = Vec::new();
-    GzipEncoder::new(BufReader::new(Cursor::new(value.to_string().into_bytes())))
-        .read_to_end(&mut encoded)
-        .await
-        .unwrap();
+    let encoded = gzip(value.to_string().as_bytes()).await;
     let mut response = Response::new(Body::from(encoded));
     *response.status_mut() = status;
     response
@@ -93,7 +149,7 @@ pub(crate) async fn json_response(status: StatusCode, value: Value, compressed: 
     response
 }
 
-pub(crate) async fn mock(State(state): State<Mock>, request: Request) -> Response {
+async fn mock(State(state): State<Mock>, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
     if parts.headers.get(header::UPGRADE).is_some() {
         if let Some(status) = parts
@@ -120,7 +176,15 @@ pub(crate) async fn mock(State(state): State<Mock>, request: Request) -> Respons
         return upgrade.on_upgrade(move |socket| echo(socket, state, headers));
     }
     let bytes = to_bytes(body, usize::MAX).await.unwrap();
-    let seen = json!({ "provider":state.name, "path":parts.uri.path(), "query":parts.uri.query(), "body":String::from_utf8_lossy(&bytes), "headers":parts.headers.iter().filter_map(|(name,value)| value.to_str().ok().map(|value|(name.as_str(),value))).collect::<std::collections::BTreeMap<_,_>>() });
+    let headers = parts
+        .headers
+        .iter()
+        .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let seen = json!({
+        "provider": state.name, "path": parts.uri.path(), "query": parts.uri.query(),
+        "body": String::from_utf8_lossy(&bytes), "headers": headers
+    });
     state.seen.lock().unwrap().push(seen.clone());
     if parts.uri.path().ends_with("/models") {
         let status = StatusCode::from_u16(state.status.load(Ordering::SeqCst)).unwrap();
@@ -143,28 +207,6 @@ pub(crate) async fn mock(State(state): State<Mock>, request: Request) -> Respons
             .insert("retry-after", "17".parse().unwrap());
         return response;
     }
-    let value: Value = serde_json::from_slice(&bytes).unwrap();
-    if value.get("stream").and_then(Value::as_bool) == Some(true) {
-        let guard = StreamGuard(state.cancelled.clone());
-        let stream = futures_util::stream::unfold((0, guard), |(state, guard)| async move {
-            match state {
-                0 => Some((
-                    Ok::<_, std::io::Error>(Bytes::from_static(b"data: first\n\n")),
-                    (1, guard),
-                )),
-                1 => {
-                    tokio::time::sleep(Duration::from_millis(500)).await;
-                    Some((Ok(Bytes::from_static(b"data: last\n\n")), (2, guard)))
-                }
-                _ => None,
-            }
-        });
-        let mut response = Response::new(Body::from_stream(stream));
-        response
-            .headers_mut()
-            .insert("content-type", "text/event-stream".parse().unwrap());
-        return response;
-    }
     Json(seen).into_response()
 }
 
@@ -177,7 +219,11 @@ async fn echo(mut socket: WebSocket, state: Mock, headers: axum::http::HeaderMap
             _ => continue,
         };
         let payload: Value = serde_json::from_slice(&bytes).unwrap();
-        let response = json!({"provider":state.name,"model":payload["model"],"body":String::from_utf8_lossy(&bytes),"authorization":headers.get("authorization").and_then(|value|value.to_str().ok()),"cookie":headers.get("cookie").and_then(|value|value.to_str().ok()),"api-key":headers.get("x-api-key").and_then(|value|value.to_str().ok())});
+        let header = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+        let response = json!({
+            "provider": state.name, "model": payload["model"], "body": String::from_utf8_lossy(&bytes),
+            "authorization": header("authorization"), "cookie": header("cookie"), "api-key": header("x-api-key")
+        });
         if socket
             .send(Message::Text(response.to_string().into()))
             .await
@@ -188,68 +234,13 @@ async fn echo(mut socket: WebSocket, state: Mock, headers: axum::http::HeaderMap
     }
 }
 
-struct StreamGuard(Arc<AtomicBool>);
-impl Drop for StreamGuard {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::SeqCst);
-    }
-}
-
 pub(crate) struct Fixture {
     pub(crate) root: TempDir,
     pub(crate) live: Mock,
     pub(crate) routed: Server,
-    pub(crate) _live_server: Server,
-    pub(crate) _manual_server: Server,
+    pub(crate) live_server: Server,
+    pub(crate) manual_server: Server,
     pub(crate) client: reqwest::Client,
-}
-
-pub(crate) fn test_config(
-    mut providers: Value,
-    default_provider: Option<&str>,
-    catalog_provider: Option<&str>,
-    root: &std::path::Path,
-) -> Config {
-    let mut routes = Vec::new();
-    let clients = if let Some(provider) = catalog_provider {
-        providers[provider]
-            .as_object_mut()
-            .unwrap()
-            .entry("catalog")
-            .or_insert_with(|| json!({"path":"/models","format":"codex"}));
-        routes.push(json!({"method":"GET","path":"/models","action":"catalog"}));
-        json!({
-            "codex":{"provider":provider,"format":"codex"},
-            "openai":{"provider":provider,"format":"codex"},
-            "anthropic":{"provider":provider,"format":"codex"}
-        })
-    } else {
-        json!({})
-    };
-    if providers.get("service-b").is_some() {
-        routes.push(
-            json!({"method":"GET","path":"/v1/models","action":"forward","provider":"service-b"}),
-        );
-    }
-    for provider in providers.as_object().unwrap().keys() {
-        routes.push(
-            json!({"headers":{"x-route-provider":provider},"action":"forward","provider":provider}),
-        );
-    }
-    if let Some(provider) = default_provider {
-        routes.push(json!({"action":"forward","provider":provider}));
-    }
-    parse_config(
-        &json!({"providers":providers,"clients":clients,"routes":routes}).to_string(),
-        root,
-    )
-    .unwrap()
-}
-
-/// Keep JSON-shaped fixtures convenient while exercising the TOML configuration parser.
-pub(crate) fn parse_config(json: &str, root: &std::path::Path) -> anyhow::Result<Config> {
-    let document: Value = serde_json::from_str(json)?;
-    Config::from_toml(&toml::to_string(&document)?, root)
 }
 
 pub(crate) fn ws_request(url: String, provider: &str) -> tungstenite::handshake::client::Request {
@@ -265,38 +256,43 @@ impl Fixture {
         let root = tempfile::tempdir().unwrap();
         let live = Mock::new("service-a", "gpt-test");
         let manual = Mock::new("service-b", "publisher/model");
-        let live_server = serve(Router::new().fallback(mock).with_state(live.clone())).await;
-        let manual_server = serve(Router::new().fallback(mock).with_state(manual)).await;
-        std::fs::write(root.path().join("models.json"), json!({"models":[{"slug":"publisher/model","display_name":"Manually managed","context_window":262144}]}).to_string()).unwrap();
-        let config = test_config(
-            json!({
-                "service-a":{"base_url":format!("{}/backend-api/codex",live_server.url),"auth":"passthrough"},
-                "service-b":{"base_url":manual_server.url,"auth":"none","catalog":{"file":"models.json","format":"codex"},"http_headers":{"x-api-key":"configured-key"}}
-            }),
-            None,
-            Some("service-a"),
-            root.path(),
-        );
-        let routed = serve(router(config).unwrap()).await;
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        assert_eq!(
-            client
-                .get(format!("{}/models", routed.url))
-                .send()
-                .await
-                .unwrap()
-                .status(),
-            StatusCode::OK
-        );
+        let live_server = live.serve().await;
+        let manual_server = manual.serve().await;
+        let catalog = json!({"models": [{
+            "slug": "publisher/model", "display_name": "Manually managed", "context_window": 262144
+        }]});
+        std::fs::write(root.path().join("models.json"), catalog.to_string()).unwrap();
+        let routed = serve_router_in(json!({
+            "clients": {"openai": {"provider": "service-a", "format": "codex"}},
+            "providers": {
+                "service-a": {
+                    "base_url": format!("{}/backend-api/codex", live_server.url),
+                    "auth": "passthrough",
+                    "catalog": {"path": "/models", "format": "codex"}
+                },
+                "service-b": {
+                    "base_url": manual_server.url, "auth": "none",
+                    "catalog": {"file": "models.json", "format": "codex"},
+                    "http_headers": {"x-api-key": "configured-key"}
+                }
+            },
+            "routes": [
+                {"method": "GET", "path": "/models", "action": "catalog"},
+                {"method": "GET", "path": "/v1/models", "action": "forward", "provider": "service-b"},
+                {"headers": {"x-route-provider": "service-a"}, "action": "forward", "provider": "service-a"},
+                {"headers": {"x-route-provider": "service-b"}, "action": "forward", "provider": "service-b"}
+            ]
+        }), root.path()).await;
         Self {
             root,
             live,
             routed,
-            _live_server: live_server,
-            _manual_server: manual_server,
-            client,
+            live_server,
+            manual_server,
+            client: http_client(),
         }
     }
+
     pub(crate) async fn post(&self, provider: &str, model: &str) -> reqwest::Response {
         self.client
             .post(format!("{}/v1/responses", self.routed.url))

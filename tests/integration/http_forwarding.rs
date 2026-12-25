@@ -1,30 +1,43 @@
 use std::{
-    io::Cursor,
-    sync::{Arc, atomic::Ordering},
+    io::{self, Cursor},
+    sync::Arc,
     time::Duration,
 };
 
-use async_compression::tokio::bufread::{GzipEncoder, ZstdEncoder};
+use async_compression::tokio::bufread::ZstdEncoder;
 use axum::{
     Json, Router,
     body::{Body, Bytes, to_bytes},
     extract::{Request, State},
-    http::StatusCode,
+    http::{HeaderMap, StatusCode},
     response::Response,
 };
-use futures_util::StreamExt;
-use model_router::router;
+use futures_util::{StreamExt, stream};
+use http_body::Frame;
+use http_body_util::{BodyExt, StreamBody};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncReadExt, BufReader},
-    time::{Instant, timeout},
+    sync::oneshot,
+    time::timeout,
 };
 
 use crate::common::*;
-use axum::http::HeaderMap;
-use http_body::Frame;
-use http_body_util::{BodyExt, StreamBody};
-use std::{io, path::Path};
+
+async fn gateway(upstream: &Server, routes: Value) -> Server {
+    serve_router(json!({
+        "clients": {
+            "codex": {"provider": "api"},
+            "openai": {"provider": "api", "format": "codex"}
+        },
+        "providers": {"api": {
+            "base_url": upstream.url, "auth": "none",
+            "catalog": {"path": "/models", "format": "codex"}
+        }},
+        "routes": routes
+    }))
+    .await
+}
 
 #[tokio::test]
 async fn unchanged_head_responses_preserve_representation_length() {
@@ -35,18 +48,8 @@ async fn unchanged_head_responses_preserve_representation_length() {
             .unwrap()
     }))
     .await;
-    let root = tempfile::tempdir().unwrap();
-    let config = test_config(
-        json!({"upstream":{"base_url":backend.url,"auth":"none"}}),
-        Some("upstream"),
-        None,
-        root.path(),
-    );
-    let gateway = serve(router(config).unwrap()).await;
-    let response = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap()
+    let gateway = forward_to(&backend.url).await;
+    let response = http_client()
         .head(gateway.url.clone() + "/file")
         .send()
         .await
@@ -80,11 +83,7 @@ async fn head_response_headers_survive_generic_and_codex_forwarding_for_json_and
     let generic_gateway =
         gateway(&upstream, json!([{"action": "forward", "provider": "api"}])).await;
     let codex_gateway = gateway(&upstream, json!([{"action": "model"}])).await;
-    let client = reqwest::Client::builder()
-        .no_proxy()
-        .no_gzip()
-        .build()
-        .unwrap();
+    let client = raw_client();
 
     for path in ["json", "sse"] {
         for codex in [false, true] {
@@ -154,11 +153,7 @@ async fn bodyless_success_responses_preserve_representation_headers() {
             }))
             .await;
             let gateway = gateway(&upstream, json!([{"action": "model"}])).await;
-            let response = reqwest::Client::builder()
-                .no_proxy()
-                .no_gzip()
-                .build()
-                .unwrap()
+            let response = raw_client()
                 .get(format!("{}/responses", gateway.url))
                 .header("originator", "codex_cli_rs")
                 .send()
@@ -173,57 +168,59 @@ async fn bodyless_success_responses_preserve_representation_headers() {
     }
 }
 
+async fn streaming_response() -> (Server, Server, reqwest::Response, oneshot::Sender<()>) {
+    let (release, wait) = oneshot::channel();
+    let wait = Arc::new(std::sync::Mutex::new(Some(wait)));
+    let upstream = serve(Router::new().fallback(move || {
+        let wait = wait.lock().unwrap().take().unwrap();
+        async move {
+            let first = stream::once(async { Ok::<_, io::Error>("data: first\n\n") });
+            let last = stream::once(async move {
+                wait.await.unwrap();
+                Ok("data: last\n\n")
+            });
+            (
+                [("content-type", "text/event-stream")],
+                Body::from_stream(first.chain(last)),
+            )
+        }
+    }))
+    .await;
+    let gateway = forward_to(&upstream.url).await;
+    let response = timeout(Duration::from_secs(2), async {
+        let mut response = http_client()
+            .post(format!("{}/responses", gateway.url))
+            .json(&json!({"model":"gpt-test","stream":true}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.chunk().await.unwrap().unwrap(), "data: first\n\n");
+        response
+    })
+    .await
+    .expect("router buffered the first event");
+    (upstream, gateway, response, release)
+}
+
 #[tokio::test]
 async fn streams_responses_without_waiting_for_completion() {
-    let fixture = Fixture::new().await;
-    let started = Instant::now();
-    let response = fixture
-        .client
-        .post(format!("{}/responses", fixture.routed.url))
-        .header("x-route-provider", "service-a")
-        .json(&json!({"model":"gpt-test","stream":true}))
-        .send()
-        .await
-        .unwrap();
-    let mut stream = response.bytes_stream();
-    assert_eq!(stream.next().await.unwrap().unwrap(), "data: first\n\n");
-    assert!(started.elapsed() < Duration::from_millis(350));
-    assert_eq!(stream.next().await.unwrap().unwrap(), "data: last\n\n");
-    assert!(stream.next().await.is_none());
+    let (_upstream, _gateway, response, release) = streaming_response().await;
+    release.send(()).unwrap();
+    assert_eq!(response.text().await.unwrap(), "data: last\n\n");
 }
 
 #[tokio::test]
 async fn dropping_a_streaming_response_cancels_the_upstream_body() {
-    let fixture = Fixture::new().await;
-    let response = fixture
-        .client
-        .post(format!("{}/responses", fixture.routed.url))
-        .header("x-route-provider", "service-a")
-        .json(&json!({"model":"gpt-test","stream":true}))
-        .send()
+    let (_upstream, _gateway, response, mut release) = streaming_response().await;
+    drop(response);
+    timeout(Duration::from_secs(2), release.closed())
         .await
-        .unwrap();
-    let mut stream = response.bytes_stream();
-    assert!(stream.next().await.unwrap().is_ok());
-    drop(stream);
-    timeout(Duration::from_millis(350), async {
-        while !fixture.live.cancelled.load(Ordering::SeqCst) {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .unwrap();
+        .expect("upstream body remained open");
 }
 
 #[tokio::test]
 async fn ordinary_compressed_responses_are_forwarded_byte_for_byte() {
-    let mut encoded = Vec::new();
-    GzipEncoder::new(BufReader::new(Cursor::new(
-        b"data: first\n\ndata: last\n\n",
-    )))
-    .read_to_end(&mut encoded)
-    .await
-    .unwrap();
+    let encoded = gzip(b"data: first\n\ndata: last\n\n").await;
     async fn endpoint(State(encoded): State<Vec<u8>>) -> Response {
         let mut response = Response::new(Body::from(encoded));
         response
@@ -235,14 +232,8 @@ async fn ordinary_compressed_responses_are_forwarded_byte_for_byte() {
         response
     }
     let backend = serve(Router::new().fallback(endpoint).with_state(encoded.clone())).await;
-    let root = tempfile::tempdir().unwrap();
-    let config = parse_config(&json!({"providers":{"api":{"base_url":backend.url,"auth":"none"}},"routes":[{"action":"forward","provider":"api"}]}).to_string(),root.path()).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let response = reqwest::Client::builder()
-        .no_proxy()
-        .no_gzip()
-        .build()
-        .unwrap()
+    let gateway = forward_to(&backend.url).await;
+    let response = raw_client()
         .get(gateway.url.clone() + "/events")
         .send()
         .await
@@ -262,9 +253,15 @@ async fn opaque_requests_forward_before_the_rest_of_the_body_arrives() {
         Json(json!({"body":String::from_utf8_lossy(&bytes)}))
     }
     let backend = serve(Router::new().fallback(receive).with_state(arrived.clone())).await;
-    let root = tempfile::tempdir().unwrap();
-    let config = parse_config(&json!({"clients":{"codex":{"provider":"backend"}},"providers":{"backend":{"base_url":backend.url,"auth":"none"}},"routes":[{"headers":{"x-target":"backend"},"action":"forward","provider":"backend"},{"action":"forward"}]}).to_string(),root.path()).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
+    let gateway = serve_router(json!({
+        "clients": {"codex": {"provider": "backend"}},
+        "providers": {"backend": {"base_url": backend.url, "auth": "none"}},
+        "routes": [
+            {"headers": {"x-target": "backend"}, "action": "forward", "provider": "backend"},
+            {"action": "forward"}
+        ]
+    }))
+    .await;
     for explicit in [true, false] {
         let arrived = arrived.clone();
         let first = Bytes::from_static(b"opaque-prefix|");
@@ -276,10 +273,7 @@ async fn opaque_requests_forward_before_the_rest_of_the_body_arrives() {
         });
         let stream = futures_util::stream::once(async move { Ok::<_, std::io::Error>(first) })
             .chain(remaining);
-        let mut request = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .unwrap()
+        let mut request = http_client()
             .post(gateway.url.clone() + "/anything")
             .header("originator", "codex_cli_rs");
         if explicit {
@@ -295,24 +289,6 @@ async fn opaque_requests_forward_before_the_rest_of_the_body_arrives() {
             .unwrap();
         assert_eq!(response["body"], "opaque-prefix|opaque-suffix");
     }
-}
-
-async fn gateway(upstream: &Server, routes: Value) -> Server {
-    let config = parse_config(
-        &json!({
-            "clients": {
-                "codex": {"provider": "api", "format": "codex"},
-                "openai": {"provider": "api", "format": "codex"},
-                "anthropic": {"provider": "api", "format": "codex"}
-            },
-            "providers": {"api": {"base_url": upstream.url, "auth": "none", "catalog": {"path": "/models", "format": "codex"}}},
-            "routes": routes,
-        })
-        .to_string(),
-        Path::new("."),
-    )
-    .unwrap();
-    serve(router(config).unwrap()).await
 }
 
 fn body_with_trailer(
@@ -387,29 +363,24 @@ async fn request_decompression_uses_the_destination_providers_capabilities() {
         }))
     }
     let upstream = serve(Router::new().fallback(inspect)).await;
-    let config = parse_config(
-        &json!({
-            "clients": {"codex": {"provider": "default"}, "openai": {"provider": "default"}},
-            "providers": {
-                "default": {"base_url": upstream.url, "auth": "none"},
-                "plain": {
-                    "base_url": upstream.url,
-                    "auth": "none",
-                    "capabilities": {"compressed_requests": false},
-                    "models": {"local": {}},
-                },
+    let gateway = serve_router(json!({
+        "clients": {"codex": {"provider": "default"}, "openai": {"provider": "default"}},
+        "providers": {
+            "default": {"base_url": upstream.url, "auth": "none"},
+            "plain": {
+                "base_url": upstream.url,
+                "auth": "none",
+                "capabilities": {"compressed_requests": false},
+                "models": {"local": {}},
             },
-            "routes": [
-                {"path": "/responses", "action": "model"},
-                {"path": "/forward", "action": "forward", "provider": "plain"},
-            ],
-        })
-        .to_string(),
-        Path::new("."),
-    )
-    .unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        },
+        "routes": [
+            {"path": "/responses", "action": "model"},
+            {"path": "/forward", "action": "forward", "provider": "plain"},
+        ],
+    }))
+    .await;
+    let client = http_client();
 
     for (path, originator, model, decoded) in [
         ("/responses", "codex_cli_rs", "local", true),
@@ -530,10 +501,7 @@ async fn every_connection_field_removes_its_named_request_and_response_headers()
     }
     let upstream = serve(Router::new().fallback(inspect)).await;
     let gateway = gateway(&upstream, json!([{"action": "forward", "provider": "api"}])).await;
-    let response = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap()
+    let response = http_client()
         .get(&gateway.url)
         .header("connection", "x-hop-first")
         .header("connection", "x-hop-second")
@@ -575,10 +543,7 @@ async fn rewritten_catalog_drops_stale_integrity_and_trailer_declarations() {
     }
     let upstream = serve(Router::new().fallback(catalog)).await;
     let gateway = gateway(&upstream, json!([{"path": "/models", "action": "catalog"}])).await;
-    let response = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap()
+    let response = http_client()
         .get(format!("{}/models", gateway.url))
         .send()
         .await

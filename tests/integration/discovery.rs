@@ -9,7 +9,6 @@ use axum::{
     http::StatusCode,
     response::{IntoResponse, Response},
 };
-use model_router::router;
 use serde_json::{Value, json};
 
 use crate::common::*;
@@ -36,11 +35,10 @@ async fn configured_discovery_refreshes_native_metadata_and_isolates_source_head
         }))
     }
 
-    let fixture = Fixture::new().await;
+    let client = http_client();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let remote = serve(Router::new().fallback(source).with_state(seen.clone())).await;
-    let config = parse_config(
-        &json!({"clients":{"openai":{"provider":"anchor","format":"openai"}},"providers": {
+    let gateway = serve_router(json!({"clients":{"openai":{"provider":"anchor","format":"openai"}},"providers": {
             "anchor": {"base_url":remote.url,"auth":"none","catalog":{"path":"/models","format":"openai"}},
             "custom": {
                 "base_url":remote.url,"auth":"none",
@@ -54,15 +52,9 @@ async fn configured_discovery_refreshes_native_metadata_and_isolates_source_head
         }, "routes":[
             {"method":"GET","path":"/models","action":"catalog"},
             {"action":"model"}
-        ]})
-        .to_string(),
-        fixture.root.path(),
-    )
-    .unwrap();
-    let gateway = serve(router(config).unwrap()).await;
+        ]})).await;
 
-    let response = fixture
-        .client
+    let response = client
         .get(gateway.url.clone() + "/models")
         .header("authorization", "Bearer client-secret")
         .header("cookie", "client-cookie")
@@ -72,8 +64,6 @@ async fn configured_discovery_refreshes_native_metadata_and_isolates_source_head
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let catalog: Value = response.json().await.unwrap();
-    // The client profile anchor owns the response envelope; extra source metadata
-    // merges into its model array without replacing or extending that envelope.
     assert!(catalog.get("description").is_none());
     assert!(catalog.get("extensions").is_none());
     let first = catalog["data"]
@@ -153,7 +143,7 @@ async fn catalog_source(State(source): State<CatalogSource>, request: Request) -
 
 #[tokio::test]
 async fn openai_sources_project_to_codex_only_with_explicit_native_inheritance() {
-    let fixture = Fixture::new().await;
+    let client = http_client();
     let source = CatalogSource {
         models: Arc::new(Mutex::new(vec![
             json!({"id":"vendor/one","display_name":"Vendor One","max_model_len":32000}),
@@ -168,7 +158,7 @@ async fn openai_sources_project_to_codex_only_with_explicit_native_inheritance()
             .with_state(source.clone()),
     )
     .await;
-    let config = parse_config(&json!({"clients":{"openai":{"provider":"anchor","format":"codex"}},"providers":{
+    let gateway = serve_router(json!({"clients":{"openai":{"provider":"anchor","format":"codex"}},"providers":{
         "anchor":{"base_url":server.url,"auth":"none","catalog":{"path":"/models","format":"codex"}},
         "custom":{
             "base_url":server.url,"auth":"none",
@@ -186,10 +176,8 @@ async fn openai_sources_project_to_codex_only_with_explicit_native_inheritance()
     },"routes":[
         {"method":"GET","path":"/models","action":"catalog"},
         {"action":"model"}
-    ]}).to_string(),fixture.root.path()).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let catalog: Value = fixture
-        .client
+    ]})).await;
+    let catalog: Value = client
         .get(gateway.url.clone() + "/models")
         .header("cookie", "client-cookie")
         .send()
@@ -219,8 +207,7 @@ async fn openai_sources_project_to_codex_only_with_explicit_native_inheritance()
     assert!(generated.get("priority").is_none());
     assert!(generated.get("support_verbosity").is_none());
     assert!(generated.get("id").is_none());
-    let refreshed: Value = fixture
-        .client
+    let refreshed: Value = client
         .get(gateway.url.clone() + "/models")
         .send()
         .await
@@ -231,8 +218,7 @@ async fn openai_sources_project_to_codex_only_with_explicit_native_inheritance()
     assert_eq!(refreshed["models"], catalog["models"]);
 
     let route = |model: &str| {
-        fixture
-            .client
+        client
             .post(gateway.url.clone() + "/responses")
             .json(&json!({"model":model}))
     };
@@ -242,8 +228,7 @@ async fn openai_sources_project_to_codex_only_with_explicit_native_inheritance()
     );
     *source.models.lock().unwrap() = vec![json!({"id":"vendor/two","display_name":"Vendor Two"})];
     assert_eq!(
-        fixture
-            .client
+        client
             .get(gateway.url.clone() + "/models")
             .send()
             .await
@@ -261,8 +246,7 @@ async fn openai_sources_project_to_codex_only_with_explicit_native_inheritance()
     );
     *source.models.lock().unwrap() = vec![json!({"id":7})];
     assert_eq!(
-        fixture
-            .client
+        client
             .get(gateway.url.clone() + "/models")
             .send()
             .await
@@ -275,8 +259,7 @@ async fn openai_sources_project_to_codex_only_with_explicit_native_inheritance()
         StatusCode::OK
     );
     *source.models.lock().unwrap() = vec![json!({"id":"unchecked-limit","max_model_len":0})];
-    let response = fixture
-        .client
+    let response = client
         .get(gateway.url.clone() + "/models")
         .send()
         .await
@@ -303,8 +286,7 @@ async fn openai_sources_project_to_codex_only_with_explicit_native_inheritance()
     );
     source.status.store(503, Ordering::SeqCst);
     assert_eq!(
-        fixture
-            .client
+        client
             .get(gateway.url.clone() + "/models")
             .send()
             .await
@@ -345,7 +327,7 @@ async fn ownership_source(State(models): State<OwnershipSource>, request: Reques
 #[tokio::test]
 async fn ownership_conflict_rolls_back_entire_refresh_and_cross_provider_passthrough_is_anonymous()
 {
-    let fixture = Fixture::new().await;
+    let client = http_client();
     let models = Arc::new(Mutex::new(vec![json!({"id":"custom-model"})]));
     let server = serve(
         Router::new()
@@ -353,18 +335,16 @@ async fn ownership_conflict_rolls_back_entire_refresh_and_cross_provider_passthr
             .with_state(OwnershipSource(models.clone())),
     )
     .await;
-    let config = parse_config(&json!({"clients":{"openai":{"format":"openai"}},"providers":{
+    let gateway = serve_router(json!({"clients":{"openai":{"format":"openai"}},"providers":{
         "anchor":{"base_url":server.url,"auth":"none","catalog":{"path":"/models","format":"openai"}},
         "custom":{"base_url":server.url,"auth":"none","catalog":{"path":"/custom/models","format":"openai"}}
     },"routes":[
         {"method":"GET","path":"/models","action":"catalog"},
         {"action":"model"}
-    ]}).to_string(),fixture.root.path()).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let list = || fixture.client.get(gateway.url.clone() + "/models");
+    ]})).await;
+    let list = || client.get(gateway.url.clone() + "/models");
     let route = |model: &str| {
-        fixture
-            .client
+        client
             .post(gateway.url.clone() + "/responses")
             .json(&json!({"model":model}))
     };
@@ -390,17 +370,15 @@ async fn ownership_conflict_rolls_back_entire_refresh_and_cross_provider_passthr
     );
 
     *models.lock().unwrap() = vec![json!({"id":"custom-model"})];
-    let passthrough = parse_config(&json!({"clients":{"openai":{"format":"openai"}},"providers":{
+    let gateway = serve_router(json!({"clients":{"openai":{"format":"openai"}},"providers":{
         "anchor":{"base_url":server.url,"auth":"none","catalog":{"path":"/models","format":"openai"}},
         "custom":{"base_url":server.url,"auth":"passthrough","catalog":{"path":"/custom/models","format":"openai"}}
     },"routes":[
         {"method":"GET","path":"/models","action":"catalog"},
         {"action":"model"}
-    ]}).to_string(),fixture.root.path()).unwrap();
-    let gateway = serve(router(passthrough).unwrap()).await;
+    ]})).await;
     assert_eq!(
-        fixture
-            .client
+        client
             .get(gateway.url.clone() + "/models")
             .header("authorization", "Bearer client-secret")
             .send()
@@ -413,7 +391,7 @@ async fn ownership_conflict_rolls_back_entire_refresh_and_cross_provider_passthr
 
 #[tokio::test]
 async fn explicitly_qualified_inheritance_rejects_a_donor_owned_by_another_provider() {
-    let fixture = Fixture::new().await;
+    let client = http_client();
     let models = Arc::new(Mutex::new(vec![
         json!({"id":"custom-model"}),
         json!({"id":"alias/model"}),
@@ -424,7 +402,7 @@ async fn explicitly_qualified_inheritance_rejects_a_donor_owned_by_another_provi
             .with_state(OwnershipSource(models)),
     )
     .await;
-    let config = parse_config(&json!({"clients":{"openai":{"format":"openai"}},"providers":{
+    let gateway = serve_router(json!({"clients":{"openai":{"format":"openai"}},"providers":{
         "anchor":{"base_url":server.url,"auth":"none","catalog":{"path":"/models","format":"openai"}},
         "custom":{"base_url":server.url,"auth":"none",
             "catalog":{"path":"/custom/models","format":"openai"},
@@ -432,11 +410,9 @@ async fn explicitly_qualified_inheritance_rejects_a_donor_owned_by_another_provi
     },"routes":[
         {"method":"GET","path":"/models","action":"catalog"},
         {"action":"model"}
-    ]}).to_string(),fixture.root.path()).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
+    ]})).await;
     assert_eq!(
-        fixture
-            .client
+        client
             .get(gateway.url.clone() + "/models")
             .send()
             .await
@@ -446,8 +422,7 @@ async fn explicitly_qualified_inheritance_rejects_a_donor_owned_by_another_provi
     );
     for model in ["anchor-model", "custom-model", "alias/model"] {
         assert_eq!(
-            fixture
-                .client
+            client
                 .post(gateway.url.clone() + "/responses")
                 .json(&json!({"model":model}))
                 .send()
@@ -483,7 +458,7 @@ async fn template_source(State(source): State<TemplateSource>, request: Request)
 
 #[tokio::test]
 async fn explicit_inheritance_tracks_remote_donor_updates_and_missing_donor_rolls_back() {
-    let fixture = Fixture::new().await;
+    let client = http_client();
     let donor = Arc::new(Mutex::new(json!({
         "slug":"gpt-6-luna", "display_name":"GPT-6 Luna",
         "model_messages":{"instructions_template":"You are Codex, an agent based on GPT-6.0. Origin instructions."},
@@ -502,7 +477,7 @@ async fn explicit_inheritance_tracks_remote_donor_updates_and_missing_donor_roll
             .with_state(source.clone()),
     )
     .await;
-    let config = parse_config(&json!({"clients":{"openai":{"provider":"anchor","format":"codex"}},"providers":{
+    let gateway = serve_router(json!({"clients":{"openai":{"provider":"anchor","format":"codex"}},"providers":{
         "anchor":{"base_url":server.url,"auth":"none","catalog":{"path":"/models","format":"codex"}},
         "remote":{"base_url":server.url,"auth":"none","catalog":{"path":"/openai/models","format":"openai"},
             "models":{"vendor/model":{"extends":{"provider":"anchor","model":"gpt-6-luna"}},
@@ -510,12 +485,10 @@ async fn explicit_inheritance_tracks_remote_donor_updates_and_missing_donor_roll
     },"routes":[
         {"method":"GET","path":"/models","action":"catalog"},
         {"action":"model"}
-    ]}).to_string(),fixture.root.path()).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let list = || fixture.client.get(gateway.url.clone() + "/models");
+    ]})).await;
+    let list = || client.get(gateway.url.clone() + "/models");
     let route = |model: &str| {
-        fixture
-            .client
+        client
             .post(gateway.url.clone() + "/responses")
             .json(&json!({"model":model}))
     };
@@ -567,22 +540,21 @@ async fn explicit_inheritance_tracks_remote_donor_updates_and_missing_donor_roll
 
 #[tokio::test]
 async fn file_backed_catalog_origin_uses_startup_metadata_without_reading_file_or_network() {
-    let fixture = Fixture::new().await;
-    let file = fixture.root.path().join("origin.json");
+    let client = http_client();
+    let root = tempfile::tempdir().unwrap();
+    let file = root.path().join("origin.json");
     std::fs::write(
         &file,
         json!({"data":[{"id":"file-origin","name":"Cached model"}],"description":"discarded envelope"}).to_string(),
     ).unwrap();
-    let config = parse_config(&json!({"clients":{"openai":{"provider":"origin","format":"openai"}},"providers":{
+    let gateway = serve_router_in(json!({"clients":{"openai":{"provider":"origin","format":"openai"}},"providers":{
         "origin":{"base_url":"http://127.0.0.1:1","auth":"none","catalog":{"file":"origin.json","format":"openai"}}
     },"routes":[
         {"method":"GET","path":"/models","action":"catalog"},
         {"action":"model"}
-    ]}).to_string(),fixture.root.path()).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
+    ]}), root.path()).await;
     std::fs::remove_file(file).unwrap();
-    let response = fixture
-        .client
+    let response = client
         .get(gateway.url.clone() + "/models")
         .send()
         .await
@@ -607,9 +579,10 @@ async fn file_donor_source(request: Request) -> Response {
 
 #[tokio::test]
 async fn file_donor_changes_are_visible_after_restart() {
-    let fixture = Fixture::new().await;
+    let client = http_client();
+    let root = tempfile::tempdir().unwrap();
     let server = serve(Router::new().fallback(file_donor_source)).await;
-    let donor_file = fixture.root.path().join("donor.json");
+    let donor_file = root.path().join("donor.json");
     let write_donor = |generation| {
         std::fs::write(
             &donor_file,
@@ -631,12 +604,10 @@ async fn file_donor_changes_are_visible_after_restart() {
         {"method":"GET","path":"/models","action":"catalog"},
         {"action":"model"}
     ]});
-    let config = || parse_config(&document.to_string(), fixture.root.path()).unwrap();
-    let start = || serve(router(config()).unwrap());
+    let start = || serve_router_in(document.clone(), root.path());
     let gateway = start().await;
     let get_catalog = |url: String| async {
-        fixture
-            .client
+        client
             .get(url + "/models")
             .send()
             .await
@@ -708,7 +679,7 @@ async fn rejected_origin_source(
 #[tokio::test]
 async fn rejected_catalog_origin_uses_successful_auxiliary_or_preserves_its_error() {
     for auxiliary_succeeds in [false, true] {
-        let fixture = Fixture::new().await;
+        let client = http_client();
         let server = serve(Router::new().fallback(rejected_origin_source).with_state(
             RejectedOriginState {
                 auxiliary_started: Arc::new(tokio::sync::Notify::new()),
@@ -716,21 +687,16 @@ async fn rejected_catalog_origin_uses_successful_auxiliary_or_preserves_its_erro
             },
         ))
         .await;
-        let config = parse_config(
-            &json!({"clients":{"openai":{"provider":"origin","format":"openai"}},"providers":{
+        let gateway = serve_router(json!({"clients":{"openai":{"provider":"origin","format":"openai"}},"providers":{
                 "origin":{"base_url":server.url,"auth":"none","catalog":{"path":"/models","format":"openai"}},
                 "auxiliary":{"base_url":server.url,"auth":"none","catalog":{"path":"/custom/models","format":"openai"}}
             },"routes":[
                 {"method":"GET","path":"/models","action":"catalog"},
                 {"action":"model"}
-            ]}).to_string(),
-            fixture.root.path(),
-        )
-        .unwrap();
-        let gateway = serve(router(config).unwrap()).await;
+            ]})).await;
         let response = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            fixture.client.get(gateway.url.clone() + "/models").send(),
+            client.get(gateway.url.clone() + "/models").send(),
         )
         .await
         .expect("catalog did not collect the finite auxiliary response")
@@ -742,8 +708,7 @@ async fn rejected_catalog_origin_uses_successful_auxiliary_or_preserves_its_erro
             assert_eq!(document["data"], json!([{"id":"auxiliary-model"}]));
             assert_eq!(document["auxiliary_only"], true);
             assert_eq!(
-                fixture
-                    .client
+                client
                     .post(gateway.url.clone() + "/responses")
                     .json(&json!({"model":"auxiliary-model"}))
                     .send()
@@ -787,7 +752,7 @@ async fn failed_auxiliary_group_source(
 
 #[tokio::test]
 async fn failed_auxiliary_does_not_cancel_delayed_successful_sources() {
-    let fixture = Fixture::new().await;
+    let client = http_client();
     let server = serve(
         Router::new()
             .fallback(failed_auxiliary_group_source)
@@ -796,22 +761,17 @@ async fn failed_auxiliary_does_not_cancel_delayed_successful_sources() {
             }),
     )
     .await;
-    let config = parse_config(
-        &json!({"clients":{"openai":{"provider":"origin","format":"openai"}},"providers":{
+    let gateway = serve_router(json!({"clients":{"openai":{"provider":"origin","format":"openai"}},"providers":{
             "origin":{"base_url":server.url,"auth":"none","catalog":{"path":"/models","format":"openai"}},
             "first":{"base_url":server.url,"auth":"none","catalog":{"path":"/first/models","format":"openai"}},
             "second":{"base_url":server.url,"auth":"none","catalog":{"path":"/second/models","format":"openai"}}
         },"routes":[
             {"method":"GET","path":"/models","action":"catalog"},
             {"action":"model"}
-        ]}).to_string(),
-        fixture.root.path(),
-    )
-    .unwrap();
-    let gateway = serve(router(config).unwrap()).await;
+        ]})).await;
     let response = tokio::time::timeout(
         std::time::Duration::from_secs(2),
-        fixture.client.get(gateway.url.clone() + "/models").send(),
+        client.get(gateway.url.clone() + "/models").send(),
     )
     .await
     .expect("catalog did not collect the finite successful sources")
@@ -824,8 +784,7 @@ async fn failed_auxiliary_does_not_cancel_delayed_successful_sources() {
     );
     for model in ["origin-model", "first-model"] {
         assert_eq!(
-            fixture
-                .client
+            client
                 .post(gateway.url.clone() + "/responses")
                 .json(&json!({"model":model}))
                 .send()
@@ -853,8 +812,9 @@ async fn invalid_nested_source(
 
 #[tokio::test]
 async fn metadata_override_survives_invalid_source_values_and_cached_file_removal() {
-    let fixture = Fixture::new().await;
-    let cached_file = fixture.root.path().join("cached.json");
+    let client = http_client();
+    let root = tempfile::tempdir().unwrap();
+    let cached_file = root.path().join("cached.json");
     std::fs::write(
         &cached_file,
         json!({"data":[
@@ -872,8 +832,7 @@ async fn metadata_override_survives_invalid_source_values_and_cached_file_remova
             .with_state(InvalidNestedSource(source_model.clone())),
     )
     .await;
-    let config = parse_config(
-        &json!({"clients":{"openai":{"provider":"origin","format":"openai"}},"providers":{
+    let gateway = serve_router_in(json!({"clients":{"openai":{"provider":"origin","format":"openai"}},"providers":{
             "origin":{"base_url":server.url,"auth":"none","catalog":{"path":"/models","format":"openai"}},
             "remote":{"base_url":server.url,"auth":"none","catalog":{"path":"/remote/models","format":"openai"},
                 "defaults":{"nested":{"a":1}},"models":{"remote-model":{"nested":{"b":2}}}},
@@ -884,17 +843,12 @@ async fn metadata_override_survives_invalid_source_values_and_cached_file_remova
         },"routes":[
             {"method":"GET","path":"/models","action":"catalog"},
             {"action":"model"}
-        ]}).to_string(),
-        fixture.root.path(),
-    )
-    .unwrap();
-    let gateway = serve(router(config).unwrap()).await;
+        ]}), root.path()).await;
     std::fs::remove_file(cached_file).unwrap();
 
     for invalid_source in [Value::Null, json!("source"), json!([1, 2])] {
         source_model.lock().unwrap()["nested"] = invalid_source;
-        let response = fixture
-            .client
+        let response = client
             .get(gateway.url.clone() + "/models")
             .send()
             .await
@@ -922,7 +876,7 @@ async fn native_codex_source(State(source): State<NativeCodexSource>) -> Json<Va
 
 #[tokio::test]
 async fn native_codex_metadata_values_pass_through_unchanged() {
-    let fixture = Fixture::new().await;
+    let client = http_client();
     let native_model = |context_window: Value, max_context_window: Value| {
         json!({
             "slug":"native-model","display_name":"Native model",
@@ -942,18 +896,13 @@ async fn native_codex_metadata_values_pass_through_unchanged() {
             .with_state(NativeCodexSource(models.clone())),
     )
     .await;
-    let config = parse_config(
-        &json!({"clients":{"openai":{"provider":"native","format":"codex"}},"providers":{
+    let gateway = serve_router(json!({"clients":{"openai":{"provider":"native","format":"codex"}},"providers":{
             "native":{"base_url":server.url,"auth":"none","catalog":{"path":"/models","format":"codex"}}
         },"routes":[
             {"method":"GET","path":"/models","action":"catalog"},
             {"action":"model"}
-        ]}).to_string(),
-        fixture.root.path(),
-    )
-    .unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let refresh = || fixture.client.get(gateway.url.clone() + "/models");
+        ]})).await;
+    let refresh = || client.get(gateway.url.clone() + "/models");
 
     for (context, maximum) in [
         (Value::Null, Value::Null),
@@ -1014,7 +963,7 @@ fn invalid_configured_catalog_sources_are_rejected() {
     ] {
         let config = json!({"providers":{"api":{"base_url":"http://localhost","auth":"none","catalog":source}},"routes":[{"action":"forward","provider":"api"}]});
         assert!(
-            parse_config(&config.to_string(), root.path()).is_err(),
+            parse_config(&config, root.path()).is_err(),
             "accepted catalog source: {source}"
         );
     }

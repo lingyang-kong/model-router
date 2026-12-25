@@ -9,13 +9,9 @@ use axum::{
     http::StatusCode,
 };
 use futures_util::{SinkExt, StreamExt};
-use model_router::router;
 use serde_json::{Value, json};
 use tokio::time::timeout;
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{Message, client::IntoClientRequest},
-};
+use tokio_tungstenite::{connect_async, tungstenite::Message};
 
 use crate::common::*;
 
@@ -34,9 +30,9 @@ async fn configured_capabilities_override_provider_defaults_without_probes() {
             {"id":"other", "capabilities":{"images":false}}
         ], "paths":{"/v1/tools":{"get":{}}}}))
     }
-    let fixture = Fixture::new().await;
+    let root = tempfile::tempdir().unwrap();
     std::fs::write(
-        fixture.root.path().join("donor.json"),
+        root.path().join("donor.json"),
         json!({"models":[{
             "slug":"donor", "use_responses_lite":true, "supports_search_tool":true,
             "supports_reasoning_effort_updates":true, "input_modalities":["text","image"]
@@ -46,7 +42,7 @@ async fn configured_capabilities_override_provider_defaults_without_probes() {
     .unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
     let source = serve(Router::new().fallback(source).with_state(requests.clone())).await;
-    let config = parse_config(&json!({
+    let gateway = serve_router_in(json!({
         "clients":{"openai":{"provider":"custom","format":"codex"}},
         "providers":{
             "donor":{"base_url":source.url,"auth":"none","catalog":{"file":"donor.json","format":"codex"}},
@@ -57,10 +53,8 @@ async fn configured_capabilities_override_provider_defaults_without_probes() {
                 "models":{"worker":{"capabilities":{"tool_search":true,"responses_lite":true}}}}
         },
         "routes":[{"method":"GET","path":"/models","action":"catalog"},{"action":"model"}]
-    }).to_string(), fixture.root.path()).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let response = fixture
-        .client
+    }), root.path()).await;
+    let response = http_client()
         .get(format!("{}/models", gateway.url))
         .send()
         .await
@@ -79,38 +73,70 @@ async fn configured_capabilities_override_provider_defaults_without_probes() {
     assert_eq!(*requests.lock().unwrap(), vec!["/catalog"]);
 }
 
+async fn forwarded_http(
+    client: &reqwest::Client,
+    gateway: &Server,
+    body: &Value,
+    codex: bool,
+) -> Value {
+    let mut request = client.post(format!("{}/responses", gateway.url)).json(body);
+    if codex {
+        request = request.header("originator", "codex_cli_rs");
+    }
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let echoed: Value = response.json().await.unwrap();
+    serde_json::from_str(echoed["body"].as_str().unwrap()).unwrap()
+}
+
+async fn assert_ws_request(
+    gateway: &Server,
+    hint: &str,
+    provider: &str,
+    mut body: Value,
+    mut expected: Value,
+) {
+    let request = codex_ws_request(gateway, Some(hint));
+    let (mut socket, _) = connect_async(request).await.unwrap();
+    body["type"] = json!("response.create");
+    socket
+        .send(Message::Text(body.to_string().into()))
+        .await
+        .unwrap();
+    let message = timeout(Duration::from_secs(2), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let echoed: Value = serde_json::from_str(message.to_text().unwrap()).unwrap();
+    assert_eq!(echoed["provider"], provider);
+    let received: Value = serde_json::from_str(echoed["body"].as_str().unwrap()).unwrap();
+    expected["type"] = json!("response.create");
+    assert_eq!(received, expected);
+}
+
 #[tokio::test]
 async fn codex_filters_unsupported_search_in_fork_history() {
-    let fixture = Fixture::new().await;
-    let worker = serve(
-        Router::new()
-            .fallback(mock)
-            .with_state(Mock::new("worker", "no-search")),
-    )
+    let parent = Mock::new("parent", "search").serve().await;
+    let worker = Mock::new("worker", "no-search").serve().await;
+    let gateway = serve_router(json!({
+        "clients":{"codex":{"provider":"parent"},"openai":{"provider":"parent"}},
+        "providers":{
+            "parent":{"base_url":parent.url,"auth":"none","capabilities":{"websocket":true},
+                "models":{
+                    "search":{"capabilities":{"web_search":true,"tool_search":true}},
+                    "unknown":{}
+                }},
+            "worker":{"base_url":worker.url,"auth":"none","capabilities":{"websocket":true},
+                "models":{
+                    "no-search":{"capabilities":{"web_search":false,"tool_search":false}},
+                    "web-only":{"capabilities":{"tool_search":false}},
+                    "tool-only":{"capabilities":{"web_search":false}}
+                }}
+        },
+        "routes":[{"path":"/responses","action":"model"}]
+    }))
     .await;
-    let config = parse_config(
-        &json!({
-            "clients":{"codex":{"provider":"parent"},"openai":{"provider":"parent"}},
-            "providers":{
-                "parent":{"base_url":fixture._live_server.url,"auth":"none","capabilities":{"websocket":true},
-                    "models":{
-                        "search":{"capabilities":{"web_search":true,"tool_search":true}},
-                        "unknown":{}
-                    }},
-                "worker":{"base_url":worker.url,"auth":"none","capabilities":{"websocket":true},
-                    "models":{
-                        "no-search":{"capabilities":{"web_search":false,"tool_search":false}},
-                        "web-only":{"capabilities":{"tool_search":false}},
-                        "tool-only":{"capabilities":{"web_search":false}}
-                    }}
-            },
-            "routes":[{"path":"/responses","action":"model"}]
-        })
-        .to_string(),
-        fixture.root.path(),
-    )
-    .unwrap();
-    let gateway = serve(router(config).unwrap()).await;
     let hosted_search = json!({"type":"web_search"});
     let discovery = json!({"type":"tool_search","execution":"client"});
     let local_tools = json!([
@@ -151,32 +177,19 @@ async fn codex_filters_unsupported_search_in_fork_history() {
         reasoning
     ]);
 
-    let post = |body: Value, codex: bool| {
-        let mut request = fixture
-            .client
-            .post(format!("{}/responses", gateway.url))
-            .json(&body);
-        if codex {
-            request = request.header("originator", "codex_cli_rs");
-        }
-        async move {
-            let response = request.send().await.unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let received: Value = response.json().await.unwrap();
-            serde_json::from_str::<Value>(received["body"].as_str().unwrap()).unwrap()
-        }
-    };
-    assert_eq!(post(body.clone(), true).await, filtered);
+    let client = http_client();
+    let post = async |body: &Value, codex| forwarded_http(&client, &gateway, body, codex).await;
+    assert_eq!(post(&body, true).await, filtered);
     for model in ["search", "unknown"] {
         let mut request = body.clone();
         request["model"] = json!(model);
-        assert_eq!(post(request.clone(), true).await, request);
+        assert_eq!(post(&request, true).await, request);
     }
-    assert_eq!(post(body.clone(), false).await, body);
+    assert_eq!(post(&body, false).await, body);
 
     let mut web_only = body.clone();
     web_only["model"] = json!("web-only");
-    let web_only = post(web_only, true).await;
+    let web_only = post(&web_only, true).await;
     assert_eq!(web_only["tool_choice"], "auto");
     assert_eq!(web_only["tools"][0], hosted_search);
     assert_eq!(
@@ -187,7 +200,7 @@ async fn codex_filters_unsupported_search_in_fork_history() {
 
     let mut tool_only = body.clone();
     tool_only["model"] = json!("tool-only");
-    let tool_only = post(tool_only, true).await;
+    let tool_only = post(&tool_only, true).await;
     assert_eq!(tool_only["tool_choice"], body["tool_choice"]);
     assert_eq!(tool_only["tools"][0], discovery);
     assert_eq!(
@@ -197,44 +210,18 @@ async fn codex_filters_unsupported_search_in_fork_history() {
     assert_eq!(tool_only["input"][3], search_call);
     assert_eq!(tool_only["input"][4], search_output);
 
-    let mut request = format!("{}/responses", gateway.url.replace("http:", "ws:"))
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("originator", "codex_cli_rs".parse().unwrap());
-    request
-        .headers_mut()
-        .insert("x-codex-routing-hint", "model=search".parse().unwrap());
-    let (mut socket, _) = connect_async(request).await.unwrap();
-    let mut frame = body;
-    frame["type"] = json!("response.create");
-    socket
-        .send(Message::Text(frame.to_string().into()))
-        .await
-        .unwrap();
-    let received = timeout(Duration::from_secs(2), socket.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let echoed: Value = serde_json::from_str(received.to_text().unwrap()).unwrap();
-    assert_eq!(echoed["provider"], "worker");
-    let received: Value = serde_json::from_str(echoed["body"].as_str().unwrap()).unwrap();
-    filtered["type"] = json!("response.create");
-    assert_eq!(received, filtered);
+    assert_ws_request(&gateway, "search", "worker", body, filtered).await;
 }
 
 #[tokio::test]
 async fn codex_adapts_unsupported_replayed_items() {
-    let fixture = Fixture::new().await;
-    let config = parse_config(&json!({
+    let local = Mock::new("local", "limited").serve().await;
+    let gateway = serve_router(json!({
         "clients":{"codex":{"provider":"local"},"openai":{"provider":"local"}},
-        "providers":{"local":{"base_url":fixture._live_server.url,"auth":"none","capabilities":{"websocket":true},
+        "providers":{"local":{"base_url":local.url,"auth":"none","capabilities":{"websocket":true},
             "models":{"limited":{"capabilities":{"standalone_tool_output":false,"tool_call_namespace":false,"image_generation":false}},"native":{}}}},
         "routes":[{"path":"/responses","action":"model"}]
-    }).to_string(), fixture.root.path()).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
+    })).await;
     let body = json!({
         "model":"limited",
         "tools":[{"type":"image_generation"},{"type":"function","name":"inspect","parameters":{"type":"object"}}],
@@ -248,23 +235,14 @@ async fn codex_adapts_unsupported_replayed_items() {
             {"type":"custom_tool_call_output","name":"apply","namespace":"scope","call_id":"ct1","output":"done"}
         ]
     });
-    let post = |body: Value| {
-        let request = fixture
-            .client
-            .post(format!("{}/responses", gateway.url))
-            .header("originator", "codex_cli_rs")
-            .json(&body);
-        async move {
-            let response = request.send().await.unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
-            let response: Value = response.json().await.unwrap();
-            serde_json::from_str::<Value>(response["body"].as_str().unwrap()).unwrap()
-        }
-    };
+    let client = http_client();
     let mut native = body.clone();
     native["model"] = json!("native");
-    assert_eq!(post(native.clone()).await, native);
-    let adapted = post(body.clone()).await;
+    assert_eq!(
+        forwarded_http(&client, &gateway, &native, true).await,
+        native
+    );
+    let adapted = forwarded_http(&client, &gateway, &body, true).await;
     assert_eq!(adapted["tools"], json!([body["tools"][1]]));
     let input = adapted["input"].as_array().unwrap();
     assert_eq!(input.len(), 6);
@@ -282,30 +260,5 @@ async fn codex_adapts_unsupported_replayed_items() {
         expected.as_object_mut().unwrap().remove("namespace");
         assert_eq!(actual, &expected);
     }
-    let mut request = format!("{}/responses", gateway.url.replace("http:", "ws:"))
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("originator", "codex_cli_rs".parse().unwrap());
-    request
-        .headers_mut()
-        .insert("x-codex-routing-hint", "model=limited".parse().unwrap());
-    let (mut socket, _) = connect_async(request).await.unwrap();
-    let mut frame = body;
-    frame["type"] = json!("response.create");
-    socket
-        .send(Message::Text(frame.to_string().into()))
-        .await
-        .unwrap();
-    let received = timeout(Duration::from_secs(2), socket.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let echoed: Value = serde_json::from_str(received.to_text().unwrap()).unwrap();
-    let received: Value = serde_json::from_str(echoed["body"].as_str().unwrap()).unwrap();
-    let mut expected = adapted;
-    expected["type"] = json!("response.create");
-    assert_eq!(received, expected);
+    assert_ws_request(&gateway, "limited", "local", body, adapted).await;
 }

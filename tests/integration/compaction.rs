@@ -1,11 +1,9 @@
-use std::io::Cursor;
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::time::Duration;
 
-use async_compression::tokio::bufread::GzipEncoder;
 use axum::{
     Json, Router,
     body::{Body, to_bytes},
@@ -15,16 +13,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt};
-use model_router::router;
 use serde_json::{Value, json};
-use tokio::io::{AsyncReadExt, BufReader};
 use tokio::{sync::Notify, time::timeout};
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{self, client::IntoClientRequest},
-};
+use tokio_tungstenite::{connect_async, tungstenite};
 
-use crate::common::{Server, parse_config, serve};
+use crate::common::{Server, codex_ws_request, gzip, http_client, raw_client, serve, serve_router};
 
 #[derive(Clone)]
 struct Captured {
@@ -35,14 +28,35 @@ struct Captured {
 
 type Captures = Arc<Mutex<Vec<Captured>>>;
 
+#[derive(Clone, Copy, Debug)]
+enum Mode {
+    Ok,
+    Overflow,
+    Delay,
+    HttpError,
+    GzipError(StatusCode),
+    Empty,
+    Refusal,
+    Incomplete,
+    Tool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Compatibility {
+    Custom,
+    Native,
+    Unknown,
+    NativeTextAgent,
+}
+
 #[derive(Clone)]
 struct Upstream {
     seen: Captures,
     calls: Arc<AtomicUsize>,
-    mode: Arc<Mutex<String>>,
+    mode: Mode,
     entered: Arc<Notify>,
     cancelled: Arc<AtomicBool>,
-    compatibility_mode: Arc<Mutex<String>>,
+    compatibility: Compatibility,
     close_websocket: Arc<Notify>,
 }
 
@@ -67,7 +81,7 @@ async fn endpoint(State(state): State<Upstream>, request: Request) -> Response {
                 let bytes = match message { Message::Text(t) => t.as_bytes().to_vec(), Message::Binary(b) => b.to_vec(), Message::Close(_) => break, _ => continue };
                 state.seen.lock().unwrap().push(Captured { body: bytes.clone(), path: String::new(), headers: headers.clone() });
                 let value: Value = serde_json::from_slice(&bytes).unwrap();
-                if state.compatibility_mode.lock().unwrap().as_str() == "native-text-agent"
+                if state.compatibility == Compatibility::NativeTextAgent
                     && has_agent_message(&value)
                 {
                     let response = json!({"type":"error","status":400,"error":{"message":"Unsupported Responses API input item type: 'agent_message'"}});
@@ -92,110 +106,90 @@ async fn endpoint(State(state): State<Upstream>, request: Request) -> Response {
         headers,
     });
     let value: Value = serde_json::from_slice(&bytes).unwrap();
-    assert!(
-        !value["input"].as_array().is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| item["type"] == "__model_router_capability_check__")
-        }),
-        "unexpected capability probe"
-    );
     let call = state.calls.fetch_add(1, Ordering::SeqCst);
-    if state.compatibility_mode.lock().unwrap().as_str() == "native-text-agent"
-        && has_agent_message(&value)
-    {
+    if state.compatibility == Compatibility::NativeTextAgent && has_agent_message(&value) {
         return (StatusCode::BAD_REQUEST, Json(json!({"error":{"message":"Unsupported Responses API input item type: 'agent_message'"}}))).into_response();
     }
-    let mode = state.mode.lock().unwrap().clone();
-    if state.compatibility_mode.lock().unwrap().as_str() != "custom" {
-        let mut response = Response::new(Body::from(bytes));
-        response
-            .headers_mut()
-            .insert("content-type", "application/json".parse().unwrap());
-        return response;
+    if state.compatibility != Compatibility::Custom {
+        return json_response(bytes);
     }
-    if value["input"].as_array().is_some_and(|a| {
-        a.last().is_some_and(|v| {
-            v["type"] == "compaction_trigger"
-                || v.to_string().contains("Summarize the preceding history")
-        })
-    }) || (value["store"] == false && value["tools"] == json!([]))
-    {
+    if is_summary_request(&value) {
         state.entered.notify_one();
-        if mode == "overflow" && has_idempotency_key {
-            return (
-                StatusCode::CONFLICT,
-                Json(json!({"error":{"message":"internal summary reused caller idempotency key"}})),
-            )
-                .into_response();
-        }
-        if mode == "delay" {
-            struct Guard(Arc<AtomicBool>);
-            impl Drop for Guard {
-                fn drop(&mut self) {
-                    self.0.store(true, Ordering::SeqCst);
-                }
+        match state.mode {
+            Mode::Overflow if has_idempotency_key => {
+                return (StatusCode::CONFLICT, Json(json!({"error":{"message":"internal summary reused caller idempotency key"}}))).into_response();
             }
-            let _guard = Guard(state.cancelled.clone());
-            tokio::time::sleep(Duration::from_secs(10)).await;
-        }
-        if mode == "overflow" && call == 0 {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"error":{"code":"context_length_exceeded","message":"too long"}})),
-            )
+            Mode::Delay => {
+                struct Guard(Arc<AtomicBool>);
+                impl Drop for Guard {
+                    fn drop(&mut self) {
+                        self.0.store(true, Ordering::SeqCst);
+                    }
+                }
+                let _guard = Guard(state.cancelled.clone());
+                tokio::time::sleep(Duration::from_secs(10)).await;
+            }
+            Mode::Overflow if call == 0 => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(json!({"error":{"code":"context_length_exceeded","message":"too long"}})),
+                )
+                    .into_response();
+            }
+            Mode::HttpError => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(json!({"error":{"message":"failed"}})),
+                )
+                    .into_response();
+            }
+            Mode::GzipError(status) => {
+                let compressed = gzip(br#"{"error":{"message":"unavailable"}}"#).await;
+                return Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .header("content-encoding", "gzip")
+                    .header("retry-after", "30")
+                    .body(Body::from(compressed))
+                    .unwrap();
+            }
+            Mode::Empty => {
+                return Json(json!({"status":"completed","output":[]})).into_response();
+            }
+            Mode::Refusal => {
+                return Json(json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"no"}]}]})).into_response();
+            }
+            Mode::Incomplete => {
+                return Json(json!({"status":"incomplete","output":[]})).into_response();
+            }
+            Mode::Tool => {
+                return Json(
+                    json!({"status":"completed","output":[{"type":"function_call","call_id":"x"}]}),
+                )
                 .into_response();
-        }
-        if mode == "http_error" {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error":{"message":"failed"}})),
-            )
-                .into_response();
-        }
-        if mode == "gzip_400" || mode == "gzip_503" {
-            let mut compressed = Vec::new();
-            GzipEncoder::new(BufReader::new(Cursor::new(
-                br#"{"error":{"message":"unavailable"}}"#.to_vec(),
-            )))
-            .read_to_end(&mut compressed)
-            .await
-            .unwrap();
-            let status = if mode == "gzip_400" {
-                StatusCode::BAD_REQUEST
-            } else {
-                StatusCode::SERVICE_UNAVAILABLE
-            };
-            return Response::builder()
-                .status(status)
-                .header("content-type", "application/json")
-                .header("content-encoding", "gzip")
-                .header("retry-after", "30")
-                .body(Body::from(compressed))
-                .unwrap();
-        }
-        if mode == "empty" {
-            return Json(json!({"status":"completed","output":[]})).into_response();
-        }
-        if mode == "refusal" {
-            return Json(json!({"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"refusal","refusal":"no"}]}]})).into_response();
-        }
-        if mode == "incomplete" {
-            return Json(json!({"status":"incomplete","output":[]})).into_response();
-        }
-        if mode == "tool" {
-            return Json(
-                json!({"status":"completed","output":[{"type":"function_call","call_id":"x"}]}),
-            )
-            .into_response();
+            }
+            Mode::Ok | Mode::Overflow => {}
         }
         return Json(json!({"id":"upstream-summary","model":"provider-default","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"remembered state"}]}]})).into_response();
     }
+    json_response(bytes)
+}
+
+fn json_response(bytes: Vec<u8>) -> Response {
     let mut response = Response::new(Body::from(bytes));
     response
         .headers_mut()
         .insert("content-type", "application/json".parse().unwrap());
     response
+}
+
+fn is_summary_request(value: &Value) -> bool {
+    value["input"].as_array().is_some_and(|a| {
+        a.last().is_some_and(|v| {
+            v["type"] == "compaction_trigger"
+                || v.to_string().contains("Summarize the preceding history")
+        })
+    }) || (value["store"] == false && value["tools"] == json!([]))
 }
 
 fn has_agent_message(value: &Value) -> bool {
@@ -205,32 +199,49 @@ fn has_agent_message(value: &Value) -> bool {
 }
 
 struct Fixture {
-    pub server: Server,
+    server: Server,
     _backend: Server,
-    pub upstream: Upstream,
-    pub client: reqwest::Client,
+    upstream: Upstream,
+    client: reqwest::Client,
 }
-async fn fixture(mode: &str, compatibility_mode: &str) -> Fixture {
+
+impl Fixture {
+    fn request(&self) -> reqwest::RequestBuilder {
+        self.client
+            .post(format!("{}/responses", self.server.url))
+            .header("originator", "codex_cli_rs")
+    }
+
+    fn post(&self, body: Value) -> reqwest::RequestBuilder {
+        self.request().json(&body)
+    }
+
+    fn ws(&self, model: Option<&str>) -> tungstenite::handshake::client::Request {
+        codex_ws_request(&self.server, model)
+    }
+}
+
+async fn fixture(mode: Mode, compatibility: Compatibility) -> Fixture {
     fixture_with_provider(
         mode,
-        compatibility_mode,
+        compatibility,
         json!({"http_headers":{"x-provider-secret":"local-secret"}}),
     )
     .await
 }
 
 async fn fixture_with_provider(
-    mode: &str,
-    compatibility_mode: &str,
+    mode: Mode,
+    compatibility: Compatibility,
     mut provider: Value,
 ) -> Fixture {
     let upstream = Upstream {
         seen: Arc::new(Mutex::new(Vec::new())),
         calls: Arc::new(AtomicUsize::new(0)),
-        mode: Arc::new(Mutex::new(mode.into())),
+        mode,
         entered: Arc::new(Notify::new()),
         cancelled: Arc::new(AtomicBool::new(false)),
-        compatibility_mode: Arc::new(Mutex::new(compatibility_mode.into())),
+        compatibility,
         close_websocket: Arc::new(Notify::new()),
     };
     let backend = serve(
@@ -239,16 +250,16 @@ async fn fixture_with_provider(
             .with_state(upstream.clone()),
     )
     .await;
-    let root = tempfile::tempdir().unwrap();
     if provider.get("capabilities").is_none() {
         provider["capabilities"] = json!({});
     }
-    if compatibility_mode != "unknown"
+    if compatibility != Compatibility::Unknown
         && provider["capabilities"].get("compaction_trigger").is_none()
     {
-        provider["capabilities"]["compaction_trigger"] = json!(compatibility_mode != "custom");
+        provider["capabilities"]["compaction_trigger"] =
+            json!(compatibility != Compatibility::Custom);
     }
-    if compatibility_mode == "native-text-agent" {
+    if compatibility == Compatibility::NativeTextAgent {
         provider["capabilities"]["agent_message"] = json!(false);
     }
     provider["base_url"] = json!(backend.url);
@@ -256,68 +267,44 @@ async fn fixture_with_provider(
     if provider.get("auth").is_none() {
         provider["auth"] = json!("none");
     }
-    let config = parse_config(&json!({"clients":{"codex":{"provider":"api"},"openai":{"provider":"api"},"anthropic":{"provider":"api"}},"providers":{"api":provider},"routes":[{"action":"model"}]}).to_string(),root.path()).unwrap();
-    let server = serve(router(config).unwrap()).await;
+    let server = serve_router(json!({
+        "clients": {"codex": {"provider": "api"}, "openai": {"provider": "api"}},
+        "providers": {"api": provider},
+        "routes": [{"action": "model"}]
+    }))
+    .await;
     Fixture {
         server,
         _backend: backend,
         upstream,
-        client: reqwest::Client::builder().no_proxy().build().unwrap(),
+        client: http_client(),
     }
 }
 
 fn request(input: Value, stream: bool) -> Value {
     json!({"model":"gpt-test","instructions":"retain this","stream":stream,"tools":[{"type":"function","name":"extra"}],"tool_choice":"auto","reasoning":{"effort":"high"},"max_output_tokens":512,"input":input})
 }
+
 fn trigger() -> Value {
     json!({"type":"compaction_trigger"})
 }
 
-fn summary_requests(seen: &[Captured]) -> Vec<Value> {
+fn captured_bodies(seen: &[Captured]) -> Vec<Value> {
     seen.iter()
-        .filter_map(|capture| serde_json::from_slice::<Value>(&capture.body).ok())
-        .filter(|value| {
-            !value["input"].as_array().is_some_and(|items| {
-                items
-                    .iter()
-                    .any(|item| item["type"] == "__model_router_capability_check__")
-            })
-        })
+        .map(|capture| serde_json::from_slice(&capture.body).unwrap())
         .collect()
-}
-
-fn is_probe(capture: &Captured) -> bool {
-    serde_json::from_slice::<Value>(&capture.body)
-        .ok()
-        .and_then(|value| value["input"].as_array().cloned())
-        .is_some_and(|items| {
-            items
-                .iter()
-                .any(|item| item["type"] == "__model_router_capability_check__")
-        })
 }
 
 #[tokio::test]
 async fn text_trigger_summarizes_on_same_provider_and_streams_one_checkpoint_event() {
-    let f = fixture_with_provider(
-        "ok",
-        "custom",
-        json!({
-            "http_headers":{"x-provider-secret":"local-secret"},
-            "capabilities":{"compaction_trigger":false}
-        }),
-    )
-    .await;
+    let f = fixture(Mode::Ok, Compatibility::Custom).await;
     let body = request(
         json!([{"type":"message","role":"user","content":"question"},{"type":"function_call","call_id":"call-1","name":"lookup"},{"type":"function_call_output","call_id":"call-1","output":"found"},trigger()]),
         true,
     );
     let response = f
-        .client
-        .post(format!("{}/responses", f.server.url))
-        .header("originator", "codex_cli_rs")
+        .post(body)
         .header("idempotency-key", "logical-compaction")
-        .json(&body)
         .send()
         .await
         .unwrap();
@@ -345,9 +332,9 @@ async fn text_trigger_summarizes_on_same_provider_and_streams_one_checkpoint_eve
         1
     );
     let seen = f.upstream.seen.lock().unwrap();
-    assert_eq!(summary_requests(&seen).len(), 1);
     assert_eq!(seen.len(), 1);
-    let summary = summary_requests(&seen)[0].clone();
+    let summary_capture = &seen[0];
+    let summary: Value = serde_json::from_slice(&summary_capture.body).unwrap();
     assert_eq!(summary["stream"], false);
     assert_eq!(summary["store"], false);
     assert_eq!(summary["tools"], json!([]));
@@ -355,7 +342,6 @@ async fn text_trigger_summarizes_on_same_provider_and_streams_one_checkpoint_eve
     assert_eq!(summary["instructions"], "retain this");
     assert_eq!(summary["reasoning"]["effort"], "high");
     assert_eq!(summary["max_output_tokens"], 512);
-    let summary_capture = seen.iter().find(|capture| !is_probe(capture)).unwrap();
     assert_eq!(summary_capture.path, "/responses");
     assert!(!summary_capture.headers.contains_key("idempotency-key"));
     assert_eq!(
@@ -378,17 +364,9 @@ async fn text_trigger_summarizes_on_same_provider_and_streams_one_checkpoint_eve
 
 #[tokio::test]
 async fn compressed_summary_errors_are_decoded_and_keep_retry_advice() {
-    for (mode, status) in [
-        ("gzip_400", StatusCode::BAD_REQUEST),
-        ("gzip_503", StatusCode::SERVICE_UNAVAILABLE),
-    ] {
-        let f = fixture(mode, "custom").await;
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .no_gzip()
-            .build()
-            .unwrap();
-        let response = client
+    for status in [StatusCode::BAD_REQUEST, StatusCode::SERVICE_UNAVAILABLE] {
+        let f = fixture(Mode::GzipError(status), Compatibility::Custom).await;
+        let response = raw_client()
             .post(format!("{}/responses", f.server.url))
             .header("originator", "codex_cli_rs")
             .json(&request(
@@ -411,8 +389,8 @@ async fn compressed_summary_errors_are_decoded_and_keep_retry_advice() {
 #[tokio::test]
 async fn internal_requests_filter_provider_headers_for_the_selected_model() {
     let f = fixture_with_provider(
-        "ok",
-        "custom",
+        Mode::Ok,
+        Compatibility::Custom,
         json!({
             "http_headers":{"idempotency-key":"provider-static","x-provider-secret":"local-secret",
                 "x-openai-internal-codex-responses-lite":"true"},
@@ -421,11 +399,8 @@ async fn internal_requests_filter_provider_headers_for_the_selected_model() {
     )
     .await;
     let response = f
-        .client
-        .post(format!("{}/responses", f.server.url))
-        .header("originator", "codex_cli_rs")
+        .post(request(json!([trigger()]), false))
         .header("idempotency-key", "caller-key")
-        .json(&request(json!([trigger()]), false))
         .send()
         .await
         .unwrap();
@@ -440,18 +415,15 @@ async fn internal_requests_filter_provider_headers_for_the_selected_model() {
 
 #[tokio::test]
 async fn omitted_http_model_summarizes_using_provider_default() {
-    let f = fixture("ok", "custom").await;
+    let f = fixture(Mode::Ok, Compatibility::Custom).await;
     let mut body = request(
         json!([{"type":"message","role":"user","content":"history"},trigger()]),
         false,
     );
     body.as_object_mut().unwrap().remove("model");
     let response = f
-        .client
-        .post(format!("{}/responses", f.server.url))
-        .header("originator", "codex_cli_rs")
+        .post(body)
         .header("idempotency-key", "default-model-compaction")
-        .json(&body)
         .send()
         .await
         .unwrap();
@@ -461,7 +433,6 @@ async fn omitted_http_model_summarizes_using_provider_default() {
     assert_eq!(response["output"][0]["type"], "compaction");
     let seen = f.upstream.seen.lock().unwrap();
     assert_eq!(seen.len(), 1);
-    assert!(!is_probe(&seen[0]));
     for capture in seen.iter() {
         let body: Value = serde_json::from_slice(&capture.body).unwrap();
         assert!(body.get("model").is_none());
@@ -471,26 +442,24 @@ async fn omitted_http_model_summarizes_using_provider_default() {
 
 #[tokio::test]
 async fn omitted_http_model_native_preserves_bytes_and_caller_key() {
-    for compatibility_mode in ["native", "unknown"] {
-        let f = fixture("ok", compatibility_mode).await;
+    for compatibility in [Compatibility::Native, Compatibility::Unknown] {
+        let f = fixture(Mode::Ok, compatibility).await;
         let raw = br#"{ "input": [{"type":"compaction_trigger"}], "stream":false }"#;
         let response = f
-            .client
-            .post(format!("{}/responses", f.server.url))
-            .header("originator", "codex_cli_rs")
+            .request()
+            .body(raw.as_slice())
             .header("idempotency-key", "original-operation")
-            .body(raw.to_vec())
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK, "{compatibility_mode}");
+        assert_eq!(response.status(), StatusCode::OK, "{compatibility:?}");
         assert_eq!(
             response.bytes().await.unwrap().as_ref(),
             raw,
-            "{compatibility_mode}"
+            "{compatibility:?}"
         );
         let seen = f.upstream.seen.lock().unwrap();
-        assert_eq!(seen.len(), 1, "{compatibility_mode}");
+        assert_eq!(seen.len(), 1, "{compatibility:?}");
         assert_eq!(seen[0].body, raw);
         assert_eq!(
             seen[0].headers.get("idempotency-key").unwrap(),
@@ -501,30 +470,20 @@ async fn omitted_http_model_native_preserves_bytes_and_caller_key() {
 
 #[tokio::test]
 async fn native_trigger_and_ordinary_native_request_are_forwarded_unchanged() {
-    let f = fixture("ok", "native").await;
+    let f = fixture(Mode::Ok, Compatibility::Native).await;
     let raw = br#"{ "model":"gpt-test", "input":[{"type":"compaction_trigger"}], "stream":false }"#;
-    let response = f
-        .client
-        .post(format!("{}/responses", f.server.url))
-        .header("originator", "codex_cli_rs")
-        .body(raw.to_vec())
-        .send()
-        .await
-        .unwrap();
+    let response = f.request().body(raw.as_slice()).send().await.unwrap();
     assert_eq!(response.bytes().await.unwrap().as_ref(), raw);
     let seen = f.upstream.seen.lock().unwrap();
-    assert!(!seen.iter().any(is_probe));
-    assert_eq!(
-        seen.iter().find(|capture| !is_probe(capture)).unwrap().body,
-        raw
-    );
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].body, raw);
 }
 
 #[tokio::test]
 async fn filters_incompatible_replay_for_http_websocket_and_synthetic_compaction() {
     let f = fixture_with_provider(
-        "ok",
-        "custom",
+        Mode::Ok,
+        Compatibility::Custom,
         json!({"drop_input_item_types":["provider_call"],"capabilities":{"responses_lite":false},
             "models":{"gpt-test":{"capabilities":{"tool_call_namespace":false}}}}),
     )
@@ -545,25 +504,18 @@ async fn filters_incompatible_replay_for_http_websocket_and_synthetic_compaction
         item["name"] = json!("spawn_agent");
     }
     let response = f
-        .client
-        .post(format!("{}/responses", f.server.url))
-        .header("originator", "codex_cli_rs")
+        .request()
         .body(
             body.to_string()
-                .replace("provider_call", r"provider\u005fcall"),
+                .replace("provider_call", r"provider\u005fcall")
+                .into_bytes(),
         )
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
-    let mut handshake = format!("{}/responses", f.server.url.replace("http:", "ws:"))
-        .into_client_request()
-        .unwrap();
-    handshake
-        .headers_mut()
-        .insert("originator", "codex_cli_rs".parse().unwrap());
-    let (mut socket, _) = connect_async(handshake).await.unwrap();
+    let (mut socket, _) = connect_async(f.ws(None)).await.unwrap();
     socket
         .send(tungstenite::Message::Text(body.to_string().into()))
         .await
@@ -574,17 +526,10 @@ async fn filters_incompatible_replay_for_http_websocket_and_synthetic_compaction
         .unwrap()
         .unwrap();
     body["input"].as_array_mut().unwrap().push(trigger());
-    let response = f
-        .client
-        .post(format!("{}/responses", f.server.url))
-        .header("originator", "codex_cli_rs")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
+    let response = f.post(body.clone()).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let seen = f.upstream.seen.lock().unwrap();
-    let forwarded = summary_requests(&seen);
+    let forwarded = captured_bodies(&seen);
     assert_eq!(forwarded.len(), 3);
     for request in &forwarded[..2] {
         assert_eq!(request["input"], json!(expected_input));
@@ -602,15 +547,13 @@ async fn lite_only_input_uses_configured_capability_without_probing() {
             message
     ]});
     for capabilities in [json!({}), json!({"responses_lite":false})] {
-        let f = fixture_with_provider("ok", "custom", json!({"capabilities":capabilities})).await;
-        let response = f
-            .client
-            .post(format!("{}/responses", f.server.url))
-            .header("originator", "codex_cli_rs")
-            .json(&body)
-            .send()
-            .await
-            .unwrap();
+        let f = fixture_with_provider(
+            Mode::Ok,
+            Compatibility::Custom,
+            json!({"capabilities":capabilities}),
+        )
+        .await;
+        let response = f.post(body.clone()).send().await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let expected = if capabilities["responses_lite"] == false {
             json!({"input":[message]})
@@ -625,8 +568,8 @@ async fn lite_only_input_uses_configured_capability_without_probing() {
 #[tokio::test]
 async fn configured_filter_applies_to_responses_without_a_codex_originator() {
     let f = fixture_with_provider(
-        "ok",
-        "unknown",
+        Mode::Ok,
+        Compatibility::Unknown,
         json!({"drop_input_item_types":["provider_call"]}),
     )
     .await;
@@ -649,38 +592,20 @@ async fn configured_filter_applies_to_responses_without_a_codex_originator() {
 
 #[tokio::test]
 async fn mixed_tool_declarations_are_forwarded_when_lite_is_unspecified() {
-    let f = fixture("ok", "unknown").await;
+    let f = fixture(Mode::Ok, Compatibility::Unknown).await;
     let body =
         r#"{ "tools":[], "input":[{"type":"additional_tools","role":"developer","tools":[]}] }"#;
-    let response = f
-        .client
-        .post(format!("{}/responses", f.server.url))
-        .header("originator", "codex_cli_rs")
-        .body(body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.bytes().await.unwrap(), body.as_bytes());
-    let seen = f.upstream.seen.lock().unwrap();
-    assert_eq!(seen.len(), 1);
-    assert!(!is_probe(&seen[0]));
+    let response = f.request().body(body).send().await.unwrap();
+    assert_eq!(response.bytes().await.unwrap().as_ref(), body.as_bytes());
+    assert_eq!(f.upstream.seen.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
 async fn native_compaction_composes_multiagent_adaptation_over_http_and_websocket() {
     for websocket in [false, true] {
-        let f = fixture("ok", "native-text-agent").await;
+        let f = fixture(Mode::Ok, Compatibility::NativeTextAgent).await;
         let mut socket = if websocket {
-            let mut handshake = format!("{}/responses", f.server.url.replace("http:", "ws:"))
-                .into_client_request()
-                .unwrap();
-            handshake
-                .headers_mut()
-                .insert("originator", "codex_cli_rs".parse().unwrap());
-            handshake
-                .headers_mut()
-                .insert("x-codex-routing-hint", "model=gpt-test".parse().unwrap());
-            Some(connect_async(handshake).await.unwrap().0)
+            Some(connect_async(f.ws(Some("gpt-test"))).await.unwrap().0)
         } else {
             None
         };
@@ -708,18 +633,11 @@ async fn native_compaction_composes_multiagent_adaptation_over_http_and_websocke
                     assert_eq!(event["type"], expected);
                 }
             } else {
-                let response = f
-                    .client
-                    .post(format!("{}/responses", f.server.url))
-                    .header("originator", "codex_cli_rs")
-                    .json(&body)
-                    .send()
-                    .await
-                    .unwrap();
+                let response = f.post(body.clone()).send().await.unwrap();
                 assert_eq!(response.status(), StatusCode::OK);
             }
             let seen = f.upstream.seen.lock().unwrap();
-            let forwarded = summary_requests(&seen);
+            let forwarded = captured_bodies(&seen);
             let adapted = forwarded.last().unwrap();
             assert_eq!(adapted["input"][0]["type"], "message");
             assert!(adapted["input"][0].to_string().contains("history"));
@@ -733,7 +651,6 @@ async fn native_compaction_composes_multiagent_adaptation_over_http_and_websocke
             if compact {
                 assert_eq!(adapted["input"][3], trigger());
             }
-            // Native WebSocket requests use the upstream WebSocket.
             assert_eq!(
                 f.upstream.calls.load(Ordering::SeqCst),
                 if websocket { 0 } else { forwarded.len() }
@@ -747,12 +664,9 @@ async fn native_compaction_composes_multiagent_adaptation_over_http_and_websocke
 
 #[tokio::test]
 async fn checkpoints_rehydrate_for_repeat_text_compaction_and_native_mode_switch() {
-    let f = fixture("ok", "custom").await;
+    let f = fixture(Mode::Ok, Compatibility::Custom).await;
     let first = f
-        .client
-        .post(format!("{}/responses", f.server.url))
-        .header("originator", "codex_cli_rs")
-        .json(&request(
+        .post(request(
             json!([{"type":"message","role":"user","content":"first"},trigger()]),
             false,
         ))
@@ -767,26 +681,26 @@ async fn checkpoints_rehydrate_for_repeat_text_compaction_and_native_mode_switch
         json!([saved.clone(),{"type":"message","role":"user","content":"second"},trigger()]),
         false,
     );
-    f.client
-        .post(format!("{}/responses", f.server.url))
-        .header("originator", "codex_cli_rs")
-        .json(&repeated)
-        .send()
-        .await
-        .unwrap();
-    let seen = f.upstream.seen.lock().unwrap().clone();
-    let summaries = summary_requests(&seen);
-    assert_eq!(summaries.len(), 2);
-    let second = summaries[1].clone();
+    f.post(repeated).send().await.unwrap();
+    let second: Value = {
+        let seen = f.upstream.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        serde_json::from_slice(&seen[1].body).unwrap()
+    };
     assert!(
         second["input"][0]["content"][0]["text"]
             .as_str()
             .unwrap()
             .contains("remembered state")
     );
-    let native = fixture("ok", "native").await;
-    let response = native.client.post(format!("{}/responses", native.server.url)).header("originator", "codex_cli_rs").json(&json!({"model":"gpt-test","input":[saved,{"type":"message","role":"user","content":"continue"}]})).send().await.unwrap();
-    let native_input: Value = summary_requests(&native.upstream.seen.lock().unwrap())[0].clone();
+    let native = fixture(Mode::Ok, Compatibility::Native).await;
+    let response = native
+        .post(json!({"model":"gpt-test","input":[saved,{"type":"message","role":"user","content":"continue"}]}))
+        .send()
+        .await
+        .unwrap();
+    let native_input: Value =
+        serde_json::from_slice(&native.upstream.seen.lock().unwrap()[0].body).unwrap();
     assert_eq!(native_input["input"][0]["type"], "message");
     assert!(
         native_input["input"][0]["content"][0]["text"]
@@ -799,13 +713,16 @@ async fn checkpoints_rehydrate_for_repeat_text_compaction_and_native_mode_switch
 
 #[tokio::test]
 async fn failures_never_emit_a_checkpoint_and_only_context_overflow_retries_after_safe_trim() {
-    for mode in ["http_error", "empty", "refusal", "incomplete", "tool"] {
-        let f = fixture(mode, "custom").await;
+    for mode in [
+        Mode::HttpError,
+        Mode::Empty,
+        Mode::Refusal,
+        Mode::Incomplete,
+        Mode::Tool,
+    ] {
+        let f = fixture(mode, Compatibility::Custom).await;
         let response = f
-            .client
-            .post(format!("{}/responses", f.server.url))
-            .header("originator", "codex_cli_rs")
-            .json(&request(
+            .post(request(
                 json!([{"type":"message","role":"user","content":"latest"},trigger()]),
                 false,
             ))
@@ -818,34 +735,26 @@ async fn failures_never_emit_a_checkpoint_and_only_context_overflow_retries_afte
                 .await
                 .unwrap()
                 .contains("model-router:compaction:v1:"),
-            "{mode}"
+            "{mode:?}"
         );
-        assert_eq!(
-            summary_requests(&f.upstream.seen.lock().unwrap()).len(),
-            1,
-            "{mode}"
-        );
+        assert_eq!(f.upstream.seen.lock().unwrap().len(), 1, "{mode:?}");
     }
-    let f = fixture("overflow", "custom").await;
+    let f = fixture(Mode::Overflow, Compatibility::Custom).await;
     let input = json!([{"type":"message","role":"system","content":"system"},{"type":"message","role":"developer","content":"developer"},{"type":"function_call","call_id":"c1","name":"old"},{"type":"message","role":"user","content":"middle"},{"type":"function_call_output","call_id":"c1","output":"old result"},{"type":"message","role":"user","content":"latest"},trigger()]);
     let response = f
-        .client
-        .post(format!("{}/responses", f.server.url))
-        .header("originator", "codex_cli_rs")
+        .post(request(input, false))
         .header("idempotency-key", "overflow-compaction")
-        .json(&request(input, false))
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
-    let seen = f.upstream.seen.lock().unwrap().clone();
-    let summaries = summary_requests(&seen);
-    assert_eq!(summaries.len(), 2);
+    let seen = f.upstream.seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
     assert!(
         seen.iter()
             .all(|capture| !capture.headers.contains_key("idempotency-key"))
     );
-    let retried = summaries[1].clone();
+    let retried: Value = serde_json::from_slice(&seen[1].body).unwrap();
     let input = retried["input"].as_array().unwrap();
     assert_eq!(input[0]["content"], "system");
     assert_eq!(input[1]["content"], "developer");
@@ -857,33 +766,20 @@ async fn failures_never_emit_a_checkpoint_and_only_context_overflow_retries_afte
 async fn unknown_checkpoint_without_trigger_is_passed_to_provider() {
     let body =
         json!({"model":"gpt-test","input":[{"type":"compaction","encrypted_content":"opaque"}]});
-    let custom = fixture("ok", "custom").await;
     let raw = serde_json::to_vec(&body).unwrap();
-    let response = custom
-        .client
-        .post(format!("{}/responses", custom.server.url))
-        .header("originator", "codex_cli_rs")
-        .body(raw.clone())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(custom.upstream.seen.lock().unwrap()[0].body, raw);
-    let native = fixture("ok", "native").await;
-    native
-        .client
-        .post(format!("{}/responses", native.server.url))
-        .header("originator", "codex_cli_rs")
-        .body(raw.clone())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(native.upstream.seen.lock().unwrap()[0].body, raw);
+    for mode in [Compatibility::Custom, Compatibility::Native] {
+        let f = fixture(Mode::Ok, mode).await;
+        let response = f.request().body(raw.clone()).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let seen = f.upstream.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].body, raw);
+    }
 }
 
 #[tokio::test]
 async fn dropping_sse_cancels_pending_summary_request() {
-    let f = fixture("delay", "custom").await;
+    let f = fixture(Mode::Delay, Compatibility::Custom).await;
     let client = f.client.clone();
     let url = format!("{}/responses", f.server.url);
     let task = tokio::spawn(async move {
@@ -900,7 +796,6 @@ async fn dropping_sse_cancels_pending_summary_request() {
     timeout(Duration::from_secs(2), f.upstream.entered.notified())
         .await
         .unwrap();
-    // The response begins with a heartbeat while the summary is pending.
     let response = task.await.unwrap().unwrap();
     let mut stream = response.bytes_stream();
     let _ = timeout(Duration::from_secs(2), stream.next())
@@ -919,17 +814,8 @@ async fn dropping_sse_cancels_pending_summary_request() {
 #[tokio::test]
 async fn websocket_summary_uses_handshake_model_unless_body_overrides_it() {
     for body_model in [None, Some("body-model")] {
-        let f = fixture("ok", "custom").await;
-        let mut handshake = format!("{}/responses", f.server.url.replace("http:", "ws:"))
-            .into_client_request()
-            .unwrap();
-        handshake
-            .headers_mut()
-            .insert("originator", "codex_cli_rs".parse().unwrap());
-        handshake.headers_mut().insert(
-            "x-codex-routing-hint",
-            "model=handshake-model".parse().unwrap(),
-        );
+        let f = fixture(Mode::Ok, Compatibility::Custom).await;
+        let mut handshake = f.ws(Some("handshake-model"));
         handshake
             .headers_mut()
             .insert("idempotency-key", "websocket-operation".parse().unwrap());
@@ -960,7 +846,6 @@ async fn websocket_summary_uses_handshake_model_unless_body_overrides_it() {
         }
         let seen = f.upstream.seen.lock().unwrap().clone();
         assert_eq!(seen.len(), 1);
-        assert!(!is_probe(&seen[0]));
         for capture in &seen {
             assert_eq!(capture.path, "/responses");
             let body: Value = serde_json::from_slice(&capture.body).unwrap();
@@ -976,19 +861,12 @@ async fn websocket_summary_uses_handshake_model_unless_body_overrides_it() {
 
 #[tokio::test]
 async fn websocket_trigger_uses_http_summary_and_native_messages_still_forward() {
-    let f = fixture("ok", "custom").await;
-    let url = format!("{}/responses", f.server.url.replace("http:", "ws:"));
-    let mut request = url.into_client_request().unwrap();
-    request
+    let f = fixture(Mode::Ok, Compatibility::Custom).await;
+    let mut handshake = f.ws(Some("gpt-test"));
+    handshake
         .headers_mut()
         .insert("authorization", "Bearer client".parse().unwrap());
-    request
-        .headers_mut()
-        .insert("originator", "codex_cli_rs".parse().unwrap());
-    request
-        .headers_mut()
-        .insert("x-codex-routing-hint", "model=gpt-test".parse().unwrap());
-    let (mut socket, _) = connect_async(request).await.unwrap();
+    let (mut socket, _) = connect_async(handshake).await.unwrap();
     socket.send(tungstenite::Message::Text(json!({"model":"gpt-test","stream_id":"s-1","input":[{"type":"message","role":"user","content":"history"},trigger()]}).to_string().into())).await.unwrap();
     let event: Value =
         serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data()).unwrap();
@@ -1042,16 +920,8 @@ async fn websocket_trigger_uses_http_summary_and_native_messages_still_forward()
 #[tokio::test]
 async fn closing_either_websocket_hop_cancels_pending_http_summary() {
     for upstream in [false, true] {
-        let f = fixture("delay", "custom").await;
-        let url = format!("{}/responses", f.server.url.replace("http:", "ws:"));
-        let mut request = url.into_client_request().unwrap();
-        request
-            .headers_mut()
-            .insert("originator", "codex_cli_rs".parse().unwrap());
-        request
-            .headers_mut()
-            .insert("x-codex-routing-hint", "model=gpt-test".parse().unwrap());
-        let (mut socket, _) = connect_async(request).await.unwrap();
+        let f = fixture(Mode::Delay, Compatibility::Custom).await;
+        let (mut socket, _) = connect_async(f.ws(Some("gpt-test"))).await.unwrap();
         socket.send(tungstenite::Message::Text(json!({"model":"gpt-test","stream_id":"cancel-1","input":[{"type":"message","role":"user","content":"history"},trigger()]}).to_string().into())).await.unwrap();
         timeout(Duration::from_secs(2), f.upstream.entered.notified())
             .await
@@ -1088,8 +958,8 @@ async fn lite_follows_the_resolved_model_over_http_and_a_reused_websocket() {
             json!({})
         };
         let f = fixture_with_provider(
-            "ok",
-            "native",
+            Mode::Ok,
+            Compatibility::Native,
             json!({
                 "auth":"passthrough",
                 "http_headers":headers,
@@ -1098,12 +968,7 @@ async fn lite_follows_the_resolved_model_over_http_and_a_reused_websocket() {
             }),
         )
         .await;
-        let mut handshake = format!("{}/responses", f.server.url.replace("http:", "ws:"))
-            .into_client_request()
-            .unwrap();
-        handshake
-            .headers_mut()
-            .insert("originator", "codex_cli_rs".parse().unwrap());
+        let mut handshake = f.ws(None);
         handshake
             .headers_mut()
             .insert(HEADER, "true".parse().unwrap());
@@ -1111,9 +976,7 @@ async fn lite_follows_the_resolved_model_over_http_and_a_reused_websocket() {
         for (model, lite) in [("default", provider_lite), ("exception", !provider_lite)] {
             let mut body = json!({"model":model,"input":[],"reasoning":{"context":"all_turns"}});
             let response = f
-                .client
-                .post(format!("{}/responses", f.server.url))
-                .header("originator", "codex_cli_rs")
+                .request()
                 .header(HEADER, "true")
                 .json(&body)
                 .send()
@@ -1159,8 +1022,8 @@ async fn lite_follows_the_resolved_model_over_http_and_a_reused_websocket() {
 #[tokio::test]
 async fn lite_tool_declarations_are_promoted_for_classic_responses() {
     let f = fixture_with_provider(
-        "ok",
-        "native",
+        Mode::Ok,
+        Compatibility::Native,
         json!({"capabilities":{"responses_lite":false,"tool_search":false,"web_search":false}}),
     )
     .await;
@@ -1177,12 +1040,7 @@ async fn lite_tool_declarations_are_promoted_for_classic_responses() {
         {"type":"message","role":"user","content":"use tools"}
     ]);
     let expected_tools = json!([call, namespace]);
-    let mut handshake = format!("{}/responses", f.server.url.replace("http:", "ws:"))
-        .into_client_request()
-        .unwrap();
-    handshake
-        .headers_mut()
-        .insert("originator", "codex_cli_rs".parse().unwrap());
+    let mut handshake = f.ws(None);
     handshake.headers_mut().insert(
         "x-openai-internal-codex-responses-lite",
         "true".parse().unwrap(),
@@ -1205,11 +1063,8 @@ async fn lite_tool_declarations_are_promoted_for_classic_responses() {
             .filter(|tools| !tools.is_null())
             .unwrap_or(expected_tools.clone());
         let response = f
-            .client
-            .post(format!("{}/responses", f.server.url))
-            .header("originator", "codex_cli_rs")
+            .post(body.clone())
             .header("x-openai-internal-codex-responses-lite", "true")
-            .json(&body)
             .send()
             .await
             .unwrap();
@@ -1288,16 +1143,9 @@ async fn lite_tool_declarations_are_promoted_for_classic_responses() {
     assert_eq!(error["error"]["code"], "previous_response_not_found");
     assert_eq!(f.upstream.seen.lock().unwrap().len(), captured);
 
-    let unknown = fixture("ok", "unknown").await;
+    let unknown = fixture(Mode::Ok, Compatibility::Unknown).await;
     let body = json!({"model":"gpt-test","input":input});
-    let response = unknown
-        .client
-        .post(format!("{}/responses", unknown.server.url))
-        .header("originator", "codex_cli_rs")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
+    let response = unknown.post(body.clone()).send().await.unwrap();
     assert_eq!(response.json::<Value>().await.unwrap(), body);
 
     let fresh = json!({"model":"gpt-test","input":[
@@ -1306,14 +1154,7 @@ async fn lite_tool_declarations_are_promoted_for_classic_responses() {
         input[1],
         {"type":"additional_tools","role":"developer","tools":[namespace]}
     ]});
-    let response = f
-        .client
-        .post(format!("{}/responses", f.server.url))
-        .header("originator", "codex_cli_rs")
-        .json(&fresh)
-        .send()
-        .await
-        .unwrap();
+    let response = f.post(fresh).send().await.unwrap();
     assert_eq!(
         response.json::<Value>().await.unwrap()["tools"],
         json!([call])
@@ -1323,8 +1164,8 @@ async fn lite_tool_declarations_are_promoted_for_classic_responses() {
 #[tokio::test]
 async fn lite_incremental_tool_removals_and_replacements_are_replayed() {
     let f = fixture_with_provider(
-        "ok",
-        "native",
+        Mode::Ok,
+        Compatibility::Native,
         json!({"capabilities":{"responses_lite":false}}),
     )
     .await;
@@ -1342,14 +1183,7 @@ async fn lite_incremental_tool_removals_and_replacements_are_replayed() {
         {"type":"additional_tools","role":"developer","tools":[
             {"type":"namespace","name":"functions","tools":[updated]}]}
     ]});
-    let response = f
-        .client
-        .post(format!("{}/responses", f.server.url))
-        .header("originator", "codex_cli_rs")
-        .json(&body)
-        .send()
-        .await
-        .unwrap();
+    let response = f.post(body).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let forwarded: Value = response.json().await.unwrap();
     assert_eq!(forwarded["tools"], json!([updated]));

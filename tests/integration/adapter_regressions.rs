@@ -1,233 +1,148 @@
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{collections::BTreeMap, io, time::Duration};
 
 use axum::{
     Router,
     body::{Body, Bytes},
-    extract::{FromRequestParts, Request, State, WebSocketUpgrade},
+    extract::{State, WebSocketUpgrade, ws::Message},
     http::StatusCode,
     response::Response,
 };
-use futures_util::{SinkExt, StreamExt};
-use model_router::router;
+use futures_util::{SinkExt, StreamExt, stream};
 use serde_json::{Value, json, value::RawValue};
-use tokio::{sync::oneshot, time::timeout};
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{self, client::IntoClientRequest},
-};
+use tokio::{sync::mpsc, time::timeout};
+use tokio_tungstenite::{connect_async, tungstenite};
 
-use crate::common::{parse_config, serve};
+use crate::common::*;
 
-fn deep_schema(depth: usize) -> String {
-    let mut schema = String::from("{\"type\":\"object\",\"properties\":{");
-    for _ in 0..depth {
-        schema.push_str("\"level\":{\"type\":\"object\",\"properties\":{");
-    }
-    schema.push_str("\"leaf\":{\"type\":\"string\"}");
+fn deep_schema() -> String {
+    let depth = 140;
+    let mut schema = String::from(r#"{"type":"object","properties":{"#);
+    schema.push_str(&r#""level":{"type":"object","properties":{"#.repeat(depth));
+    schema.push_str(r#""leaf":{"type":"string"}"#);
     schema.push_str(&"}".repeat(depth * 2 + 2));
     schema
 }
 
-fn config_for(upstream: &str, catalog: Option<&str>) -> (tempfile::TempDir, model_router::Config) {
-    let root = tempfile::tempdir().unwrap();
-    let mut provider = json!({"base_url":upstream,"auth":"none","capabilities":{"websocket":true}});
-    if let Some(catalog) = catalog {
-        std::fs::write(root.path().join("models.json"), catalog).unwrap();
-        provider["catalog"] = json!({"file":"models.json","format":"codex"});
-    }
-    let config = parse_config(
-        &json!({"clients":{"codex":{"provider":"api"},"openai":{"provider":"api"},"anthropic":{"provider":"api"}},"providers":{"api":provider},"routes":[{"action":"model"}]})
-            .to_string(),
-        root.path(),
+async fn gateway(upstream: &Server) -> Server {
+    serve_router(json!({
+        "clients": {"codex": {"provider":"api"}, "openai": {"provider":"api"}},
+        "providers": {"api": {
+            "base_url": upstream.url, "auth": "none", "capabilities": {"websocket": true},
+            "models": {"publisher/model": {}}
+        }},
+        "routes": [{"action": "model"}]
+    }))
+    .await
+}
+
+async fn forwarded_body(body: &str) -> String {
+    let upstream = serve(Router::new().fallback(|bytes: Bytes| async move { bytes })).await;
+    let gateway = gateway(&upstream).await;
+    http_client()
+        .post(format!("{}/responses", gateway.url))
+        .header("originator", "codex_cli_rs")
+        .body(body.to_owned())
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .text()
+        .await
+        .unwrap()
+}
+
+fn ordinary_tool() -> String {
+    format!(
+        r#"{{"type":"function","name":"ordinary","parameters":{}}}"#,
+        deep_schema()
     )
-    .unwrap();
-    (root, config)
+}
+
+const COLLABORATION: &str = r#"{"type":"namespace","name":"collaboration","tools":[
+    {"type":"function","name":"spawn_agent","parameters":{"properties":{"message":{"type":"string","encrypted":true}}}}
+]}"#;
+
+fn assert_adapted(wire: &str) {
+    assert!(wire.contains(r#""name":"collaboration_compat""#));
+    assert!(wire.contains(r#""name":"ordinary""#));
+    assert!(wire.contains(&deep_schema()));
+    assert!(!wire.contains(r#""encrypted""#));
 }
 
 #[tokio::test]
 async fn marked_http_request_with_only_ordinary_deep_schema_forwards_exactly() {
-    let (captured_tx, captured_rx) = oneshot::channel::<String>();
-    async fn endpoint(
-        State(sender): State<Arc<std::sync::Mutex<Option<oneshot::Sender<String>>>>>,
-        request: Request,
-    ) -> Response {
-        let bytes = axum::body::to_bytes(request.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        if let Some(sender) = sender.lock().unwrap().take() {
-            let _ = sender.send(String::from_utf8(bytes.to_vec()).unwrap());
-        }
-        Response::new(Body::from("{}"))
-    }
-    let upstream = serve(
-        Router::new()
-            .fallback(endpoint)
-            .with_state(Arc::new(std::sync::Mutex::new(Some(captured_tx)))),
-    )
-    .await;
-    let (_root, config) = config_for(&upstream.url, None);
-    let gateway = serve(router(config).unwrap()).await;
     let body = format!(
-        "{{\"model\":\"gpt-test\",\"input\":\"line\\nvalue\",\"tools\":[{{\"type\":\"function\",\"name\":\"ordinary\",\"parameters\":{}}}]}}",
-        deep_schema(140)
+        r#"{{"model":"gpt-test","input":"line\nvalue","tools":[{}]}}"#,
+        ordinary_tool()
     );
-    let response = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap()
-        .post(format!("{}/responses", gateway.url))
-        .header("originator", "codex_cli_rs")
-        .body(body.clone())
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let wire = timeout(Duration::from_secs(2), captured_rx)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(wire, body);
+    assert_eq!(forwarded_body(&body).await, body);
 }
 
 #[tokio::test]
 async fn marked_http_requests_adapt_collaboration_and_preserve_deep_ordinary_schema() {
-    let (captured_tx, captured_rx) = oneshot::channel::<String>();
-    async fn endpoint(
-        State(sender): State<Arc<std::sync::Mutex<Option<oneshot::Sender<String>>>>>,
-        request: Request,
-    ) -> Response {
-        let bytes = axum::body::to_bytes(request.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        if let Some(sender) = sender.lock().unwrap().take() {
-            let _ = sender.send(String::from_utf8(bytes.to_vec()).unwrap());
-        }
-        Response::new(Body::from("{}"))
-    }
-    let upstream = serve(
-        Router::new()
-            .fallback(endpoint)
-            .with_state(Arc::new(std::sync::Mutex::new(Some(captured_tx)))),
-    )
-    .await;
-    let (_root, config) = config_for(&upstream.url, None);
-    let gateway = serve(router(config).unwrap()).await;
-    let deep = deep_schema(140);
     let body = format!(
-        "{{\"model\":\"gpt-test\",\"input\":\"line\\nvalue\",\"tools\":[{{\"type\":\"namespace\",\"name\":\"collaboration\",\"tools\":[{{\"type\":\"function\",\"name\":\"spawn_agent\",\"parameters\":{{\"properties\":{{\"message\":{{\"type\":\"string\",\"encrypted\":true}}}}}}}}]}},{{\"type\":\"function\",\"name\":\"ordinary\",\"parameters\":{deep}}}]}}"
+        r#"{{"model":"gpt-test","input":"line\nvalue","tools":[{COLLABORATION},{}]}}"#,
+        ordinary_tool()
     );
-    let response = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap()
-        .post(format!("{}/responses", gateway.url))
-        .header("originator", "codex_cli_rs")
-        .body(body)
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let wire = timeout(Duration::from_secs(2), captured_rx)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(wire.contains("\"name\":\"collaboration_compat\""));
-    assert!(wire.contains("\"name\":\"ordinary\""));
-    assert!(wire.contains("\"input\":\"line\\nvalue\""));
-    assert!(wire.contains("\"leaf\":{\"type\":\"string\"}"));
-    assert!(!wire.contains("\"encrypted\""));
-}
-
-#[derive(Clone)]
-struct WsCapture {
-    sender: Arc<std::sync::Mutex<Option<oneshot::Sender<String>>>>,
-}
-
-async fn websocket_capture(State(state): State<WsCapture>, request: Request) -> Response {
-    let (mut parts, _) = request.into_parts();
-    let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &())
-        .await
-        .unwrap();
-    upgrade.on_upgrade(move |mut socket| async move {
-        if let Some(Ok(axum::extract::ws::Message::Text(text))) = socket.recv().await {
-            if let Some(sender) = state.sender.lock().unwrap().take() {
-                let _ = sender.send(text.to_string());
-            }
-            let _ = socket
-                .send(axum::extract::ws::Message::Text("{}".into()))
-                .await;
-        }
-    })
+    let wire = forwarded_body(&body).await;
+    assert_adapted(&wire);
+    assert!(wire.contains(r#""input":"line\nvalue""#));
 }
 
 #[tokio::test]
 async fn marked_websocket_response_create_adapts_collaboration_beside_deep_schema() {
-    let (captured_tx, captured_rx) = oneshot::channel::<String>();
-    let upstream = serve(
-        Router::new()
-            .fallback(websocket_capture)
-            .with_state(WsCapture {
-                sender: Arc::new(std::sync::Mutex::new(Some(captured_tx))),
-            }),
-    )
+    let (sender, mut receiver) = mpsc::channel(1);
+    let upstream = serve(Router::new().fallback(move |ws: WebSocketUpgrade| {
+        let sender = sender.clone();
+        async move {
+            ws.on_upgrade(move |mut socket| async move {
+                if let Some(Ok(Message::Text(text))) = socket.recv().await {
+                    sender.send(text).await.unwrap();
+                    let _ = socket.recv().await;
+                }
+            })
+        }
+    }))
     .await;
-    let catalog = json!({"models":[{"slug":"publisher/model"}]}).to_string();
-    let (_root, config) = config_for(&upstream.url, Some(&catalog));
-    let gateway = serve(router(config).unwrap()).await;
-    let mut request = (gateway.url.replace("http:", "ws:") + "/responses")
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("originator", "codex_cli_rs".parse().unwrap());
-    request.headers_mut().insert(
-        "x-codex-routing-hint",
-        "model=publisher/model".parse().unwrap(),
-    );
+    let gateway = gateway(&upstream).await;
+    let request = codex_ws_request(&gateway, Some("publisher/model"));
     let (mut socket, _) = connect_async(request).await.unwrap();
-    let deep = deep_schema(140);
     let body = format!(
-        "{{\"type\":\"response.create\",\"model\":\"publisher/model\",\"tools\":[{{\"type\":\"function\",\"name\":\"ordinary\",\"parameters\":{deep}}},{{\"type\":\"namespace\",\"name\":\"collaboration\",\"tools\":[{{\"type\":\"function\",\"name\":\"spawn_agent\",\"parameters\":{{\"properties\":{{\"message\":{{\"type\":\"string\",\"encrypted\":true}}}}}}}}]}}]}}"
+        r#"{{"type":"response.create","model":"publisher/model","tools":[{},{COLLABORATION}]}}"#,
+        ordinary_tool()
     );
     socket
         .send(tungstenite::Message::Text(body.into()))
         .await
         .unwrap();
-    let wire = timeout(Duration::from_secs(2), captured_rx)
+    let wire = timeout(Duration::from_secs(2), receiver.recv())
         .await
         .unwrap()
         .unwrap();
-    assert!(wire.contains("\"name\":\"collaboration_compat\""));
-    assert!(wire.contains("\"name\":\"ordinary\""));
-    assert!(wire.contains("\"leaf\":{\"type\":\"string\"}"));
-    assert!(!wire.contains("\"encrypted\""));
+    assert_adapted(&wire);
     socket.close(None).await.unwrap();
 }
 
 #[tokio::test]
 async fn http_response_restoration_preserves_deep_opaque_output() {
-    let deep = format!("{{\"opaque\":{}}}", deep_schema(140));
+    let deep = format!(r#"{{"opaque":{}}}"#, deep_schema());
     let response_body = format!(
-        "{{\"object\":\"response\",\"output\":[{{\"type\":\"function_call\",\"namespace\":\"collaboration_compat\",\"name\":\"spawn_agent\",\"call_id\":\"c1\",\"arguments\":\"{{}}\"}},{{\"type\":\"opaque\",\"payload\":{deep}}}]}}"
+        r#"{{"object":"response","output":[
+        {{"type":"function_call","namespace":"collaboration_compat","name":"spawn_agent","call_id":"c1","arguments":"{{}}"}},
+        {{"type":"opaque","payload":{deep}}}
+    ]}}"#
     );
-    async fn endpoint(State(body): State<String>, _request: Request) -> Response {
-        Response::builder()
-            .header("content-type", "application/json")
-            .body(Body::from(body))
-            .unwrap()
-    }
     let upstream = serve(
         Router::new()
-            .fallback(endpoint)
-            .with_state(response_body.clone()),
+            .fallback(|State(body): State<String>| async move {
+                ([("content-type", "application/json")], body)
+            })
+            .with_state(response_body),
     )
     .await;
-    let (_root, config) = config_for(&upstream.url, None);
-    let gateway = serve(router(config).unwrap()).await;
-    let response = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap()
+    let gateway = gateway(&upstream).await;
+    let response = http_client()
         .post(format!("{}/responses", gateway.url))
         .header("originator", "codex_cli_rs")
         .body(r#"{"model":"gpt-test","input":[]}"#)
@@ -236,134 +151,61 @@ async fn http_response_restoration_preserves_deep_opaque_output() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let output = response.text().await.unwrap();
-    let root: BTreeMap<String, Box<RawValue>> = serde_json::from_str(&output).unwrap();
-    let items: Vec<Box<RawValue>> = serde_json::from_str(root["output"].get()).unwrap();
-    let function: BTreeMap<String, Box<RawValue>> = serde_json::from_str(items[0].get()).unwrap();
-    assert_eq!(
-        serde_json::from_str::<String>(function["namespace"].get()).unwrap(),
-        "collaboration"
-    );
-    assert_eq!(
-        serde_json::from_str::<String>(function["name"].get()).unwrap(),
-        "spawn_agent"
-    );
-    let opaque: BTreeMap<String, Box<RawValue>> = serde_json::from_str(items[1].get()).unwrap();
+    type Object<'a> = BTreeMap<String, &'a RawValue>;
+    let root: Object = serde_json::from_str(&output).unwrap();
+    let items: Vec<&RawValue> = serde_json::from_str(root["output"].get()).unwrap();
+    let function: Value = serde_json::from_str(items[0].get()).unwrap();
+    assert_eq!(function["namespace"], "collaboration");
+    assert_eq!(function["name"], "spawn_agent");
+    let opaque: Object = serde_json::from_str(items[1].get()).unwrap();
     assert_eq!(opaque["payload"].get(), deep);
 }
 
-async fn sse_gateway(
-    first: impl Into<Bytes>,
-    release: oneshot::Receiver<()>,
-) -> (crate::common::Server, crate::common::Server) {
-    type Release = Arc<tokio::sync::Mutex<Option<oneshot::Receiver<()>>>>;
-    let first = first.into();
-    let release = Arc::new(tokio::sync::Mutex::new(Some(release)));
-    async fn endpoint(
-        State((first, release)): State<(Bytes, Release)>,
-        _request: Request,
-    ) -> Response {
-        let stream =
-            futures_util::stream::unfold((Some(first), release), |(first, release)| async move {
-                if let Some(bytes) = first {
-                    return Some((Ok::<_, std::io::Error>(bytes), (None, release)));
-                }
-                let receiver = release.lock().await.take()?;
-                receiver.await.ok()?;
-                Some((
-                    Ok(Bytes::from_static(b"\n\n")),
-                    (None, Arc::new(tokio::sync::Mutex::new(None))),
-                ))
-            });
-        let mut response = Response::new(Body::from_stream(stream));
-        response
-            .headers_mut()
-            .insert("content-type", "text/event-stream".parse().unwrap());
-        response
-    }
-    let upstream = serve(
-        Router::new()
-            .fallback(endpoint)
-            .with_state((first, release)),
-    )
+async fn read_open_sse(first: &'static [u8], codex: bool, terminator: &[u8]) -> Vec<u8> {
+    let upstream = serve(Router::new().fallback(move || async move {
+        let prefix = stream::once(async move { Ok::<_, io::Error>(Bytes::from_static(first)) });
+        Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from_stream(prefix.chain(stream::pending())))
+            .unwrap()
+    }))
     .await;
-    let (_root, config) = config_for(&upstream.url, None);
-    let gateway = serve(router(config).unwrap()).await;
-    (gateway, upstream)
+    let gateway = gateway(&upstream).await;
+    let mut request = http_client()
+        .post(format!("{}/responses", gateway.url))
+        .body(r#"{"model":"gpt-test","input":[]}"#);
+    if codex {
+        request = request.header("originator", "codex_cli_rs");
+    }
+    timeout(Duration::from_secs(2), async {
+        let mut response = request.send().await.unwrap().error_for_status().unwrap();
+        let mut arrived = Vec::new();
+        while !arrived.ends_with(terminator) {
+            let chunk = response
+                .chunk()
+                .await
+                .unwrap()
+                .expect("SSE ended before dispatch");
+            arrived.extend_from_slice(&chunk);
+        }
+        arrived
+    })
+    .await
+    .expect("SSE dispatch waited for more upstream bytes")
 }
 
 #[tokio::test]
 async fn sse_comment_and_cr_only_event_are_dispatched_without_waiting_for_lf_or_eof() {
-    for comment in [true, false] {
-        let first = if comment {
-            &b":ping\n"[..]
-        } else {
-            &b"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"namespace\":\"collaboration_compat\",\"name\":\"spawn_agent\",\"arguments\":\"{}\"}}\r\r"[..]
-        };
-        let (release_tx, release_rx) = oneshot::channel();
-        let (gateway, _upstream) = sse_gateway(first, release_rx).await;
-        let response = reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .unwrap()
-            .post(format!("{}/responses", gateway.url))
-            .header("originator", "codex_cli_rs")
-            .body(r#"{"model":"gpt-test","input":[]}"#)
-            .send()
-            .await
-            .unwrap();
-        let mut stream = response.bytes_stream();
-        let mut arrived = Vec::new();
-        loop {
-            let chunk = timeout(Duration::from_secs(2), stream.next())
-                .await
-                .expect("SSE item was buffered until more upstream bytes arrived")
-                .expect("SSE response ended before dispatch")
-                .unwrap();
-            arrived.extend_from_slice(&chunk);
-            if (comment && arrived.ends_with(b"\n")) || (!comment && arrived.ends_with(b"\n\n")) {
-                break;
-            }
-        }
-        if comment {
-            assert_eq!(arrived, b":ping\n");
-        } else {
-            let event = std::str::from_utf8(&arrived).unwrap();
-            let data = event
-                .strip_prefix("data: ")
-                .unwrap()
-                .strip_suffix("\n\n")
-                .unwrap();
-            let value: Value = serde_json::from_str(data).unwrap();
-            assert_eq!(value["item"]["namespace"], "collaboration");
-        }
-        let _ = release_tx.send(());
-    }
+    assert_eq!(read_open_sse(b":ping\n", true, b"\n").await, b":ping\n");
+    let event = b"data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"namespace\":\"collaboration_compat\",\"name\":\"spawn_agent\",\"arguments\":\"{}\"}}\r\r";
+    let arrived = read_open_sse(event, true, b"\n\n").await;
+    let data = arrived.strip_prefix(b"data: ").unwrap();
+    let value: Value = serde_json::from_slice(data).unwrap();
+    assert_eq!(value["item"]["namespace"], "collaboration");
 }
 
 #[tokio::test]
 async fn unmarked_sse_preserves_original_line_endings() {
-    let first: &[u8] = b"data: one\r: heartbeat\n\ndata: two\n\n";
-    let (release_tx, release_rx) = oneshot::channel();
-    let (gateway, _upstream) = sse_gateway(first, release_rx).await;
-    let response = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap()
-        .post(format!("{}/responses", gateway.url))
-        .body(r#"{"model":"gpt-test","input":[]}"#)
-        .send()
-        .await
-        .unwrap();
-    let mut stream = response.bytes_stream();
-    let mut arrived = Vec::new();
-    while arrived.len() < first.len() {
-        let chunk = timeout(Duration::from_secs(2), stream.next())
-            .await
-            .expect("unmarked SSE bytes were buffered")
-            .expect("unmarked SSE response ended early")
-            .unwrap();
-        arrived.extend_from_slice(&chunk);
-    }
-    assert_eq!(&arrived[..first.len()], first);
-    let _ = release_tx.send(());
+    let first = b"data: one\r: heartbeat\n\ndata: two\n\n";
+    assert_eq!(read_open_sse(first, false, b"two\n\n").await, first);
 }

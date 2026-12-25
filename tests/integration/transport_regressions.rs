@@ -1,10 +1,7 @@
-use crate::common::{parse_config, serve};
+use crate::common::*;
 use axum::{Json, Router, body::Body, extract::Request, http::StatusCode, response::Response};
 use serde_json::{Value, json};
 
-fn client() -> reqwest::Client {
-    reqwest::Client::builder().no_proxy().build().unwrap()
-}
 #[tokio::test]
 async fn explicit_ownership_survives_discovery() {
     let a = serve(Router::new().fallback(|| async { Json(json!({"provider":"a"})) })).await;
@@ -16,52 +13,35 @@ async fn explicit_ownership_survives_discovery() {
         }
     }))
     .await;
-    let root = tempfile::tempdir().unwrap();
-    let config = parse_config(
-        &json!({"clients":{"codex":{"provider":"b","format":"openai"},"openai":{"provider":"b","format":"openai"},"anthropic":{"provider":"b","format":"openai"}},"providers":{
-            "a":{"base_url":a.url,"auth":"none","models":{"worker":{}}},
-            "b":{"base_url":b.url,"auth":"none","catalog":{"path":"/models","format":"openai"}}
-        },"routes":[
-            {"path":"/models","action":"catalog"},
-            {"action":"model"}
-        ]})
-        .to_string(),
-        root.path(),
-    )
-    .unwrap();
-    let gateway = serve(model_router::router(config).unwrap()).await;
-    let c = client();
-    let first: Value = c
-        .post(format!("{}/responses", gateway.url))
-        .json(&json!({"model":"worker"}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(first["provider"], "a");
-    let refresh = c
+    let gateway = serve_router(json!({
+        "clients": {"openai": {"provider": "b"}},
+        "providers": {
+            "a": {"base_url": a.url, "auth": "none", "models": {"worker": {}}},
+            "b": {"base_url": b.url, "auth": "none", "catalog": {"path": "/models", "format": "openai"}}
+        },
+        "routes": [{"path": "/models", "action": "catalog"}, {"action": "model"}]
+    })).await;
+    let client = http_client();
+    let assert_owner = async || {
+        let response: Value = client
+            .post(format!("{}/responses", gateway.url))
+            .json(&json!({"model": "worker"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(response["provider"], "a");
+    };
+    assert_owner().await;
+    let refresh = client
         .get(format!("{}/models", gateway.url))
         .send()
         .await
         .unwrap();
     assert_eq!(refresh.status(), StatusCode::SERVICE_UNAVAILABLE);
-    let last: Value = c
-        .post(format!("{}/responses", gateway.url))
-        .json(&json!({"model":"worker"}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    assert_eq!(
-        last["provider"],
-        "a",
-        "refresh status: {}",
-        refresh.status()
-    );
+    assert_owner().await;
 }
 
 #[tokio::test]
@@ -86,24 +66,13 @@ async fn sse_content_type_is_case_insensitive() {
         }
     }))
     .await;
-    let root = tempfile::tempdir().unwrap();
-    let config = parse_config(
-        &json!({
-            "clients":{"codex":{"provider":"a"},"openai":{"provider":"a"},"anthropic":{"provider":"a"}},"providers": {
-                "a": {
-                    "base_url": backend.url,
-                    "auth": "none",
-                    "models": {"worker": {}}
-                }
-            },
-            "routes": [{"action": "model"}]
-        })
-        .to_string(),
-        root.path(),
-    )
-    .unwrap();
-    let gateway = serve(model_router::router(config).unwrap()).await;
-    let response = client()
+    let gateway = serve_router(json!({
+        "clients": {"codex": {"provider": "a"}},
+        "providers": {"a": {"base_url": backend.url, "auth": "none", "models": {"worker": {}}}},
+        "routes": [{"action": "model"}]
+    }))
+    .await;
+    let response = http_client()
         .post(format!("{}/responses", gateway.url))
         .header("originator", "codex_cli_rs")
         .json(&json!({"model": "worker", "input": [], "stream": true}))

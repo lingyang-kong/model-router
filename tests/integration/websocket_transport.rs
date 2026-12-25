@@ -4,7 +4,7 @@ use std::sync::{
 };
 use std::time::Duration;
 
-use crate::common::{Server, parse_config, serve};
+use crate::common::{Server, codex_ws_request, http_client, serve, serve_router};
 use axum::{
     Router,
     body::to_bytes,
@@ -13,7 +13,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use futures_util::{SinkExt, StreamExt};
-use model_router::router;
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
 use tokio::time::timeout;
@@ -22,6 +21,10 @@ use tokio_tungstenite::{
     tungstenite::{self, client::IntoClientRequest},
 };
 
+type Socket =
+    tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+type RecordedRequest = (bool, Option<String>, Value);
+
 #[derive(Clone)]
 struct Backend {
     name: &'static str,
@@ -29,9 +32,8 @@ struct Backend {
     upgrades: Arc<AtomicUsize>,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
     hints: Arc<Mutex<Vec<Option<String>>>>,
-    live: Option<Arc<LiveConnections>>,
+    live: Arc<LiveConnections>,
 }
-type RecordedRequest = (bool, Option<String>, Value);
 
 #[derive(Default)]
 struct LiveConnections {
@@ -46,6 +48,63 @@ impl Drop for LiveConnection {
         self.0.count.fetch_sub(1, Ordering::SeqCst);
         self.0.closed.notify_one();
     }
+}
+
+fn websocket_provider(server: &Server, model: &str) -> Value {
+    json!({
+        "base_url": server.url, "auth": "none",
+        "capabilities": {"websocket": true}, "models": {model: {}}
+    })
+}
+
+async fn connect(request: tungstenite::handshake::client::Request) -> Socket {
+    connect_async(request).await.unwrap().0
+}
+
+async fn send(socket: &mut Socket, message: tungstenite::Message) {
+    socket.send(message).await.unwrap();
+}
+
+async fn send_json(socket: &mut Socket, value: Value) {
+    send(socket, tungstenite::Message::Text(value.to_string().into())).await;
+}
+
+async fn recv_json(socket: &mut Socket) -> Value {
+    serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data()).unwrap()
+}
+
+async fn turn_body(socket: &mut Socket, body: Value) -> Vec<Value> {
+    send_json(socket, body).await;
+    timeout(Duration::from_secs(3), async {
+        let mut events = Vec::new();
+        loop {
+            let event = recv_json(socket).await;
+            let done = matches!(event["type"].as_str(), Some("response.completed" | "error"));
+            events.push(event);
+            if done {
+                return events;
+            }
+        }
+    })
+    .await
+    .unwrap()
+}
+
+async fn turn(socket: &mut Socket, model: &str) -> Vec<Value> {
+    turn_body(
+        socket,
+        json!({"type":"response.create","model":model,"input":[],"stream_id":"lane"}),
+    )
+    .await
+}
+
+async fn assert_closed(socket: &mut Socket) {
+    let close = timeout(Duration::from_secs(2), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(close.is_close());
 }
 
 #[tokio::test]
@@ -73,30 +132,20 @@ async fn upstream_close_racing_opaque_and_pong_frames_ends_session() {
             }
         }))
         .await;
-        let root = tempfile::tempdir().unwrap();
-        let config = parse_config(&json!({
-            "clients":{"codex":{"provider":"primary"},"openai":{"provider":"primary"},"anthropic":{"provider":"primary"}},
-            "providers":{"primary":{"base_url":primary.url,"auth":"none","capabilities":{"websocket":true},"models":{"primary":{}}}},
+        let gateway = serve_router(json!({
+            "clients": {"codex": {"provider": "primary"}},
+            "providers":{"primary": websocket_provider(&primary, "primary")},
             "routes":[{"action":"model"}]
-        }).to_string(), root.path()).unwrap();
-        let gateway = serve(router(config).unwrap()).await;
+        }))
+        .await;
         for i in 0..80 {
-            let mut request = format!("{}/responses", gateway.url.replace("http:", "ws:"))
-                .into_client_request()
-                .unwrap();
-            request
-                .headers_mut()
-                .insert("originator", "codex_cli_rs".parse().unwrap());
-            request
-                .headers_mut()
-                .insert("x-codex-routing-hint", "model=primary".parse().unwrap());
-            let (mut socket, _) = connect_async(request).await.unwrap();
+            let mut socket = connect(codex_ws_request(&gateway, Some("primary"))).await;
             let frame = if i % 2 == 0 {
                 tungstenite::Message::Text("opaque frame".into())
             } else {
                 tungstenite::Message::Pong(vec![1, 2].into())
             };
-            socket.send(frame).await.unwrap();
+            send(&mut socket, frame).await;
             close.notify_one();
             let received = timeout(Duration::from_secs(2), socket.next())
                 .await
@@ -159,28 +208,13 @@ async fn original_response_loss(eof: bool, started: bool, concurrent: bool, stre
             }
         })
     })).await;
-    let root = tempfile::tempdir().unwrap();
-    let config = parse_config(
-        &json!({
-            "providers":{
-                "primary":{"base_url":primary.url,"auth":"none","capabilities":{"websocket":true},"models":{"primary":{}}}
-            },"routes":[{"action":"model"}]
-        })
-        .to_string(),
-        root.path(),
-    )
-    .unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let mut request = format!("{}/responses", gateway.url.replace("http:", "ws:"))
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("originator", "codex_cli_rs".parse().unwrap());
-    request
-        .headers_mut()
-        .insert("x-codex-routing-hint", "model=primary".parse().unwrap());
-    let (mut socket, _) = connect_async(request).await.unwrap();
+    let gateway = serve_router(json!({
+        "providers":{
+            "primary": websocket_provider(&primary, "primary")
+        },"routes":[{"action":"model"}]
+    }))
+    .await;
+    let mut socket = connect(codex_ws_request(&gateway, Some("primary"))).await;
     assert_eq!(
         turn(&mut socket, "missing").await.last().unwrap()["type"],
         "error"
@@ -190,10 +224,7 @@ async fn original_response_loss(eof: bool, started: bool, concurrent: bool, stre
         if stream_ids {
             request["stream_id"] = json!(format!("lane_{i}"));
         }
-        socket
-            .send(tungstenite::Message::Text(request.to_string().into()))
-            .await
-            .unwrap();
+        send_json(&mut socket, request).await;
     }
     let mut created = 0;
     let mut completed = 0;
@@ -267,22 +298,12 @@ async fn idle_upstream_loss_after_local_reply_ends_session() {
                 }
             }))
             .await;
-            let root = tempfile::tempdir().unwrap();
-            let config = parse_config(&json!({
-                "providers":{"primary":{"base_url":primary.url,"auth":"none","capabilities":{"websocket":true},"models":{"primary":{}}}},
+            let gateway = serve_router(json!({
+                "providers":{"primary": websocket_provider(&primary, "primary")},
                 "routes":[{"action":"model"}]
-            }).to_string(), root.path()).unwrap();
-            let gateway = serve(router(config).unwrap()).await;
-            let mut request = format!("{}/responses", gateway.url.replace("http:", "ws:"))
-                .into_client_request()
-                .unwrap();
-            request
-                .headers_mut()
-                .insert("originator", "codex_cli_rs".parse().unwrap());
-            request
-                .headers_mut()
-                .insert("x-codex-routing-hint", "model=primary".parse().unwrap());
-            let (mut socket, _) = connect_async(request).await.unwrap();
+            }))
+            .await;
+            let mut socket = connect(codex_ws_request(&gateway, Some("primary"))).await;
             if let Some(terminal) = terminal {
                 assert_eq!(
                     turn(&mut socket, "primary").await.last().unwrap()["type"],
@@ -323,19 +344,18 @@ async fn endpoint(State(state): State<Backend>, request: Request) -> Response {
         .get("authorization")
         .map(|value| value.to_str().unwrap().to_owned());
     if request.headers().contains_key("upgrade") {
-        if let Some(live) = &state.live {
-            timeout(Duration::from_secs(2), async {
-                loop {
-                    let closed = live.closed.notified();
-                    if live.count.load(Ordering::SeqCst) == 0 {
-                        break;
-                    }
-                    closed.await;
+        let live = &state.live;
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let closed = live.closed.notified();
+                if live.count.load(Ordering::SeqCst) == 0 {
+                    break;
                 }
-            })
-            .await
-            .expect("old upstream remained open while switching providers");
-        }
+                closed.await;
+            }
+        })
+        .await
+        .expect("old upstream remained open while switching providers");
         state.upgrades.fetch_add(1, Ordering::Relaxed);
         state.hints.lock().unwrap().push(
             request
@@ -356,10 +376,8 @@ async fn endpoint(State(state): State<Backend>, request: Request) -> Response {
             .await
             .unwrap()
             .on_upgrade(move |mut socket| async move {
-                let _live = state.live.clone().map(|live| {
-                    assert_eq!(live.count.fetch_add(1, Ordering::SeqCst), 0);
-                    LiveConnection(live)
-                });
+                assert_eq!(state.live.count.fetch_add(1, Ordering::SeqCst), 0);
+                let _live = LiveConnection(state.live);
                 while let Some(Ok(message)) = socket.recv().await {
                     match message {
                         Message::Text(text) => {
@@ -403,15 +421,19 @@ async fn endpoint(State(state): State<Backend>, request: Request) -> Response {
 
 struct Fixture {
     gateway: Server,
-    _servers: Vec<Server>,
+    _servers: [Server; 2],
     a: Backend,
     b: Backend,
 }
+
 async fn fixture(second: StatusCode) -> Fixture {
-    fixture_with_handshakes(StatusCode::SWITCHING_PROTOCOLS, second).await
+    fixture_with_handshakes(StatusCode::SWITCHING_PROTOCOLS, Some(second)).await
 }
 
-async fn fixture_with_handshakes(first: StatusCode, second: StatusCode) -> Fixture {
+async fn fixture_with_handshakes(
+    first: StatusCode,
+    worker_handshake: Option<StatusCode>,
+) -> Fixture {
     let live = Arc::new(LiveConnections::default());
     let backend = |name, handshake| Backend {
         name,
@@ -419,108 +441,63 @@ async fn fixture_with_handshakes(first: StatusCode, second: StatusCode) -> Fixtu
         upgrades: Arc::default(),
         requests: Arc::default(),
         hints: Arc::default(),
-        live: Some(Arc::clone(&live)),
+        live: Arc::clone(&live),
     };
     let a = backend("a", first);
-    let b = backend("b", second);
+    let b = backend(
+        "b",
+        worker_handshake.unwrap_or(StatusCode::SWITCHING_PROTOCOLS),
+    );
     let first = serve(Router::new().fallback(endpoint).with_state(a.clone())).await;
     let second = serve(Router::new().fallback(endpoint).with_state(b.clone())).await;
-    let root = tempfile::tempdir().unwrap();
-    let config = parse_config(
-        &json!({"clients":{"codex":{"provider":"primary"},"openai":{"provider":"primary"},"anthropic":{"provider":"primary"}},"providers":{
-        "primary":{"base_url":first.url,"auth":"passthrough","capabilities":{"websocket":true},"models":{"gpt-test":{}}},
-        "custom":{"base_url":format!("{}/v1",second.url),"auth":"none","capabilities":{"websocket":true},"models":{"worker":{}}}
-    },"routes":[
-        {"path":"/responses","action":"model"},
-        {"path":"/raw","action":"forward","provider":"custom"}
-    ]})
-        .to_string(),
-        root.path(),
-    )
-    .unwrap();
+    let mut worker = json!({
+        "base_url": format!("{}/v1", second.url), "auth": "none", "models": {"worker": {}}
+    });
+    if worker_handshake.is_some() {
+        worker["capabilities"] = json!({"websocket": true});
+    }
+    let gateway = serve_router(json!({
+        "clients": {"codex": {"provider": "primary"}},
+        "providers": {
+            "primary": {
+                "base_url": first.url, "auth": "passthrough",
+                "capabilities": {"websocket": true}, "models": {"gpt-test": {}}
+            },
+            "custom": worker
+        },
+        "routes": [
+            {"path": "/responses", "action": "model"},
+            {"path": "/raw", "action": "forward", "provider": "custom"}
+        ]
+    }))
+    .await;
     Fixture {
-        gateway: serve(router(config).unwrap()).await,
-        _servers: vec![first, second],
+        gateway,
+        _servers: [first, second],
         a,
         b,
     }
 }
 
-fn handshake(fixture: &Fixture, model: Option<&str>) -> tungstenite::handshake::client::Request {
-    let mut request = (fixture.gateway.url.replace("http:", "ws:") + "/responses")
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("originator", "codex_cli_rs".parse().unwrap());
+fn handshake(f: &Fixture, model: Option<&str>) -> tungstenite::handshake::client::Request {
+    let mut request = codex_ws_request(&f.gateway, model);
     request
         .headers_mut()
         .insert("authorization", "Bearer primary-secret".parse().unwrap());
-    if let Some(model) = model {
-        request.headers_mut().insert(
-            "x-codex-routing-hint",
-            format!("model={model}").parse().unwrap(),
-        );
-    } else {
-        request
-            .headers_mut()
-            .insert("originator", "codex_cli_rs".parse().unwrap());
-    }
     request
-}
-
-async fn turn<S>(socket: &mut tokio_tungstenite::WebSocketStream<S>, model: &str) -> Vec<Value>
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    socket
-        .send(tungstenite::Message::Text(
-            json!({"type":"response.create","model":model,"input":[],"stream_id":"lane"})
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
-    timeout(Duration::from_secs(3), async {
-        let mut events = Vec::new();
-        loop {
-            let event: Value =
-                serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data()).unwrap();
-            let done = matches!(event["type"].as_str(), Some("response.completed" | "error"));
-            events.push(event);
-            if done {
-                return events;
-            }
-        }
-    })
-    .await
-    .unwrap()
 }
 
 #[tokio::test]
 async fn switches_between_websocket_providers_without_sending_worker_to_primary() {
     let f = fixture(StatusCode::SWITCHING_PROTOCOLS).await;
-    let (mut socket, _) = connect_async(handshake(&f, Some("gpt-test")))
-        .await
-        .unwrap();
+    let mut socket = connect(handshake(&f, Some("gpt-test"))).await;
     for model in ["gpt-test", "worker", "worker", "gpt-test"] {
         let response = if model == "worker" && f.b.requests.lock().unwrap().len() == 1 {
-            socket.send(tungstenite::Message::Text(json!({"type":"response.create","model":"worker","previous_response_id":"resp_b","input":[],"stream_id":"lane"}).to_string().into())).await.unwrap();
-            timeout(Duration::from_secs(3), async {
-                let mut result = Vec::new();
-                loop {
-                    let event: Value =
-                        serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data())
-                            .unwrap();
-                    let done = event["type"] == "response.completed" || event["type"] == "error";
-                    result.push(event);
-                    if done {
-                        break result;
-                    }
-                }
-            })
+            turn_body(
+                &mut socket,
+                json!({"type":"response.create","model":"worker","previous_response_id":"resp_b","input":[],"stream_id":"lane"}),
+            )
             .await
-            .unwrap()
         } else {
             turn(&mut socket, model).await
         };
@@ -549,33 +526,14 @@ async fn switches_between_websocket_providers_without_sending_worker_to_primary(
 #[tokio::test]
 async fn missing_model_after_switch_uses_original_handshake_model() {
     let f = fixture(StatusCode::SWITCHING_PROTOCOLS).await;
-    let (mut socket, _) = connect_async(handshake(&f, Some("gpt-test")))
-        .await
-        .unwrap();
+    let mut socket = connect(handshake(&f, Some("gpt-test"))).await;
     assert_eq!(
         turn(&mut socket, "worker").await.last().unwrap()["response"]["model"],
         "worker"
     );
-    socket
-        .send(tungstenite::Message::Text(
-            json!({"type":"response.create","input":[]})
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
-    timeout(Duration::from_secs(3), async {
-        loop {
-            let event: Value =
-                serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data()).unwrap();
-            if event["type"] == "response.completed" {
-                break;
-            }
-            assert_ne!(event["type"], "error");
-        }
-    })
-    .await
-    .unwrap();
+    let events = turn_body(&mut socket, json!({"type":"response.create","input":[]})).await;
+    assert_eq!(events.last().unwrap()["type"], "response.completed");
+    assert!(events.iter().all(|event| event["type"] != "error"));
     assert_eq!(f.a.upgrades.load(Ordering::Relaxed), 2);
     assert_eq!(f.b.requests.lock().unwrap().len(), 1);
     assert_eq!(f.a.requests.lock().unwrap().len(), 1);
@@ -584,28 +542,11 @@ async fn missing_model_after_switch_uses_original_handshake_model() {
 #[tokio::test]
 async fn model_less_return_to_fallback_does_not_reuse_switched_model_hint() {
     let f = fixture(StatusCode::SWITCHING_PROTOCOLS).await;
-    let (mut socket, _) = connect_async(handshake(&f, None)).await.unwrap();
+    let mut socket = connect(handshake(&f, None)).await;
     turn(&mut socket, "worker").await;
-    socket
-        .send(tungstenite::Message::Text(
-            json!({"type":"response.create","input":[]})
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
-    timeout(Duration::from_secs(3), async {
-        loop {
-            let event: Value =
-                serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data()).unwrap();
-            if event["type"] == "response.completed" {
-                break;
-            }
-            assert_ne!(event["type"], "error");
-        }
-    })
-    .await
-    .unwrap();
+    let events = turn_body(&mut socket, json!({"type":"response.create","input":[]})).await;
+    assert_eq!(events.last().unwrap()["type"], "response.completed");
+    assert!(events.iter().all(|event| event["type"] != "error"));
     assert_eq!(f.a.upgrades.load(Ordering::Relaxed), 2);
     assert_eq!(*f.a.hints.lock().unwrap(), [None, None]);
     assert_eq!(f.a.requests.lock().unwrap().len(), 1);
@@ -614,26 +555,11 @@ async fn model_less_return_to_fallback_does_not_reuse_switched_model_hint() {
 #[tokio::test]
 async fn opaque_json_without_model_stays_on_current_provider() {
     let f = fixture(StatusCode::SWITCHING_PROTOCOLS).await;
-    let (mut socket, _) = connect_async(handshake(&f, Some("gpt-test")))
-        .await
-        .unwrap();
+    let mut socket = connect(handshake(&f, Some("gpt-test"))).await;
     turn(&mut socket, "worker").await;
     let control = json!({"type":"session.custom_control","payload":{"value":42}});
-    socket
-        .send(tungstenite::Message::Text(control.to_string().into()))
-        .await
-        .unwrap();
-    timeout(Duration::from_secs(2), async {
-        loop {
-            let event: Value =
-                serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data()).unwrap();
-            if event["type"] == "response.completed" {
-                break;
-            }
-        }
-    })
-    .await
-    .unwrap();
+    let events = turn_body(&mut socket, control.clone()).await;
+    assert_eq!(events.last().unwrap()["type"], "response.completed");
     assert_eq!(f.a.upgrades.load(Ordering::Relaxed), 1);
     assert_eq!(f.b.upgrades.load(Ordering::Relaxed), 1);
     assert!(f.a.requests.lock().unwrap().is_empty());
@@ -689,7 +615,7 @@ async fn initial_auth_and_transient_upgrade_failures_preserve_status() {
 async fn no_hint_rejects_unsupported_route_fallback_before_upgrade() {
     let f = fixture_with_handshakes(
         StatusCode::METHOD_NOT_ALLOWED,
-        StatusCode::SWITCHING_PROTOCOLS,
+        Some(StatusCode::SWITCHING_PROTOCOLS),
     )
     .await;
     let tungstenite::Error::Http(response) = connect_async(handshake(&f, None)).await.unwrap_err()
@@ -726,10 +652,7 @@ async fn client_can_explicitly_retry_http_after_websocket_upgrade_is_rejected() 
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert!(f.b.requests.lock().unwrap().is_empty());
 
-    let response = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap()
+    let response = http_client()
         .post(format!("{}/responses", f.gateway.url))
         .header("originator", "codex_cli_rs")
         .json(&json!({"model":"worker","input":[]}))
@@ -768,9 +691,7 @@ async fn opted_in_upgrade_failures_preserve_errors_on_fresh_and_reused_sockets()
             let body: Value = serde_json::from_slice(response.body().as_ref().unwrap()).unwrap();
             assert_eq!(body, handshake_error(status));
         }
-        let (mut socket, _) = connect_async(handshake(&f, Some("gpt-test")))
-            .await
-            .unwrap();
+        let mut socket = connect(handshake(&f, Some("gpt-test"))).await;
         let events = turn(&mut socket, "worker").await;
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["type"], "error");
@@ -786,44 +707,25 @@ async fn opted_in_upgrade_failures_preserve_errors_on_fresh_and_reused_sockets()
 
 #[tokio::test]
 async fn http_default_closes_reused_socket_and_rejects_initial_upgrade() {
-    let f = fixture(StatusCode::SWITCHING_PROTOCOLS).await;
-    let root = tempfile::tempdir().unwrap();
-    let config = parse_config(&json!({"clients":{"codex":{"provider":"primary"},"openai":{"provider":"primary"},"anthropic":{"provider":"primary"}},"providers":{
-        "primary":{"base_url":f._servers[0].url,"auth":"passthrough","capabilities":{"websocket":true},"models":{"gpt-test":{}}},
-        "custom":{"base_url":format!("{}/v1",f._servers[1].url),"auth":"none","models":{"worker":{}}}
-    },"routes":[{"path":"/responses","action":"model"}]}).to_string(), root.path()).unwrap();
-    let configured = serve(router(config).unwrap()).await;
-    let mut request = handshake(&f, Some("gpt-test"));
-    *request.uri_mut() = (configured.url.replace("http:", "ws:") + "/responses")
-        .parse()
-        .unwrap();
-    let (mut socket, _) = connect_async(request).await.unwrap();
-    socket
-        .send(tungstenite::Message::Text(
-            json!({"type":"response.create","model":"worker","input":[]})
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
+    let f = fixture_with_handshakes(StatusCode::SWITCHING_PROTOCOLS, None).await;
+    let mut socket = connect(handshake(&f, Some("gpt-test"))).await;
+    send_json(
+        &mut socket,
+        json!({"type":"response.create","model":"worker","input":[]}),
+    )
+    .await;
     assert_closed(&mut socket).await;
     assert_eq!(f.b.upgrades.load(Ordering::Relaxed), 0);
     assert!(f.b.requests.lock().unwrap().is_empty());
-    let mut request = handshake(&f, Some("worker"));
-    *request.uri_mut() = (configured.url.replace("http:", "ws:") + "/responses")
-        .parse()
-        .unwrap();
+    let request = handshake(&f, Some("worker"));
     let tungstenite::Error::Http(response) = connect_async(request).await.unwrap_err() else {
         panic!("Expected HTTP rejection before upgrade");
     };
     assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
     assert_eq!(f.b.upgrades.load(Ordering::Relaxed), 0);
     assert!(f.b.requests.lock().unwrap().is_empty());
-    let response = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap()
-        .post(format!("{}/responses", configured.url))
+    let response = http_client()
+        .post(format!("{}/responses", f.gateway.url))
         .header("originator", "codex_cli_rs")
         .json(&json!({"model":"worker","input":[]}))
         .send()
@@ -841,31 +743,20 @@ async fn http_default_closes_reused_socket_and_rejects_initial_upgrade() {
     assert_eq!(requests[0].2["model"], "worker");
 }
 
-async fn assert_closed<S>(socket: &mut tokio_tungstenite::WebSocketStream<S>)
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
-{
-    let close = timeout(Duration::from_secs(2), socket.next())
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    assert!(close.is_close());
-}
-
 #[tokio::test]
 async fn switching_websocket_provider_rejects_previous_response_id_and_accepts_full_input() {
     let f = fixture(StatusCode::SWITCHING_PROTOCOLS).await;
-    let (mut socket, _) = connect_async(handshake(&f, Some("gpt-test")))
-        .await
-        .unwrap();
-    socket.send(tungstenite::Message::Text(json!({"type":"response.create","model":"worker","previous_response_id":"gpt-response","input":[]}).to_string().into())).await.unwrap();
-    let event: Value =
-        serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data()).unwrap();
+    let mut socket = connect(handshake(&f, Some("gpt-test"))).await;
+    send_json(
+        &mut socket,
+        json!({"type":"response.create","model":"worker","previous_response_id":"gpt-response","input":[]}),
+    )
+    .await;
+    let event = recv_json(&mut socket).await;
     assert_eq!(event["error"]["code"], "previous_response_not_found");
     assert!(f.b.requests.lock().unwrap().is_empty());
     assert_eq!(f.b.upgrades.load(Ordering::Relaxed), 0);
-    assert_eq!(f.a.live.as_ref().unwrap().count.load(Ordering::SeqCst), 1);
+    assert_eq!(f.a.live.count.load(Ordering::SeqCst), 1);
     assert_eq!(
         turn(&mut socket, "worker").await.last().unwrap()["response"]["model"],
         "worker"
@@ -876,24 +767,18 @@ async fn switching_websocket_provider_rejects_previous_response_id_and_accepts_f
 #[tokio::test]
 async fn pipelined_local_error_survives_following_provider_switch() {
     let f = fixture(StatusCode::SWITCHING_PROTOCOLS).await;
-    let (mut socket, _) = connect_async(handshake(&f, Some("gpt-test")))
-        .await
-        .unwrap();
+    let mut socket = connect(handshake(&f, Some("gpt-test"))).await;
     for body in [
         json!({"type":"response.create","model":"worker","previous_response_id":"stale","stream_id":"stale","input":[]}),
         json!({"type":"response.create","model":"worker","stream_id":"replay","input":[]}),
     ] {
-        socket
-            .send(tungstenite::Message::Text(body.to_string().into()))
-            .await
-            .unwrap();
+        send_json(&mut socket, body).await;
     }
     let (error, completed) = timeout(Duration::from_secs(3), async {
         let mut error = None;
         let mut completed = None;
         while error.is_none() || completed.is_none() {
-            let event: Value =
-                serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data()).unwrap();
+            let event = recv_json(&mut socket).await;
             match event["type"].as_str() {
                 Some("error") => error = Some(event),
                 Some("response.completed") => completed = Some(event),
@@ -964,46 +849,42 @@ async fn local_summary_finishes_during_switched_handshake() {
         }
     }))
     .await;
-    let root = tempfile::tempdir().unwrap();
-    let config = parse_config(&json!({
-        "clients":{"codex":{"provider":"primary"},"openai":{"provider":"primary"},"anthropic":{"provider":"primary"}},
+    let gateway = serve_router(json!({
+        "clients": {"codex": {"provider": "primary"}},
         "providers":{
             "primary":{"base_url":primary.url,"auth":"none","models":{"primary":{}},"capabilities":{"websocket":true,"compaction_trigger":false}},
-            "worker":{"base_url":worker.url,"auth":"none","capabilities":{"websocket":true},"models":{"worker":{}}}
+            "worker": websocket_provider(&worker, "worker")
         },
         "routes":[{"action":"model"}]
-    }).to_string(), root.path()).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let mut request = format!("{}/responses", gateway.url.replace("http:", "ws:"))
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("originator", "codex_cli_rs".parse().unwrap());
-    request
-        .headers_mut()
-        .insert("x-codex-routing-hint", "model=primary".parse().unwrap());
-    let (mut socket, _) = connect_async(request).await.unwrap();
-    socket.send(tungstenite::Message::Text(json!({"type":"response.create","model":"primary","stream_id":"summary","input":[{"type":"message","role":"user","content":"history"},{"type":"compaction_trigger"}]}).to_string().into())).await.unwrap();
+    }))
+    .await;
+    let mut socket = connect(codex_ws_request(&gateway, Some("primary"))).await;
+    send_json(
+        &mut socket,
+        json!({
+            "type": "response.create", "model": "primary", "stream_id": "summary",
+            "input": [
+                {"type": "message", "role": "user", "content": "history"},
+                {"type": "compaction_trigger"}
+            ]
+        }),
+    )
+    .await;
     timeout(Duration::from_secs(2), summary_started.notified())
         .await
         .expect("summary did not start");
-    socket
-        .send(tungstenite::Message::Text(
-            json!({"type":"response.create","model":"worker","stream_id":"switched","input":[]})
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
+    send_json(
+        &mut socket,
+        json!({"type":"response.create","model":"worker","stream_id":"switched","input":[]}),
+    )
+    .await;
     timeout(Duration::from_secs(2), switch_started.notified())
         .await
         .expect("switched handshake did not start");
     summary_release.notify_one();
     timeout(Duration::from_secs(2), async {
         loop {
-            let event: Value =
-                serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data()).unwrap();
+            let event = recv_json(&mut socket).await;
             assert_ne!(event["type"], "error", "{event}");
             if event["type"] == "response.completed" {
                 assert_eq!(event["stream_id"], "summary");
@@ -1014,15 +895,9 @@ async fn local_summary_finishes_during_switched_handshake() {
     .await
     .expect("summary was lost or blocked during switched handshake");
     switch_release.notify_one();
-    let event: Value = serde_json::from_slice(
-        &timeout(Duration::from_secs(2), socket.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-            .into_data(),
-    )
-    .unwrap();
+    let event = timeout(Duration::from_secs(2), recv_json(&mut socket))
+        .await
+        .unwrap();
     assert_eq!(event["type"], "response.completed");
     assert_eq!(event["stream_id"], "switched");
 }
@@ -1077,53 +952,36 @@ async fn requests_buffered_during_switch_are_delivered_once_in_order() {
         }
     }))
     .await;
-    let root = tempfile::tempdir().unwrap();
-    let config = parse_config(&json!({
-        "clients":{"codex":{"provider":"primary"},"openai":{"provider":"primary"},"anthropic":{"provider":"primary"}},
+    let gateway = serve_router(json!({
+        "clients": {"codex": {"provider": "primary"}},
         "providers":{
-            "primary":{"base_url":primary.url,"auth":"none","capabilities":{"websocket":true},"models":{"primary":{}}},
-            "worker":{"base_url":worker.url,"auth":"none","capabilities":{"websocket":true},"models":{"worker":{}}}
+            "primary": websocket_provider(&primary, "primary"),
+            "worker": websocket_provider(&worker, "worker")
         },
         "routes":[{"action":"model"}]
-    }).to_string(), root.path()).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let mut request = format!("{}/responses", gateway.url.replace("http:", "ws:"))
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("originator", "codex_cli_rs".parse().unwrap());
-    request
-        .headers_mut()
-        .insert("x-codex-routing-hint", "model=primary".parse().unwrap());
-    let (mut socket, _) = connect_async(request).await.unwrap();
-    socket
-        .send(tungstenite::Message::Text(
-            json!({"type":"response.create","model":"worker","stream_id":"first","input":[]})
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
+    }))
+    .await;
+    let mut socket = connect(codex_ws_request(&gateway, Some("primary"))).await;
+    send_json(
+        &mut socket,
+        json!({"type":"response.create","model":"worker","stream_id":"first","input":[]}),
+    )
+    .await;
     timeout(Duration::from_secs(2), started.notified())
         .await
         .expect("switched handshake did not start");
     for id in ["second", "third"] {
-        socket
-            .send(tungstenite::Message::Text(
-                json!({"type":"response.create","model":"worker","stream_id":id,"input":[]})
-                    .to_string()
-                    .into(),
-            ))
-            .await
-            .unwrap();
+        send_json(
+            &mut socket,
+            json!({"type":"response.create","model":"worker","stream_id":id,"input":[]}),
+        )
+        .await;
     }
     release.notify_one();
     let received = timeout(Duration::from_secs(2), async {
         let mut ids = Vec::new();
         while ids.len() < 3 {
-            let event: Value =
-                serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data()).unwrap();
+            let event = recv_json(&mut socket).await;
             if event["type"] == "response.completed" {
                 ids.push(event["stream_id"].as_str().unwrap().to_owned());
             } else {
@@ -1185,33 +1043,17 @@ async fn partly_written_response_survives_provider_switch() {
         }
     }))
     .await;
-    let root = tempfile::tempdir().unwrap();
-    let config = parse_config(
-        &json!({
-            "providers":{
-                "primary":{"base_url":primary.url,"auth":"none","capabilities":{"websocket":true},"models":{"primary":{}}},
-                "worker":{"base_url":worker.url,"auth":"none","capabilities":{"websocket":true},"models":{"worker":{}}}
-            },
-            "routes":[{"action":"model"}]
-        })
-        .to_string(),
-        root.path(),
-    )
-    .unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let mut request = format!("{}/responses", gateway.url.replace("http:", "ws:"))
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("originator", "codex_cli_rs".parse().unwrap());
-    request
-        .headers_mut()
-        .insert("x-codex-routing-hint", "model=primary".parse().unwrap());
-    let (mut socket, _) = connect_async(request).await.unwrap();
+    let gateway = serve_router(json!({
+        "providers":{
+            "primary": websocket_provider(&primary, "primary"),
+            "worker": websocket_provider(&worker, "worker")
+        },
+        "routes":[{"action":"model"}]
+    }))
+    .await;
+    let mut socket = connect(codex_ws_request(&gateway, Some("primary"))).await;
     send_response.notify_one();
     timeout(Duration::from_secs(10), async {
-        // Read only the start of the large frame so the downstream write stalls.
         let mut header = [0; 10];
         socket.get_mut().read_exact(&mut header).await.unwrap();
         assert_eq!(&header[..2], &[0x82, 127]);
@@ -1220,21 +1062,17 @@ async fn partly_written_response_survives_provider_switch() {
         let mut payload = [0; 1024];
         socket.get_mut().read_exact(&mut payload).await.unwrap();
         assert!(payload.iter().all(|byte| *byte == 7));
-        socket
-            .send(tungstenite::Message::Text(
-                json!({"type":"response.create","model":"worker","input":[]})
-                    .to_string()
-                    .into(),
-            ))
-            .await
-            .unwrap();
+        send_json(
+            &mut socket,
+            json!({"type":"response.create","model":"worker","input":[]}),
+        )
+        .await;
         switched.notified().await;
         for _ in 1..size / payload.len() {
             socket.get_mut().read_exact(&mut payload).await.unwrap();
             assert!(payload.iter().all(|byte| *byte == 7));
         }
-        let response: Value =
-            serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data()).unwrap();
+        let response = recv_json(&mut socket).await;
         assert_eq!(response["type"], "response.completed");
     })
     .await
@@ -1269,48 +1107,26 @@ async fn blocked_upstream_write_allows_local_reply_and_preserves_request_order()
         }
     }))
     .await;
-    let root = tempfile::tempdir().unwrap();
-    let config = parse_config(
-        &json!({
-            "providers":{"primary":{"base_url":primary.url,"auth":"none","capabilities":{"websocket":true},"models":{"primary":{}}}},
-            "routes":[{"action":"model"}]
-        })
-        .to_string(),
-        root.path(),
-    )
-    .unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let mut request = format!("{}/responses", gateway.url.replace("http:", "ws:"))
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("originator", "codex_cli_rs".parse().unwrap());
-    request
-        .headers_mut()
-        .insert("x-codex-routing-hint", "model=primary".parse().unwrap());
-    let (mut socket, _) = connect_async(request).await.unwrap();
+    let gateway = serve_router(json!({
+        "providers":{"primary": websocket_provider(&primary, "primary")},
+        "routes":[{"action":"model"}]
+    }))
+    .await;
+    let mut socket = connect(codex_ws_request(&gateway, Some("primary"))).await;
     timeout(Duration::from_secs(2), started.notified())
         .await
         .unwrap();
     let size = 16 * 1024 * 1024;
     timeout(Duration::from_secs(10), async {
         for byte in [1, 2] {
-            socket
-                .send(tungstenite::Message::Binary(vec![byte; size].into()))
-                .await
-                .unwrap();
+            send(
+                &mut socket,
+                tungstenite::Message::Binary(vec![byte; size].into()),
+            )
+            .await;
         }
-        socket
-            .send(tungstenite::Message::Text(
-                json!({"model":"missing","stream_id":"local"})
-                    .to_string()
-                    .into(),
-            ))
-            .await
-            .unwrap();
-        let event: Value =
-            serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data()).unwrap();
+        send_json(&mut socket, json!({"model":"missing","stream_id":"local"})).await;
+        let event = recv_json(&mut socket).await;
         assert_eq!(event["type"], "error");
         assert_eq!(event["stream_id"], "local");
         release.notify_one();
@@ -1344,7 +1160,6 @@ async fn provider_switch_cancels_blocked_old_writes_and_preserves_later_requests
                     .max_frame_size(32 * 1024 * 1024)
                     .on_upgrade(move |mut socket| async move {
                         old_started.notify_one();
-                        // Do not read while the relay sends large old-provider frames.
                         release_old.notified().await;
                         while socket.recv().await.is_some() {}
                     })
@@ -1382,30 +1197,15 @@ async fn provider_switch_cancels_blocked_old_writes_and_preserves_later_requests
         }
     }))
     .await;
-    let root = tempfile::tempdir().unwrap();
-    let config = parse_config(
-        &json!({
-            "providers":{
-                "primary":{"base_url":primary.url,"auth":"none","capabilities":{"websocket":true},"models":{"primary":{}}},
-                "worker":{"base_url":worker.url,"auth":"none","capabilities":{"websocket":true},"models":{"worker":{}}}
-            },
-            "routes":[{"action":"model"}]
-        })
-        .to_string(),
-        root.path(),
-    )
-    .unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let mut request = format!("{}/responses", gateway.url.replace("http:", "ws:"))
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("originator", "codex_cli_rs".parse().unwrap());
-    request
-        .headers_mut()
-        .insert("x-codex-routing-hint", "model=primary".parse().unwrap());
-    let (mut socket, _) = connect_async(request).await.unwrap();
+    let gateway = serve_router(json!({
+        "providers":{
+            "primary": websocket_provider(&primary, "primary"),
+            "worker": websocket_provider(&worker, "worker")
+        },
+        "routes":[{"action":"model"}]
+    }))
+    .await;
+    let mut socket = connect(codex_ws_request(&gateway, Some("primary"))).await;
     timeout(Duration::from_secs(2), old_started.notified())
         .await
         .unwrap();
@@ -1413,38 +1213,31 @@ async fn provider_switch_cancels_blocked_old_writes_and_preserves_later_requests
     let size = 16 * 1024 * 1024;
     timeout(Duration::from_secs(10), async {
         for byte in [1, 2] {
-            socket
-                .send(tungstenite::Message::Binary(vec![byte; size].into()))
-                .await
-                .unwrap();
+            send(
+                &mut socket,
+                tungstenite::Message::Binary(vec![byte; size].into()),
+            )
+            .await;
         }
-        socket
-            .send(tungstenite::Message::Text(
-                json!({"type":"response.create","model":"worker","stream_id":"first","input":[]})
-                    .to_string()
-                    .into(),
-            ))
-            .await
-            .unwrap();
+        send_json(
+            &mut socket,
+            json!({"type":"response.create","model":"worker","stream_id":"first","input":[]}),
+        )
+        .await;
         timeout(Duration::from_secs(3), worker_started.notified())
             .await
             .expect("provider switch waited for the old upstream to read");
 
-        // This request arrives while the replacement handshake is still pending.
-        socket
-            .send(tungstenite::Message::Text(
-                json!({"type":"response.create","model":"worker","stream_id":"second","input":[]})
-                    .to_string()
-                    .into(),
-            ))
-            .await
-            .unwrap();
+        send_json(
+            &mut socket,
+            json!({"type":"response.create","model":"worker","stream_id":"second","input":[]}),
+        )
+        .await;
         release_worker.notify_one();
 
         let mut completed = Vec::new();
         while completed.len() < 2 {
-            let event: Value =
-                serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data()).unwrap();
+            let event = recv_json(&mut socket).await;
             if event["type"] == "response.completed" {
                 completed.push(event["stream_id"].as_str().unwrap().to_owned());
             }
@@ -1455,7 +1248,6 @@ async fn provider_switch_cancels_blocked_old_writes_and_preserves_later_requests
     .await
     .expect("provider switch did not cancel blocked old writes");
 
-    // The old reader remains gated until the replacement has served both requests.
     release_old.notify_one();
 }
 
@@ -1483,7 +1275,6 @@ async fn downstream_close_cancels_blocked_initial_and_switched_upstream_writes()
                 async move {
                     ws.on_upgrade(move |mut socket| async move {
                         started.notify_one();
-                        // Retain the connection without reading until the client has closed.
                         release.notified().await;
                         let _ = socket.recv().await;
                     })
@@ -1491,49 +1282,31 @@ async fn downstream_close_cancels_blocked_initial_and_switched_upstream_writes()
             }
         }))
         .await;
-        let root = tempfile::tempdir().unwrap();
-        let config = parse_config(
-            &json!({
-                "clients":{"codex":{"provider":"primary"}},
-                "providers":{
-                    "primary":{"base_url":primary.url,"auth":"none","capabilities":{"websocket":true},"models":{"primary":{}}},
-                    "worker":{"base_url":worker.url,"auth":"none","capabilities":{"websocket":true},"models":{"worker":{}}}
-                },
-                "routes":[{"action":"model"}]
-            })
-            .to_string(),
-            root.path(),
-        )
-        .unwrap();
-        let gateway = serve(router(config).unwrap()).await;
-        let mut request = format!("{}/responses", gateway.url.replace("http:", "ws:"))
-            .into_client_request()
-            .unwrap();
-        request
-            .headers_mut()
-            .insert("originator", "codex_cli_rs".parse().unwrap());
-        request.headers_mut().insert(
-            "x-codex-routing-hint",
+        let gateway = serve_router(json!({
+            "clients":{"codex":{"provider":"primary"}},
+            "providers":{
+                "primary": websocket_provider(&primary, "primary"),
+                "worker": websocket_provider(&worker, "worker")
+            },
+            "routes":[{"action":"model"}]
+        }))
+        .await;
+        let mut socket = connect(codex_ws_request(
+            &gateway,
             if switched {
-                "model=primary"
+                Some("primary")
             } else {
-                "model=worker"
-            }
-            .parse()
-            .unwrap(),
-        );
-        let (mut socket, _) = connect_async(request).await.unwrap();
-        timeout(Duration::from_secs(3), socket.send(tungstenite::Message::Text(
-            json!({"type":"response.create","model":"worker","input":[],"padding":"x".repeat(16 * 1024 * 1024)})
-                .to_string().into(),
-        ))).await.unwrap().unwrap();
+                Some("worker")
+            },
+        ))
+        .await;
+        timeout(Duration::from_secs(3), send_json(&mut socket, json!({"type":"response.create","model":"worker","input":[],"padding":"x".repeat(16 * 1024 * 1024)})))
+            .await
+            .unwrap();
         timeout(Duration::from_secs(2), started.notified())
             .await
             .unwrap();
-        socket
-            .send(tungstenite::Message::Close(None))
-            .await
-            .unwrap();
+        send(&mut socket, tungstenite::Message::Close(None)).await;
         let closed = timeout(Duration::from_secs(2), socket.next())
             .await
             .expect("client Close was blocked by upstream write");
@@ -1577,41 +1350,25 @@ async fn downstream_close_cancels_pending_switched_handshake() {
         }
     }))
     .await;
-    let root = tempfile::tempdir().unwrap();
-    let config = parse_config(&json!({
-        "clients":{"codex":{"provider":"primary"},"openai":{"provider":"primary"},"anthropic":{"provider":"primary"}},
+    let gateway = serve_router(json!({
+        "clients": {"codex": {"provider": "primary"}},
         "providers":{
-            "primary":{"base_url":primary.url,"auth":"none","capabilities":{"websocket":true},"models":{"primary":{}}},
-            "worker":{"base_url":worker.url,"auth":"none","capabilities":{"websocket":true},"models":{"worker":{}}}
+            "primary": websocket_provider(&primary, "primary"),
+            "worker": websocket_provider(&worker, "worker")
         },
         "routes":[{"action":"model"}]
-    }).to_string(), root.path()).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let mut request = format!("{}/responses", gateway.url.replace("http:", "ws:"))
-        .into_client_request()
-        .unwrap();
-    request
-        .headers_mut()
-        .insert("originator", "codex_cli_rs".parse().unwrap());
-    request
-        .headers_mut()
-        .insert("x-codex-routing-hint", "model=primary".parse().unwrap());
-    let (mut socket, _) = connect_async(request).await.unwrap();
-    socket
-        .send(tungstenite::Message::Text(
-            json!({"type":"response.create","model":"worker","input":[]})
-                .to_string()
-                .into(),
-        ))
-        .await
-        .unwrap();
+    }))
+    .await;
+    let mut socket = connect(codex_ws_request(&gateway, Some("primary"))).await;
+    send_json(
+        &mut socket,
+        json!({"type":"response.create","model":"worker","input":[]}),
+    )
+    .await;
     timeout(Duration::from_secs(2), started.notified())
         .await
         .expect("switched handshake did not start");
-    socket
-        .send(tungstenite::Message::Close(None))
-        .await
-        .unwrap();
+    send(&mut socket, tungstenite::Message::Close(None)).await;
     let closed = timeout(Duration::from_secs(2), socket.next())
         .await
         .expect("downstream close was blocked by handshake");
@@ -1636,9 +1393,7 @@ async fn switched_auth_and_transient_upgrade_failures_preserve_error_then_close(
         StatusCode::BAD_GATEWAY,
     ] {
         let f = fixture(status).await;
-        let (mut socket, _) = connect_async(handshake(&f, Some("gpt-test")))
-            .await
-            .unwrap();
+        let mut socket = connect(handshake(&f, Some("gpt-test"))).await;
         let result = turn(&mut socket, "worker").await;
         assert_eq!(result.len(), 1);
         assert_eq!(result[0]["type"], "error");
@@ -1671,7 +1426,7 @@ fn handshake_error(status: StatusCode) -> Value {
 #[tokio::test]
 async fn no_hint_opens_route_fallback_websocket_and_routes_frames_to_configured_models() {
     let f = fixture(StatusCode::SWITCHING_PROTOCOLS).await;
-    let (mut socket, _) = connect_async(handshake(&f, None)).await.unwrap();
+    let mut socket = connect(handshake(&f, None)).await;
     assert_eq!(f.a.upgrades.load(Ordering::Relaxed), 1);
     assert_eq!(
         turn(&mut socket, "worker").await.last().unwrap()["response"]["model"],

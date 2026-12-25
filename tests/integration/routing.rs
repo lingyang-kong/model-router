@@ -1,6 +1,5 @@
-use std::{io::Cursor, sync::Arc, time::Duration};
+use std::{sync::Arc, time::Duration};
 
-use async_compression::tokio::bufread::GzipEncoder;
 use axum::{
     Json, Router,
     body::{Bytes, to_bytes},
@@ -8,10 +7,9 @@ use axum::{
     http::{Method, StatusCode},
 };
 use futures_util::StreamExt;
-use model_router::router;
 use serde_json::{Value, json};
 use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::TcpStream,
     sync::oneshot,
     time::timeout,
@@ -19,58 +17,63 @@ use tokio::{
 
 use crate::common::*;
 
+async fn capture(request: Request) -> Json<Value> {
+    let (parts, body) = request.into_parts();
+    let bytes = to_bytes(body, usize::MAX).await.unwrap();
+    let header = |name: &str| parts.headers.get(name).map(|v| v.to_str().unwrap());
+    Json(json!({
+        "method": parts.method.as_str(), "path": parts.uri.path(),
+        "query": parts.uri.query(), "bytes": bytes.to_vec(),
+        "authorization": header("authorization"), "cookie": header("cookie"),
+        "encoding": header("content-encoding")
+    }))
+}
+
 #[tokio::test]
-async fn example_auxiliary_routes_use_each_clients_provider_without_model_inspection() {
-    async fn capture(request: Request) -> Json<Value> {
-        let (parts, body) = request.into_parts();
-        let bytes = to_bytes(body, usize::MAX).await.unwrap();
-        Json(json!({
-            "method":parts.method.as_str(), "path":parts.uri.path(),
-            "query":parts.uri.query(), "bytes":bytes.to_vec(),
-            "authorization":parts.headers.get("authorization").and_then(|v| v.to_str().ok()),
-            "cookie":parts.headers.get("cookie").and_then(|v| v.to_str().ok()),
-            "encoding":parts.headers.get("content-encoding").and_then(|v| v.to_str().ok()),
-        }))
-    }
+async fn auxiliary_routes_use_each_clients_provider_without_model_inspection() {
     let backend = serve(Router::new().fallback(capture)).await;
-    let root = tempfile::tempdir().unwrap();
-    let configuration = include_str!("../../examples/router-config.toml")
-        .replace(
-            "https://chatgpt.com/backend-api/codex",
-            &(backend.url.clone() + "/chatgpt"),
-        )
-        .replace("http://localhost:30000", &backend.url)
-        + "\n[clients.openai]\nprovider = 'sglang'\n[clients.anthropic]\nprovider = 'chatgpt'\n";
-    let gateway = serve(
-        router(model_router::Config::from_toml(&configuration, root.path()).unwrap()).unwrap(),
-    )
+    let gateway = serve_router(json!({
+        "providers": {
+            "remote": {"base_url": format!("{}/remote", backend.url), "auth": "passthrough"},
+            "local": {"base_url": format!("{}/v1", backend.url), "auth": "none",
+                      "models": {"vendor/model": {}}}
+        },
+        "clients": {
+            "codex": {"provider": {"subscription": "remote"}},
+            "openai": {"provider": "local"},
+            "anthropic": {"provider": "remote"}
+        },
+        "routes": [{"path_prefix": "/responses", "action": "model"}, {"action": "forward"}]
+    }))
     .await;
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
-    let native = "RadixArk/Qwen3.8-Flash-Next-NVFP4";
-    let model_body = json!({"model":native}).to_string();
+    let client = http_client();
+    let model_body = br#"{"model":"vendor/model"}"#;
     for (header, value, prefix, credentials) in [
-        ("originator", "codex_cli_rs", "/chatgpt", true),
+        ("originator", "codex_cli_rs", "/remote", true),
         ("originator", "router_test_host", "/v1", false),
-        ("anthropic-version", "2023-06-01", "/chatgpt", true),
+        ("anthropic-version", "2023-06-01", "/remote", true),
     ] {
+        let request = |method, path: &str| {
+            client
+                .request(method, gateway.url.clone() + path)
+                .header(header, value)
+                .header("chatgpt-account-id", "account")
+                .bearer_auth("client-token")
+                .header("cookie", "client-cookie")
+        };
         for (method, path, body) in [
             (
                 Method::POST,
                 "/webtools?query=a%2Fb&query=c",
                 br#"{"search_query":[{"q":"test"}]}"#.as_slice(),
             ),
-            (Method::POST, "/webtools", model_body.as_bytes()),
+            (Method::POST, "/webtools", model_body),
             (Method::POST, "/tools/execute", br#"{"model":7}"#),
             (Method::PUT, "/files/upload", b"\x00\xff\x03\r"),
             (Method::GET, "/tools?list=1", b""),
             (Method::DELETE, "/files/id", b""),
         ] {
-            let response = client
-                .request(method.clone(), gateway.url.clone() + path)
-                .header(header, value)
-                .header("chatgpt-account-id", "account")
-                .bearer_auth("client-token")
-                .header("cookie", "client-cookie")
+            let response = request(method.clone(), path)
                 .body(body.to_vec())
                 .send()
                 .await
@@ -93,13 +96,9 @@ async fn example_auxiliary_routes_use_each_clients_provider_without_model_inspec
                 json!(credentials.then_some("client-cookie"))
             );
         }
-        // The preceding model rule still owns inference and validates its selector.
-        let response: Value = client
-            .post(gateway.url.clone() + "/responses")
-            .header(header, value)
-            .header("chatgpt-account-id", "account")
-            .bearer_auth("client-token")
-            .body(model_body.clone())
+        let inference = || request(Method::POST, "/responses");
+        let response: Value = inference()
+            .body(model_body.as_slice())
             .send()
             .await
             .unwrap()
@@ -109,12 +108,9 @@ async fn example_auxiliary_routes_use_each_clients_provider_without_model_inspec
             .await
             .unwrap();
         assert_eq!(response["path"], "/v1/responses");
+        assert!(response["authorization"].is_null());
         assert_eq!(
-            client
-                .post(gateway.url.clone() + "/responses")
-                .header(header, value)
-                .header("chatgpt-account-id", "account")
-                .bearer_auth("client-token")
+            inference()
                 .body(r#"{"model":7}"#)
                 .send()
                 .await
@@ -123,7 +119,6 @@ async fn example_auxiliary_routes_use_each_clients_provider_without_model_inspec
             StatusCode::BAD_REQUEST
         );
     }
-    // An opaque forward route must not attempt to decode even an unknown encoding.
     let response: Value = client
         .post(gateway.url.clone() + "/webtools")
         .header("originator", "codex_cli_rs")
@@ -146,22 +141,16 @@ async fn example_auxiliary_routes_use_each_clients_provider_without_model_inspec
 #[tokio::test]
 async fn forward_requires_a_route_or_selected_client_provider() {
     let backend = serve(Router::new().fallback(|| async { StatusCode::NO_CONTENT })).await;
-    let root = tempfile::tempdir().unwrap();
-    let config = parse_config(
-        &json!({
-            "providers":{"api":{"base_url":backend.url,"auth":"none"}},
-            "clients":{"codex":{"provider":"api"},"anthropic":{"format":"anthropic"}},
-            "routes":[
-                {"path":"/explicit","action":"forward","provider":"api"},
-                {"action":"forward"}
-            ]
-        })
-        .to_string(),
-        root.path(),
-    )
-    .unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let gateway = serve_router(json!({
+        "providers":{"api":{"base_url":backend.url,"auth":"none"}},
+        "clients":{"codex":{"provider":"api"},"anthropic":{"format":"anthropic"}},
+        "routes":[
+            {"path":"/explicit","action":"forward","provider":"api"},
+            {"action":"forward"}
+        ]
+    }))
+    .await;
+    let client = http_client();
     for (header, value) in [
         ("originator", "router_test_host"),
         ("anthropic-version", "2023-06-01"),
@@ -206,12 +195,14 @@ async fn path_normalization_cannot_escape_route_or_provider_prefix() {
         }
     }))
     .await;
-    let root = tempfile::tempdir().unwrap();
-    let config = parse_config(
-        &json!({"providers":{"api":{"base_url":format!("{}/v1",backend.url),"auth":"none","http_headers":{"authorization":"Bearer test-key"}}},"routes":[{"path_prefix":"/safe/","action":"forward","provider":"api"}]}).to_string(),
-        root.path(),
-    ).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
+    let gateway = serve_router(json!({
+        "providers": {"api": {
+            "base_url": format!("{}/v1", backend.url), "auth": "none",
+            "http_headers": {"authorization": "Bearer test-key"}
+        }},
+        "routes": [{"path_prefix": "/safe/", "action": "forward", "provider": "api"}]
+    }))
+    .await;
     // Raw HTTP avoids a client URL parser normalizing the path before sending it.
     for (path, status) in [
         ("/safe/ok?next=/../admin", 200),
@@ -259,13 +250,13 @@ async fn empty_model_requests_use_only_the_client_profile_fallback() {
         )
     }
     let backend = serve(Router::new().fallback(capture)).await;
-    let root = tempfile::tempdir().unwrap();
-    let config = parse_config(
-        &json!({"clients":{"openai":{"provider":"api"}},"providers":{"api":{"base_url":backend.url,"auth":"none"}},"routes":[{"action":"model"}]}).to_string(),
-        root.path(),
-    ).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let gateway = serve_router(json!({
+        "clients": {"openai": {"provider": "api"}},
+        "providers": {"api": {"base_url": backend.url, "auth": "none"}},
+        "routes": [{"action": "model"}]
+    }))
+    .await;
+    let client = http_client();
     for (method, path) in [
         (Method::GET, "/responses/id"),
         (Method::DELETE, "/responses/id"),
@@ -326,21 +317,24 @@ async fn other_originators_preserve_payloads_that_resemble_codex_requests() {
 #[tokio::test]
 async fn providers_sharing_an_endpoint_keep_distinct_credential_scopes() {
     let fixture = Fixture::new().await;
-    let config = parse_config(
-        &json!({"clients":{"codex":{"provider":"first"},"openai":{"provider":"first"},"anthropic":{"provider":"first"}},"providers":{
-            "first":{"base_url":fixture._live_server.url,"auth":"passthrough"},
-            "second":{"base_url":fixture._live_server.url,"auth":"passthrough",
-                "catalog":{"file":"models.json","format":"codex"}}
-        },"routes":[
-            {"path":"/direct","action":"forward","provider":"second"},
-            {"action":"model"}
-        ]})
-        .to_string(),
+    let gateway = serve_router_in(
+        json!({
+            "clients": {"openai": {"provider": "first"}},
+            "providers": {
+                "first": {"base_url": fixture.live_server.url, "auth": "passthrough"},
+                "second": {
+                    "base_url": fixture.live_server.url, "auth": "passthrough",
+                    "catalog": {"file": "models.json", "format": "codex"}
+                }
+            },
+            "routes": [
+                {"path": "/direct", "action": "forward", "provider": "second"},
+                {"action": "model"}
+            ]
+        }),
         fixture.root.path(),
     )
-    .unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let seen = fixture.live.seen.lock().unwrap().len();
+    .await;
     let response = fixture
         .client
         .post(gateway.url.clone() + "/responses")
@@ -352,7 +346,7 @@ async fn providers_sharing_an_endpoint_keep_distinct_credential_scopes() {
     assert_eq!(response.status(), StatusCode::OK);
     let response: Value = response.json().await.unwrap();
     assert_eq!(response["headers"]["authorization"], "Bearer first-token");
-    assert_eq!(fixture.live.seen.lock().unwrap().len(), seen + 1);
+    assert_eq!(fixture.live.seen.lock().unwrap().len(), 1);
     let response = fixture
         .client
         .post(gateway.url.clone() + "/direct")
@@ -362,7 +356,7 @@ async fn providers_sharing_an_endpoint_keep_distinct_credential_scopes() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-    assert_eq!(fixture.live.seen.lock().unwrap().len(), seen + 1);
+    assert_eq!(fixture.live.seen.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -414,34 +408,29 @@ async fn routes_opaque_ids_and_keeps_request_bytes_and_credentials() {
 #[tokio::test]
 async fn one_messages_client_can_route_main_and_workers_without_headers() {
     let root = tempfile::tempdir().unwrap();
-    let messages = serve(
-        Router::new()
-            .fallback(mock)
-            .with_state(Mock::new("messages", "claude-native")),
-    )
-    .await;
-    let inference = serve(
-        Router::new()
-            .fallback(mock)
-            .with_state(Mock::new("inference", "vendor/native")),
-    )
-    .await;
+    let messages = Mock::new("messages", "claude-native").serve().await;
+    let inference = Mock::new("inference", "vendor/native").serve().await;
     std::fs::write(
         root.path().join("models.json"),
         json!({"data":[{"id":"vendor/native"}]}).to_string(),
     )
     .unwrap();
-    let config = parse_config(
-        &json!({"clients":{"codex":{"provider":"messages"},"openai":{"provider":"messages"},"anthropic":{"provider":"messages"}},"providers":{
-        "messages":{"base_url":messages.url,"auth":"passthrough"},
-        "inference":{"base_url":inference.url,"auth":"none","catalog":{"file":"models.json","format":"anthropic"}}
-    },"routes":[{"path_prefix":"/v1/messages","action":"model"}]})
-        .to_string(),
+    let gateway = serve_router_in(
+        json!({
+            "clients": {"openai": {"provider": "messages"}},
+            "providers": {
+                "messages": {"base_url": messages.url, "auth": "passthrough"},
+                "inference": {
+                    "base_url": inference.url, "auth": "none",
+                    "catalog": {"file": "models.json", "format": "anthropic"}
+                }
+            },
+            "routes": [{"path_prefix": "/v1/messages", "action": "model"}]
+        }),
         root.path(),
     )
-    .unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    .await;
+    let client = http_client();
     for (model, owner) in [
         ("claude-native", "messages"),
         ("vendor/native", "inference"),
@@ -471,32 +460,15 @@ async fn one_messages_client_can_route_main_and_workers_without_headers() {
 
 #[tokio::test]
 async fn compressed_model_requests_route_without_reencoding_the_body() {
-    let root = tempfile::tempdir().unwrap();
     let original = br#"{ "model" : "native", "input" : "preserved" }"#;
-    let mut encoded = Vec::new();
-    GzipEncoder::new(BufReader::new(Cursor::new(original)))
-        .read_to_end(&mut encoded)
-        .await
-        .unwrap();
-    async fn receive(request: Request) -> Json<Value> {
-        let (parts, body) = request.into_parts();
-        let bytes = to_bytes(body, usize::MAX).await.unwrap();
-        Json(
-            json!({"encoding":parts.headers.get("content-encoding").unwrap().to_str().unwrap(),"bytes":bytes.to_vec()}),
-        )
-    }
-    let backend = serve(Router::new().fallback(receive)).await;
-    std::fs::write(
-        root.path().join("models.json"),
-        json!({"data":[{"id":"native"}]}).to_string(),
-    )
-    .unwrap();
-    let config=parse_config(&json!({"providers":{"api":{"base_url":backend.url,"auth":"none","catalog":{"file":"models.json","format":"openai"}}},"routes":[{"action":"model"}]}).to_string(),root.path()).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let response: Value = reqwest::Client::builder()
-        .no_proxy()
-        .build()
-        .unwrap()
+    let encoded = gzip(original).await;
+    let backend = serve(Router::new().fallback(capture)).await;
+    let gateway = serve_router(json!({
+        "providers": {"api": {"base_url": backend.url, "auth": "none", "models": {"native": {}}}},
+        "routes": [{"action": "model"}]
+    }))
+    .await;
+    let response: Value = http_client()
         .post(gateway.url.clone() + "/responses")
         .header("content-encoding", "gzip")
         .body(encoded.clone())
@@ -520,9 +492,12 @@ async fn model_routing_waits_for_the_complete_body_without_rewriting_it() {
         Json(json!({"body":String::from_utf8_lossy(&bytes)}))
     }
     let backend = serve(Router::new().fallback(receive).with_state(arrived.clone())).await;
-    let root = tempfile::tempdir().unwrap();
-    let config=parse_config(&json!({"clients":{"codex":{"provider":"api"},"openai":{"provider":"api"},"anthropic":{"provider":"api"}},"providers":{"api":{"base_url":backend.url,"auth":"none"}},"routes":[{"action":"model"}]}).to_string(),root.path()).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
+    let gateway = serve_router(json!({
+        "clients": {"openai": {"provider": "api"}},
+        "providers": {"api": {"base_url": backend.url, "auth": "none"}},
+        "routes": [{"action": "model"}]
+    }))
+    .await;
     let (release_tx, release_rx) = oneshot::channel();
     let (started_tx, started_rx) = oneshot::channel();
     let stream = futures_util::stream::once(async move {
@@ -534,10 +509,7 @@ async fn model_routing_waits_for_the_complete_body_without_rewriting_it() {
         Ok::<_, std::io::Error>(Bytes::from_static(b"unchanged\" }\n"))
     }));
     let task = tokio::spawn(async move {
-        reqwest::Client::builder()
-            .no_proxy()
-            .build()
-            .unwrap()
+        http_client()
             .post(gateway.url.clone() + "/responses")
             .body(reqwest::Body::wrap_stream(stream))
             .send()
@@ -610,57 +582,37 @@ async fn headers_select_provider_without_inspecting_model_values() {
 
 #[tokio::test]
 async fn bearer_keys_are_provider_scoped_and_missing_keys_return_503() {
-    let fixture = Fixture::new().await;
-    let descriptor = |variable: &str| {
-        json!({
-            "live":{"base_url":fixture._live_server.url,"auth":"none"},
-            "keyed":{"base_url":fixture._manual_server.url,"auth":"bearer","env_key":variable,"catalog":{"file":"models.json","format":"codex"}}
-        })
+    let upstream = Mock::new("keyed", "publisher/model").serve().await;
+    let client = http_client();
+    let gateway = serve_router(json!({
+        "providers": {
+            "keyed": {"base_url": upstream.url, "auth": "bearer", "env_key": "USER"},
+            "missing": {"base_url": upstream.url, "auth": "bearer", "env_key": "MODEL_ROUTER_TEST_UNCONFIGURED_SECRET"}
+        },
+        "routes": [
+            {"path": "/keyed", "action": "forward", "provider": "keyed"},
+            {"path": "/missing", "action": "forward", "provider": "missing"}
+        ]
+    })).await;
+    let request = |path: &str| {
+        client
+            .post(gateway.url.clone() + path)
+            .bearer_auth("incoming-session-token")
+            .header("cookie", "incoming-cookie")
+            .json(&json!({"model":"publisher/model"}))
+            .send()
     };
-    // Use an existing non-secret variable so tests never mutate process-wide environment.
-    let variable = "USER";
-    let expected = std::env::var(variable).unwrap();
-    let config = test_config(
-        descriptor(variable),
-        None,
-        Some("live"),
-        fixture.root.path(),
-    );
-    let gateway = serve(router(config).unwrap()).await;
-    let response: Value = fixture
-        .client
-        .post(gateway.url.clone() + "/responses")
-        .bearer_auth("incoming-session-token")
-        .header("cookie", "incoming-cookie")
-        .header("x-route-provider", "keyed")
-        .json(&json!({"model":"publisher/model"}))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let response: Value = request("/keyed").await.unwrap().json().await.unwrap();
+    let expected = std::env::var("USER").unwrap();
     assert_eq!(
         response["headers"]["authorization"],
         format!("Bearer {expected}")
     );
     assert!(response["headers"].get("cookie").is_none());
-    let config = test_config(
-        descriptor("MODEL_ROUTER_TEST_UNCONFIGURED_SECRET"),
-        None,
-        Some("live"),
-        fixture.root.path(),
+    assert_eq!(
+        request("/missing").await.unwrap().status(),
+        StatusCode::SERVICE_UNAVAILABLE
     );
-    let gateway = serve(router(config).unwrap()).await;
-    let response = fixture
-        .client
-        .post(format!("{}/responses", gateway.url))
-        .header("x-route-provider", "keyed")
-        .json(&json!({"model":"publisher/model"}))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
 }
 
 #[tokio::test]
@@ -691,22 +643,20 @@ async fn metadata_routes_forward_non_model_requests_and_protect_other_credential
 
 #[tokio::test]
 async fn forwarding_rules_support_arbitrary_paths_methods_and_binary_bodies() {
-    async fn capture(request: Request) -> Json<Value> {
-        let (parts, body) = request.into_parts();
-        let body = to_bytes(body, 4096).await.unwrap();
-        Json(
-            json!({"method":parts.method.as_str(),"path":parts.uri.path(),"query":parts.uri.query(),"bytes":body.to_vec()}),
-        )
-    }
     let backend = serve(Router::new().fallback(capture)).await;
     let root = tempfile::tempdir().unwrap();
-    let config = parse_config(
-        &json!({"providers":{"service":{"base_url":format!("{}/root/",backend.url),"auth":"none","catalog":{"file":"missing.json","format":"codex"}}},"routes":[{"action":"forward","provider":"service"}]}).to_string(),
+    let gateway = serve_router_in(
+        json!({
+            "providers": {"service": {
+                "base_url": format!("{}/root/", backend.url), "auth": "none",
+                "catalog": {"file": "missing.json", "format": "codex"}
+            }},
+            "routes": [{"action": "forward", "provider": "service"}]
+        }),
         root.path(),
     )
-    .unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    .await;
+    let client = http_client();
     let response: Value = client
         .get(format!("{}/health?detail=1", gateway.url))
         .send()
@@ -743,22 +693,16 @@ async fn forwarding_rules_support_arbitrary_paths_methods_and_binary_bodies() {
 
 #[tokio::test]
 async fn ordered_rules_match_methods_paths_headers_and_queries() {
-    async fn backend(request: Request) -> Json<Value> {
-        Json(
-            json!({"path":request.uri().path(),"query":request.uri().query(),"method":request.method().as_str()}),
-        )
-    }
-    let server = serve(Router::new().fallback(backend)).await;
+    let server = serve(Router::new().fallback(capture)).await;
     let root = tempfile::tempdir().unwrap();
-    let config=parse_config(&json!({"providers":{
+    let gateway = serve_router(json!({"providers":{
         "first":{"base_url":format!("{}/first",server.url),"auth":"none"},
         "second":{"base_url":format!("{}/second",server.url),"auth":"none"}
     },"routes":[
         {"method":"GET","path":"/control","headers":{"x-client":"one"},"query":{"kind":"catalog"},"action":"forward","provider":"first"},
         {"method":"GET","path_prefix":"/control","action":"forward","provider":"second"}
-    ]}).to_string(),root.path()).unwrap();
-    let gateway = serve(router(config).unwrap()).await;
-    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    ]})).await;
+    let client = http_client();
     let matched: Value = client
         .get(gateway.url.clone() + "/control?kind=catalog")
         .header("X-Client", "one")
@@ -799,5 +743,5 @@ async fn ordered_rules_match_methods_paths_headers_and_queries() {
         StatusCode::NOT_FOUND
     );
     let invalid = json!({"providers":{"known":{"base_url":server.url,"auth":"none"}},"routes":[{"action":"forward","provider":"unknown"}]});
-    assert!(parse_config(&invalid.to_string(), root.path()).is_err());
+    assert!(parse_config(&invalid, root.path()).is_err());
 }
