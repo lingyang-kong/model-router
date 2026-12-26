@@ -163,14 +163,13 @@ async fn codex_filters_unsupported_search_in_fork_history() {
     let body = json!({
         "model":"no-search",
         "tool_choice":{"type":"tool_search"},
-        "tools":[hosted_search,{"type":"web_search_preview"},discovery,
+        "tools":[hosted_search,discovery,
             local_tools[0],local_tools[1],local_tools[2]],
         "input":[mixed_declaration,{"type":"additional_tools","tools":[discovery]},
             user_message,web_call,search_call,search_output,local_call,local_output,reasoning]
     });
     let mut filtered = body.clone();
     filtered["tools"] = local_tools;
-    filtered["tool_choice"] = json!("auto");
     let mut filtered_declaration = mixed_declaration.clone();
     filtered_declaration["tools"] = json!([filtered["tools"][0]]);
     filtered["input"] = json!([
@@ -194,7 +193,7 @@ async fn codex_filters_unsupported_search_in_fork_history() {
     let mut web_only = body.clone();
     web_only["model"] = json!("web-only");
     let web_only = post(&web_only, true).await;
-    assert_eq!(web_only["tool_choice"], "auto");
+    assert_eq!(web_only["tool_choice"], body["tool_choice"]);
     assert_eq!(web_only["tools"][0], hosted_search);
     assert_eq!(
         web_only["input"][0]["tools"],
@@ -247,10 +246,10 @@ async fn codex_adapts_unsupported_replayed_items() {
         native
     );
     let adapted = forwarded_http(&client, &gateway, &body, true).await;
-    assert_eq!(adapted["tools"], json!([body["tools"][1]]));
+    assert_eq!(adapted["tools"], body["tools"]);
     let input = adapted["input"].as_array().unwrap();
     assert_eq!(input.len(), 6);
-    assert_eq!(input[0]["tools"], json!([body["input"][0]["tools"][1]]));
+    assert_eq!(input[0]["tools"], body["input"][0]["tools"]);
     assert_eq!(input[1]["type"], "message");
     assert_eq!(input[1]["role"], "tool");
     let content = input[1]["content"].to_string();

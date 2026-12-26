@@ -174,7 +174,6 @@ pub(crate) mod field {
     pub const SUPPORTS_SEARCH_TOOL: &str = "supports_search_tool";
     pub const SUPPORT_VERBOSITY: &str = "support_verbosity";
     pub const TEXT: &str = "text";
-    pub const TOOL_CHOICE: &str = "tool_choice";
     pub const TOOLS: &str = "tools";
     pub const TYPE: &str = "type";
     pub const USAGE: &str = "usage";
@@ -193,7 +192,6 @@ pub(crate) mod item_type {
     pub const ENCRYPTED_CONTENT: &str = "encrypted_content";
     pub const FUNCTION_CALL: &str = "function_call";
     pub const FUNCTION_CALL_OUTPUT: &str = "function_call_output";
-    pub const IMAGE_GENERATION: &str = "image_generation";
     pub const IMAGE_GENERATION_CALL: &str = "image_generation_call";
     pub const INPUT_TEXT: &str = "input_text";
     pub const INSTRUCTIONS: &str = "instructions";
@@ -207,7 +205,6 @@ pub(crate) mod item_type {
     pub const TOOL_SEARCH_OUTPUT: &str = "tool_search_output";
     pub const WEB_SEARCH: &str = "web_search";
     pub const WEB_SEARCH_CALL: &str = "web_search_call";
-    pub const WEB_SEARCH_PREVIEW: &str = "web_search_preview";
 }
 
 pub(crate) mod role {

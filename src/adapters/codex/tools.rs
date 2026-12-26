@@ -8,7 +8,7 @@ use crate::{
     body::has_json_unicode_escape,
     capabilities::Capabilities,
     error::{Error, Result},
-    protocol::{field, item_type, role, value},
+    protocol::{field, item_type, role},
 };
 
 pub(super) type Object<'a> = BTreeMap<String, &'a RawValue>;
@@ -35,6 +35,12 @@ pub(super) fn text(raw: &RawValue) -> Option<String> {
     serde_json::from_str(raw.get()).ok()
 }
 
+pub(super) fn object(raw: Option<&RawValue>) -> Result<Option<Object<'_>>> {
+    raw.filter(|raw| raw.get().starts_with('{'))
+        .map(|raw| serde_json::from_str(raw.get()).map_err(Error::bad_request))
+        .transpose()
+}
+
 pub(super) fn array(raw: Option<&RawValue>) -> Result<Option<Vec<&RawValue>>> {
     raw.filter(|raw| raw.get().starts_with('['))
         .map(|raw| serde_json::from_str(raw.get()).map_err(Error::bad_request))
@@ -53,13 +59,11 @@ pub(super) fn prepare(
     let classic = capabilities.responses_lite == Some(false);
     let web_search_disabled = capabilities.web_search == Some(false);
     let tool_search_disabled = capabilities.tool_search == Some(false);
-    let image_generation_disabled = capabilities.image_generation == Some(false);
     let candidates = [
         (classic, item_type::ADDITIONAL_TOOLS),
         (classic, lite::WS_MARKER),
         (web_search_disabled, item_type::WEB_SEARCH),
         (tool_search_disabled, item_type::TOOL_SEARCH),
-        (image_generation_disabled, item_type::IMAGE_GENERATION),
     ];
     if !(classic && http_lite)
         && (!candidates.iter().any(|(enabled, _)| *enabled)
@@ -70,9 +74,8 @@ pub(super) fn prepare(
         return Ok(None);
     }
     let remove_tool = |tool: &RawValue| match kind(tool).as_deref() {
-        Some(item_type::WEB_SEARCH | item_type::WEB_SEARCH_PREVIEW) => web_search_disabled,
+        Some(item_type::WEB_SEARCH) => web_search_disabled,
         Some(item_type::TOOL_SEARCH) => tool_search_disabled,
-        Some(item_type::IMAGE_GENERATION) => image_generation_disabled,
         _ => false,
     };
     let mut request: Object<'_> = serde_json::from_slice(bytes).map_err(Error::bad_request)?;
@@ -98,7 +101,7 @@ pub(super) fn prepare(
     }
 
     let metadata = if classic {
-        lite::metadata(request.get(field::CLIENT_METADATA).copied())?
+        object(request.get(field::CLIENT_METADATA).copied())?
     } else {
         None
     };
@@ -119,20 +122,7 @@ pub(super) fn prepare(
         request.insert(field::REASONING.into(), reasoning);
     }
 
-    let choice = request
-        .get(field::TOOL_CHOICE)
-        .filter(|choice| remove_tool(choice))
-        .map(|_| encode(&value::AUTO))
-        .transpose()?;
-    if let Some(choice) = &choice {
-        request.insert(field::TOOL_CHOICE.into(), choice);
-    }
-    if tools.is_none()
-        && input.is_none()
-        && choice.is_none()
-        && metadata.is_none()
-        && reasoning.is_none()
-    {
+    if tools.is_none() && input.is_none() && metadata.is_none() && reasoning.is_none() {
         return Ok(None);
     }
     serde_json::to_vec(&request)

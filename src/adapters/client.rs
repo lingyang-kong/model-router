@@ -1,8 +1,7 @@
 use axum::http::HeaderMap;
 use serde::Deserialize;
 
-use super::{catalog::CatalogFormat, codex, websocket};
-use crate::error::Result;
+use super::{catalog::CatalogFormat, codex};
 use crate::protocol::header;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -15,13 +14,14 @@ pub(crate) enum ClientKind {
 
 impl ClientKind {
     pub fn from_headers(headers: &HeaderMap) -> Self {
-        match (
-            Client::from_headers(headers),
-            headers.contains_key(header::ANTHROPIC_VERSION),
-        ) {
-            (Some(Client::Codex), _) => Self::Codex,
-            (None, true) => Self::Anthropic,
-            (None, false) => Self::Openai,
+        let codex = headers
+            .get(header::ORIGINATOR)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(codex::matches_originator);
+        match (codex, headers.contains_key(header::ANTHROPIC_VERSION)) {
+            (true, _) => Self::Codex,
+            (false, true) => Self::Anthropic,
+            (false, false) => Self::Openai,
         }
     }
 
@@ -30,73 +30,6 @@ impl ClientKind {
             Self::Codex => CatalogFormat::Codex,
             Self::Openai => CatalogFormat::Openai,
             Self::Anthropic => CatalogFormat::Anthropic,
-        }
-    }
-
-    pub fn adapter(self) -> Option<Client> {
-        match self {
-            Self::Codex => Some(Client::Codex),
-            Self::Openai | Self::Anthropic => None,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum Client {
-    Codex,
-}
-
-impl Client {
-    pub fn from_headers(headers: &HeaderMap) -> Option<Self> {
-        let originator = headers.get(header::ORIGINATOR)?.to_str().ok()?;
-        codex::matches_originator(originator).then_some(Self::Codex)
-    }
-
-    pub async fn forward_model(
-        self,
-        state: &std::sync::Arc<crate::router::RouterState>,
-        parts: axum::http::request::Parts,
-        body: axum::body::Body,
-        origin: Option<&std::sync::Arc<crate::config::Provider>>,
-    ) -> Result<axum::response::Response> {
-        match self {
-            Self::Codex => codex::forward(state, parts, body, origin).await,
-        }
-    }
-
-    pub fn adapt_websocket_response(
-        self,
-        message: tokio_tungstenite::tungstenite::Message,
-        encrypted: bool,
-    ) -> tokio_tungstenite::tungstenite::Message {
-        match self {
-            Self::Codex => codex::adapt_websocket_response(message, encrypted),
-        }
-    }
-
-    pub async fn websocket_request(
-        self,
-        message: tokio_tungstenite::tungstenite::Message,
-        context: &websocket::WebSocketContext,
-    ) -> websocket::WebSocketAction {
-        match self {
-            Self::Codex => codex::websocket_request(message, context).await,
-        }
-    }
-
-    pub fn model_hint(self, headers: &HeaderMap) -> Result<Option<&str>> {
-        match self {
-            Self::Codex => codex::model_hint(headers),
-        }
-    }
-
-    pub fn override_model_hint(
-        self,
-        headers: &mut HeaderMap,
-        overrides: &crate::model_overrides::ModelOverrides,
-    ) -> Result<()> {
-        match self {
-            Self::Codex => codex::override_model_hint(headers, overrides),
         }
     }
 }
@@ -139,16 +72,20 @@ mod tests {
         ] {
             let mut headers = HeaderMap::new();
             headers.insert("originator", value.parse().unwrap());
-            assert!(
-                matches!(Client::from_headers(&headers), Some(Client::Codex)),
+            assert_eq!(
+                ClientKind::from_headers(&headers),
+                ClientKind::Codex,
                 "{value}"
             );
         }
         for value in ["", "claude-code", "router_test_host"] {
             let mut headers = HeaderMap::new();
             headers.insert("originator", value.parse().unwrap());
-            assert!(Client::from_headers(&headers).is_none(), "{value}");
+            assert_ne!(
+                ClientKind::from_headers(&headers),
+                ClientKind::Codex,
+                "{value}"
+            );
         }
-        assert!(Client::from_headers(&HeaderMap::new()).is_none());
     }
 }

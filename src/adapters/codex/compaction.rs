@@ -5,7 +5,10 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use super::{error_code, event};
+use super::{
+    RequestPlan, error_code, event,
+    tools::{Object, array, encode, text},
+};
 use crate::error::{Error, Result};
 use crate::protocol::{field, item_type, pointer, role, value};
 
@@ -16,41 +19,27 @@ const NATIVE_SUMMARY_PREFIX: &str =
     include_str!(concat!(env!("CODEX_PROMPTS_DIR"), "/summary_prefix.txt"));
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Default, Copy, Clone, PartialEq)]
+#[derive(Copy, Clone, PartialEq)]
 pub(super) enum Mode {
-    #[default]
     Native,
     Text,
 }
 
-pub(super) struct Prepared {
-    pub rewritten: Option<Vec<u8>>,
-    pub summary: Option<SummaryRequest>,
-    pub native_trigger: bool,
-}
-
+#[derive(Default)]
 struct ItemMeta {
     kind: Option<String>,
-    encrypted_content: Option<String>,
-    has_encrypted_content: bool,
-    has_readable_reasoning: bool,
+    checkpoint: Option<String>,
+    opaque_reasoning: bool,
     call_id: Option<String>,
     role: Option<String>,
 }
 
 #[derive(Serialize)]
-struct UserMessage<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    role: &'static str,
-    content: Vec<TextContent<'a>>,
-}
-
-#[derive(Serialize)]
-struct TextContent<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    text: &'a str,
+#[serde(transparent)]
+struct HistoryItem {
+    raw: Box<RawValue>,
+    #[serde(skip)]
+    meta: ItemMeta,
 }
 
 pub(super) struct SummaryRequest {
@@ -58,7 +47,7 @@ pub(super) struct SummaryRequest {
     instructions: Option<Box<RawValue>>,
     reasoning: Option<Box<RawValue>>,
     max_output_tokens: Option<Box<RawValue>>,
-    history: Vec<Box<RawValue>>,
+    history: Vec<HistoryItem>,
     pub(super) stream: bool,
 }
 
@@ -79,18 +68,18 @@ struct SummaryBody<'a> {
     tool_choice: &'static str,
 }
 
+fn user_message(text: &str) -> Result<Box<RawValue>> {
+    encode(&serde_json::json!({
+        "type": item_type::MESSAGE,
+        "role": role::USER,
+        "content": [{"type": item_type::INPUT_TEXT, "text": text}]
+    }))
+}
+
 impl SummaryRequest {
     pub(super) fn body(&self) -> Result<Vec<u8>> {
-        let mut input: Vec<&RawValue> = self.history.iter().map(|item| item.as_ref()).collect();
-        let prompt = serde_json::value::to_raw_value(&UserMessage {
-            kind: item_type::MESSAGE,
-            role: role::USER,
-            content: vec![TextContent {
-                kind: item_type::INPUT_TEXT,
-                text: NATIVE_PROMPT,
-            }],
-        })
-        .map_err(Error::bad_request)?;
+        let mut input: Vec<&RawValue> = self.history.iter().map(|item| item.raw.as_ref()).collect();
+        let prompt = user_message(NATIVE_PROMPT)?;
         input.push(&prompt);
         let body = SummaryBody {
             model: self.model.as_deref(),
@@ -107,52 +96,30 @@ impl SummaryRequest {
     }
 
     pub(super) fn trim_oldest(&mut self) -> bool {
-        if self.history.len() <= 1 {
-            return false;
-        }
         let last_user = self
             .history
             .iter()
-            .rposition(|item| {
-                item_meta(item).ok().and_then(|meta| meta.role).as_deref() == Some(role::USER)
-            })
+            .rposition(|item| item.meta.role.as_deref() == Some(role::USER))
             .unwrap_or_else(|| self.history.len().saturating_sub(1));
-        let Some(candidate) = self
-            .history
-            .iter()
-            .position(|item| {
-                item_meta(item).ok().is_none_or(|meta| {
-                    !matches!(meta.role.as_deref(), Some(role::SYSTEM | role::DEVELOPER))
-                        && meta.kind.as_deref() != Some(item_type::INSTRUCTIONS)
-                })
-            })
-            .filter(|index| *index < last_user)
-        else {
+        let Some(candidate) = self.history[..last_user].iter().position(|item| {
+            !matches!(
+                item.meta.role.as_deref(),
+                Some(role::SYSTEM | role::DEVELOPER)
+            ) && item.meta.kind.as_deref() != Some(item_type::INSTRUCTIONS)
+        }) else {
             return false;
         };
-        let call_id = item_meta(&self.history[candidate])
-            .ok()
-            .and_then(|meta| meta.call_id);
-        if call_id.as_ref().is_some_and(|id| {
-            self.history.iter().enumerate().any(|(index, item)| {
-                index >= last_user
-                    && item_meta(item).ok().and_then(|meta| meta.call_id).as_ref() == Some(id)
-            })
-        }) {
-            return false;
-        }
-        let mut kept = Vec::with_capacity(self.history.len());
-        for (index, item) in self.history.drain(..).enumerate() {
-            let paired = call_id.as_ref().is_some_and(|id| {
-                index > candidate
-                    && index < last_user
-                    && item_meta(&item).ok().and_then(|meta| meta.call_id).as_ref() == Some(id)
-            });
-            if index != candidate && !paired {
-                kept.push(item);
+        if let Some(id) = self.history[candidate].meta.call_id.clone() {
+            let paired = |item: &HistoryItem| item.meta.call_id.as_ref() == Some(&id);
+            if self.history[last_user..].iter().any(paired) {
+                return false;
             }
+            self.history
+                .extract_if(candidate..last_user, |item| paired(item))
+                .for_each(drop);
+        } else {
+            self.history.remove(candidate);
         }
-        self.history = kept;
         true
     }
 
@@ -243,254 +210,165 @@ impl SummaryRequest {
     }
 }
 
-pub(super) fn prepare(bytes: &[u8], mode: Mode, effective_model: Option<&str>) -> Result<Prepared> {
-    if !may_contain(bytes, item_type::COMPACTION.as_bytes()) {
-        return Ok(Prepared {
-            rewritten: None,
-            summary: None,
-            native_trigger: false,
-        });
-    }
-    let fields: std::collections::HashMap<String, Box<RawValue>> =
-        serde_json::from_slice(bytes).map_err(Error::bad_request)?;
-    let Some(input_raw) = fields.get(field::INPUT) else {
-        return Ok(Prepared {
-            rewritten: None,
-            summary: None,
-            native_trigger: false,
-        });
-    };
-    if !input_raw.get().trim_start().starts_with('[') {
-        return Ok(Prepared {
-            rewritten: None,
-            summary: None,
-            native_trigger: false,
-        });
-    }
-    let items: Vec<Box<RawValue>> =
-        serde_json::from_str(input_raw.get()).map_err(Error::bad_request)?;
-    let mut trigger_positions = Vec::new();
-    let mut checkpoints = Vec::new();
-    for (index, item) in items.iter().enumerate() {
-        let Some(meta) = item_meta(item).ok() else {
-            continue;
-        };
-        match meta.kind.as_deref() {
-            Some(item_type::COMPACTION_TRIGGER) => trigger_positions.push(index),
-            Some(item_type::COMPACTION) => checkpoints.push((index, meta.encrypted_content)),
-            _ => {}
-        }
-    }
-    let trigger = !trigger_positions.is_empty();
-    let has_synthetic_checkpoint = checkpoints
-        .iter()
-        .any(|(_, value)| value.as_deref().is_some_and(|v| v.starts_with(MARKER)));
-    if mode == Mode::Native && !has_synthetic_checkpoint {
-        return Ok(Prepared {
-            rewritten: None,
-            summary: None,
-            native_trigger: trigger,
-        });
-    }
-    if trigger_positions
-        .iter()
-        .any(|index| *index + 1 != items.len())
-    {
-        return Err(Error::bad_request(
-            "Codex compaction_trigger must be the final input item",
-        ));
-    }
-    if !trigger && checkpoints.is_empty() {
-        return Ok(Prepared {
-            rewritten: None,
-            summary: None,
-            native_trigger: false,
-        });
-    }
-    let mut checkpoints = checkpoints.iter().peekable();
-    let mut hydrated = Vec::with_capacity(items.len());
-    for (index, item) in items.iter().enumerate() {
-        if let Some((_, value)) = checkpoints.next_if(|(i, _)| *i == index) {
-            match value.as_deref().and_then(|v| v.strip_prefix(MARKER)) {
-                Some(summary) => hydrated.push(hydrated_message(summary)?),
-                None if mode == Mode::Native => hydrated.push(item.clone()),
-                None => {
-                    return Err(Error::bad_request(
-                        "Unsupported opaque Codex compaction checkpoint",
-                    ));
-                }
-            }
-        } else if trigger && mode == Mode::Text && index + 1 == items.len() {
-            continue;
-        } else if mode == Mode::Text
-            && item_meta(item).ok().is_some_and(|meta| {
-                meta.kind.as_deref() == Some(item_type::REASONING)
-                    && !meta.has_readable_reasoning
-                    && (meta.has_encrypted_content
-                        && meta
-                            .encrypted_content
-                            .as_deref()
-                            .is_none_or(|value| !value.is_empty()))
-            })
-        {
-            return Err(Error::bad_request(
-                "Synthetic compaction cannot process opaque encrypted reasoning items",
-            ));
-        } else {
-            hydrated.push(item.clone());
-        }
-    }
-    if mode == Mode::Native {
-        return Ok(Prepared {
-            rewritten: Some(rebuild(fields, &hydrated, has_synthetic_checkpoint)?),
-            summary: None,
-            native_trigger: trigger,
-        });
-    }
-    if !trigger {
-        return Ok(Prepared {
-            rewritten: Some(rebuild(fields, &hydrated, has_synthetic_checkpoint)?),
-            summary: None,
-            native_trigger: false,
-        });
-    }
-    let model = fields
-        .get(field::MODEL)
-        .and_then(|value| serde_json::from_str::<String>(value.get()).ok())
-        .or_else(|| effective_model.map(str::to_owned));
-    if fields
-        .get(field::PREVIOUS_RESPONSE_ID)
-        .is_some_and(|v| v.get() != value::NULL)
-        && !has_synthetic_checkpoint
-    {
-        return Err(Error::bad_request(super::FULL_HISTORY_REQUIRED));
-    }
-    let history = hydrated
-        .into_iter()
-        .filter(|item| {
-            item_meta(item).ok().and_then(|meta| meta.kind).as_deref()
-                != Some(item_type::ADDITIONAL_TOOLS)
-        })
-        .collect();
-    let request = SummaryRequest {
-        model,
-        instructions: fields.get(field::INSTRUCTIONS).cloned(),
-        reasoning: fields.get(field::REASONING).cloned(),
-        max_output_tokens: fields.get(field::MAX_OUTPUT_TOKENS).cloned(),
-        history,
-        stream: fields
-            .get(field::STREAM)
-            .and_then(|v| serde_json::from_str::<bool>(v.get()).ok())
-            .unwrap_or(false),
-    };
-    Ok(Prepared {
-        rewritten: None,
-        summary: Some(request),
-        native_trigger: false,
-    })
-}
-
-pub(super) fn needs_full_history(bytes: &[u8], mode: Mode) -> Result<bool> {
-    if !may_contain(bytes, field::PREVIOUS_RESPONSE_ID.as_bytes()) {
-        return Ok(false);
-    }
-    let fields: std::collections::HashMap<String, &RawValue> =
-        serde_json::from_slice(bytes).map_err(Error::bad_request)?;
-    let Some(previous) = fields.get(field::PREVIOUS_RESPONSE_ID) else {
-        return Ok(false);
-    };
-    let previous = serde_json::from_str::<String>(previous.get()).ok();
-    if previous
-        .as_deref()
-        .is_some_and(|id| id.starts_with(SYNTHETIC_RESPONSE_PREFIX))
-    {
-        return Ok(true);
-    }
-    if mode != Mode::Text || previous.is_none() {
-        return Ok(false);
-    }
-    let Some(input) = fields.get(field::INPUT) else {
-        return Ok(false);
-    };
-    if !input.get().trim_start().starts_with('[') {
-        return Ok(false);
-    }
-    let items: Vec<&RawValue> = serde_json::from_str(input.get()).map_err(Error::bad_request)?;
-    Ok(items
-        .last()
-        .and_then(|item| item_meta(item).ok())
-        .is_some_and(|meta| meta.kind.as_deref() == Some(item_type::COMPACTION_TRIGGER)))
-}
-
-fn rebuild(
-    mut fields: std::collections::HashMap<String, Box<RawValue>>,
-    items: &[Box<RawValue>],
-    strip_previous_response_id: bool,
-) -> Result<Vec<u8>> {
-    fields.insert(
-        field::INPUT.into(),
-        serde_json::value::to_raw_value(items).map_err(Error::bad_request)?,
-    );
-    if strip_previous_response_id {
-        fields.remove(field::PREVIOUS_RESPONSE_ID);
-    }
-    serde_json::to_vec(&fields).map_err(Error::bad_request)
-}
-
 fn may_contain(bytes: &[u8], token: &[u8]) -> bool {
     crate::body::has_json_unicode_escape(bytes) || memchr::memmem::find(bytes, token).is_some()
 }
 
-fn hydrated_message(summary: &str) -> Result<Box<RawValue>> {
-    let message = serde_json::json!({"type":item_type::MESSAGE,"role":role::USER,"content":[{"type":item_type::INPUT_TEXT,"text":format!("{NATIVE_SUMMARY_PREFIX}\n{summary}")}]});
-    serde_json::value::to_raw_value(&message).map_err(Error::bad_request)
+pub(super) fn checkpoint(content: Option<&RawValue>) -> Option<String> {
+    content
+        .and_then(text)?
+        .strip_prefix(MARKER)
+        .map(str::to_owned)
 }
 
-pub(super) fn is_router_checkpoint(content: Option<&RawValue>) -> bool {
-    content
-        .and_then(|raw| serde_json::from_str::<String>(raw.get()).ok())
-        .is_some_and(|text| text.starts_with(MARKER))
+fn readable_reasoning(fields: &Object<'_>) -> bool {
+    #[derive(Deserialize)]
+    struct Text {
+        text: Option<String>,
+    }
+    [field::SUMMARY, field::CONTENT].into_iter().any(|key| {
+        fields
+            .get(key)
+            .and_then(|value| serde_json::from_str::<Vec<&RawValue>>(value.get()).ok())
+            .is_some_and(|parts| {
+                parts.iter().any(|part| {
+                    serde_json::from_str::<Text>(part.get())
+                        .ok()
+                        .and_then(|part| part.text)
+                        .is_some_and(|text| !text.trim().is_empty())
+                })
+            })
+    })
 }
 
 fn item_meta(raw: &RawValue) -> serde_json::Result<ItemMeta> {
-    let fields: std::collections::HashMap<String, &RawValue> = serde_json::from_str(raw.get())?;
-    let string = |name: &str| {
-        fields.get(name).map_or(Ok(None), |value| {
-            if value.get() == value::NULL {
-                Ok(None)
-            } else {
-                serde_json::from_str::<String>(value.get()).map(Some)
-            }
-        })
+    let fields: Object<'_> = serde_json::from_str(raw.get())?;
+    let string = |name: &str| fields.get(name).copied().and_then(text);
+    let kind = string(field::TYPE);
+    let encrypted = fields.get(field::ENCRYPTED_CONTENT).copied();
+    let checkpoint = match kind.as_deref() {
+        Some(item_type::COMPACTION) => checkpoint(encrypted),
+        _ => None,
     };
+    let opaque_reasoning = kind.as_deref() == Some(item_type::REASONING)
+        && encrypted.is_some_and(|value| !matches!(value.get(), value::NULL | "\"\""))
+        && !readable_reasoning(&fields);
     Ok(ItemMeta {
-        kind: string(field::TYPE).unwrap_or(None),
-        encrypted_content: string(field::ENCRYPTED_CONTENT).unwrap_or(None),
-        has_encrypted_content: fields
-            .get(field::ENCRYPTED_CONTENT)
-            .is_some_and(|value| value.get() != value::NULL),
-        has_readable_reasoning: string(field::TYPE).ok().flatten().as_deref()
-            == Some(item_type::REASONING)
-            && [field::SUMMARY, field::CONTENT].iter().any(|key| {
-                fields
-                    .get(*key)
-                    .and_then(|value| serde_json::from_str::<Vec<&RawValue>>(value.get()).ok())
-                    .is_some_and(|parts| {
-                        parts.iter().any(|part| {
-                            #[derive(Deserialize)]
-                            struct Text {
-                                text: Option<String>,
-                            }
-                            serde_json::from_str::<Text>(part.get())
-                                .ok()
-                                .and_then(|part| part.text)
-                                .is_some_and(|text| !text.trim().is_empty())
-                        })
-                    })
-            }),
-        call_id: string(field::CALL_ID).unwrap_or(None),
-        role: string(field::ROLE).unwrap_or(None),
+        kind,
+        checkpoint,
+        opaque_reasoning,
+        call_id: string(field::CALL_ID),
+        role: string(field::ROLE),
     })
+}
+
+pub(super) fn prepare(
+    bytes: &[u8],
+    mode: Mode,
+    effective_model: Option<&str>,
+) -> Result<RequestPlan> {
+    let has_compaction = may_contain(bytes, item_type::COMPACTION.as_bytes());
+    if !has_compaction && !may_contain(bytes, field::PREVIOUS_RESPONSE_ID.as_bytes()) {
+        return Ok(RequestPlan::Forward(None));
+    }
+    let mut fields: Object<'_> = serde_json::from_slice(bytes).map_err(Error::bad_request)?;
+    let previous = fields.get(field::PREVIOUS_RESPONSE_ID).copied();
+    let previous_id = previous.and_then(text);
+    let input = if has_compaction {
+        array(fields.get(field::INPUT).copied())?.unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    let mut misplaced = false;
+    let mut final_trigger = false;
+    let mut hydrate = false;
+    let mut items = Vec::with_capacity(input.len());
+    for (index, &raw) in input.iter().enumerate() {
+        let meta = item_meta(raw).unwrap_or_default();
+        match meta.kind.as_deref() {
+            Some(item_type::COMPACTION_TRIGGER) if index + 1 == input.len() => final_trigger = true,
+            Some(item_type::COMPACTION_TRIGGER) => misplaced = true,
+            Some(item_type::COMPACTION) => hydrate |= meta.checkpoint.is_some(),
+            _ => {}
+        }
+        items.push((raw, meta));
+    }
+    let summarize = final_trigger && mode == Mode::Text;
+    let replay = previous_id
+        .as_deref()
+        .is_some_and(|id| summarize || id.starts_with(SYNTHETIC_RESPONSE_PREFIX));
+    if misplaced && (hydrate || (mode == Mode::Text && !replay)) {
+        return Err(Error::bad_request(
+            "Codex compaction_trigger must be the final input item",
+        ));
+    }
+    if replay {
+        return Ok(RequestPlan::Replay(super::FULL_HISTORY_REQUIRED));
+    }
+    if !summarize && !hydrate {
+        return Ok(RequestPlan::Forward(None));
+    }
+
+    let mut history = Vec::with_capacity(items.len());
+    for (raw, meta) in items {
+        if let Some(summary) = meta.checkpoint {
+            history.push(HistoryItem {
+                raw: user_message(&format!("{NATIVE_SUMMARY_PREFIX}\n{summary}"))?,
+                meta: ItemMeta {
+                    role: Some(role::USER.into()),
+                    ..Default::default()
+                },
+            });
+            continue;
+        }
+        if summarize {
+            match meta.kind.as_deref() {
+                Some(item_type::COMPACTION) => {
+                    return Err(Error::bad_request(
+                        "Unsupported opaque Codex compaction checkpoint",
+                    ));
+                }
+                Some(item_type::COMPACTION_TRIGGER | item_type::ADDITIONAL_TOOLS) => continue,
+                Some(item_type::REASONING) if meta.opaque_reasoning => {
+                    return Err(Error::bad_request(
+                        "Synthetic compaction cannot process opaque encrypted reasoning items",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        history.push(HistoryItem {
+            raw: raw.to_owned(),
+            meta,
+        });
+    }
+    if !summarize {
+        let input = encode(&history)?;
+        fields.insert(field::INPUT.into(), &input);
+        fields.remove(field::PREVIOUS_RESPONSE_ID);
+        return serde_json::to_vec(&fields)
+            .map(|bytes| RequestPlan::Forward(Some(bytes)))
+            .map_err(Error::bad_request);
+    }
+    if previous.is_some_and(|v| v.get() != value::NULL) && !hydrate {
+        return Err(Error::bad_request(super::FULL_HISTORY_REQUIRED));
+    }
+    let owned = |key: &str| fields.get(key).map(|raw| (*raw).to_owned());
+    Ok(RequestPlan::Summary(SummaryRequest {
+        model: fields
+            .get(field::MODEL)
+            .copied()
+            .and_then(text)
+            .or_else(|| effective_model.map(str::to_owned)),
+        instructions: owned(field::INSTRUCTIONS),
+        reasoning: owned(field::REASONING),
+        max_output_tokens: owned(field::MAX_OUTPUT_TOKENS),
+        history,
+        stream: fields
+            .get(field::STREAM)
+            .is_some_and(|raw| raw.get() == "true"),
+    }))
 }
 
 pub(super) fn is_context_overflow(status: u16, body: &[u8]) -> bool {
@@ -578,29 +456,35 @@ mod tests {
         }).to_string().into_bytes()
     }
 
+    fn forward(bytes: &[u8], mode: Mode) -> Option<Vec<u8>> {
+        match prepare(bytes, mode, None).unwrap() {
+            RequestPlan::Forward(rewritten) => rewritten,
+            _ => panic!("expected forward plan"),
+        }
+    }
+
+    fn summary_plan(bytes: &[u8]) -> SummaryRequest {
+        match prepare(bytes, Mode::Text, None).unwrap() {
+            RequestPlan::Summary(summary) => summary,
+            _ => panic!("expected summary plan"),
+        }
+    }
+
     #[test]
     fn native_trigger_and_unknown_checkpoint_are_exact_passthrough() {
         let trigger = request(TRIGGER);
-        let prepared = prepare(&trigger, Mode::Native, None).unwrap();
-        assert_eq!(prepared.rewritten, None);
-        assert!(prepared.native_trigger);
+        assert_eq!(forward(&trigger, Mode::Native), None);
 
         let opaque = request(r#"{"type":"compaction","encrypted_content":"ciphertext"}"#);
-        let prepared = prepare(&opaque, Mode::Native, None).unwrap();
-        assert_eq!(prepared.rewritten, None);
-        assert!(prepared.summary.is_none());
+        assert_eq!(forward(&opaque, Mode::Native), None);
+        assert_eq!(forward(&opaque, Mode::Text), None);
 
         let misplaced = request(&format!(r#"{TRIGGER},{{"type":"message","role":"user"}}"#));
-        let prepared = prepare(&misplaced, Mode::Native, None).unwrap();
-        assert_eq!(prepared.rewritten, None);
-        assert!(prepared.native_trigger);
+        assert_eq!(forward(&misplaced, Mode::Native), None);
+        assert!(prepare(&misplaced, Mode::Text, None).is_err());
 
         let escaped = request(r#"{"type":"compaction\u005ftrigger"}"#);
-        assert!(
-            prepare(&escaped, Mode::Native, None)
-                .unwrap()
-                .native_trigger
-        );
+        assert_eq!(forward(&escaped, Mode::Native), None);
     }
 
     #[test]
@@ -611,10 +495,7 @@ mod tests {
         let bytes = format!(
             r#"{{"instructions":{opaque},"input":[{{"type":"compaction","encrypted_content":"model-router:compaction:v1:summary"}},{item}]}}"#
         );
-        let native = prepare(bytes.as_bytes(), Mode::Native, None)
-            .unwrap()
-            .rewritten
-            .unwrap();
+        let native = forward(bytes.as_bytes(), Mode::Native).unwrap();
         let fields: std::collections::HashMap<String, Box<RawValue>> =
             serde_json::from_slice(&native).unwrap();
         let items: Vec<Box<RawValue>> = serde_json::from_str(fields["input"].get()).unwrap();
@@ -624,14 +505,11 @@ mod tests {
         let bytes = format!(
             r#"{{"instructions":{opaque},"reasoning":{opaque},"max_output_tokens":512,"input":[{item},{{"type":"compaction_trigger"}}]}}"#
         );
-        let summary = prepare(bytes.as_bytes(), Mode::Text, None)
-            .unwrap()
-            .summary
-            .unwrap();
+        let summary = summary_plan(bytes.as_bytes());
         assert_eq!(summary.instructions.unwrap().get(), opaque);
         assert_eq!(summary.reasoning.unwrap().get(), opaque);
         assert_eq!(summary.max_output_tokens.unwrap().get(), "512");
-        assert_eq!(summary.history[0].get(), item);
+        assert_eq!(summary.history[0].raw.get(), item);
     }
 
     #[test]
@@ -639,17 +517,14 @@ mod tests {
         let first = request(&format!(
             r#"{{"type":"message","role":"user","content":"work"}},{TRIGGER}"#
         ));
-        let prepared = prepare(&first, Mode::Text, None).unwrap();
-        let summary = prepared.summary.unwrap();
+        let summary = summary_plan(&first);
         assert!(summary.stream);
         let response = summary.finish(&completed("remember the work")).unwrap();
         let checkpoint = response["output"][0].clone();
         let second = serde_json::json!({
             "model":"test", "input":[checkpoint, {"type":"message","role":"user","content":"continue"}, {"type":"compaction_trigger"}]
         }).to_string().into_bytes();
-        let prepared = prepare(&second, Mode::Text, None).unwrap();
-        let body: Value =
-            serde_json::from_slice(&prepared.summary.unwrap().body().unwrap()).unwrap();
+        let body: Value = serde_json::from_slice(&summary_plan(&second).body().unwrap()).unwrap();
         let input = body["input"].as_array().unwrap();
         assert_eq!(input[0]["role"], "user");
         assert!(
@@ -659,8 +534,8 @@ mod tests {
                 .contains("remember the work")
         );
 
-        let native = prepare(&second, Mode::Native, None).unwrap();
-        let rewritten: Value = serde_json::from_slice(&native.rewritten.unwrap()).unwrap();
+        let rewritten: Value =
+            serde_json::from_slice(&forward(&second, Mode::Native).unwrap()).unwrap();
         assert_eq!(rewritten["model"], "test");
         assert_eq!(rewritten["input"][0]["type"], "message");
         let resumed = rewritten["input"][0]["content"][0]["text"]
@@ -672,7 +547,9 @@ mod tests {
 
     #[test]
     fn text_mode_rejects_unrecognized_opaque_checkpoint() {
-        let opaque = request(r#"{"type":"compaction","encrypted_content":"ciphertext"}"#);
+        let opaque = request(&format!(
+            r#"{{"type":"compaction","encrypted_content":"ciphertext"}},{TRIGGER}"#
+        ));
         assert!(prepare(&opaque, Mode::Text, None).is_err());
     }
 
@@ -688,10 +565,8 @@ mod tests {
             {"type":"message","role":"user","content":"after"}
         ]);
         let bytes = serde_json::json!({"input":input}).to_string();
-        let rewritten = prepare(bytes.as_bytes(), Mode::Native, None)
-            .unwrap()
-            .rewritten
-            .unwrap();
+        let rewritten = forward(bytes.as_bytes(), Mode::Native).unwrap();
+        assert_eq!(forward(bytes.as_bytes(), Mode::Text).unwrap(), rewritten);
         let output: Value = serde_json::from_slice(&rewritten).unwrap();
         assert_eq!(output["input"].as_array().unwrap().len(), 7);
         for index in [1, 2, 3, 4, 6] {
@@ -706,7 +581,9 @@ mod tests {
             );
         }
         for index in [2, 3, 4] {
-            let bytes = serde_json::json!({"input":[input[0], input[index], input[5]]}).to_string();
+            let bytes =
+                serde_json::json!({"input":[input[0], input[index], input[5], {"type":"compaction_trigger"}]})
+                    .to_string();
             assert!(prepare(bytes.as_bytes(), Mode::Text, None).is_err());
         }
     }
@@ -715,19 +592,12 @@ mod tests {
     fn summary_drops_additional_tool_declarations_and_rejects_opaque_reasoning() {
         let declaration = r#"{"type":"additional_tools","tools":[{"name":"x"}]}"#;
         let native_bytes = request(&format!("{declaration},{TRIGGER}"));
-        assert_eq!(
-            prepare(&native_bytes, Mode::Native, None)
-                .unwrap()
-                .rewritten,
-            None
-        );
+        assert_eq!(forward(&native_bytes, Mode::Native), None);
 
         let bytes = request(&format!(
             r#"{{"type":"additional_tools","tools":[{{"name":"x"}}]}},{{"type":"message","role":"user","content":"do work"}},{TRIGGER}"#
         ));
-        let prepared = prepare(&bytes, Mode::Text, None).unwrap();
-        let body: Value =
-            serde_json::from_slice(&prepared.summary.unwrap().body().unwrap()).unwrap();
+        let body: Value = serde_json::from_slice(&summary_plan(&bytes).body().unwrap()).unwrap();
         assert_eq!(body["input"].as_array().unwrap().len(), 2);
         assert_eq!(body["input"][0]["role"], "user");
         assert_eq!(body["input"][1]["content"][0]["text"], NATIVE_PROMPT);
@@ -740,10 +610,7 @@ mod tests {
         let readable = request(&format!(
             r#"{{"type":"reasoning","encrypted_content":"provider-owned","summary":[{{"type":"summary_text","text":"The result is 45"}}]}},{TRIGGER}"#
         ));
-        let summary = prepare(&readable, Mode::Text, None)
-            .unwrap()
-            .summary
-            .unwrap();
+        let summary = summary_plan(&readable);
         let body: Value = serde_json::from_slice(&summary.body().unwrap()).unwrap();
         assert_eq!(body["input"][0]["encrypted_content"], "provider-owned");
         assert_eq!(body["input"][0]["summary"][0]["text"], "The result is 45");
@@ -755,19 +622,21 @@ mod tests {
         serde_json::from_slice::<Value>(bytes).unwrap();
         assert!(!may_contain(bytes, b"compaction"));
         assert!(!may_contain(bytes, b"previous_response_id"));
-        let prepared = prepare(bytes, Mode::Native, None).unwrap();
-        assert!(prepared.rewritten.is_none());
-        assert!(prepared.summary.is_none());
-        assert!(!prepared.native_trigger);
-        assert!(!needs_full_history(bytes, Mode::Native).unwrap());
+        assert_eq!(forward(bytes, Mode::Native), None);
     }
 
     #[test]
     fn escaped_compaction_fields_and_explicit_overflow_diagnostics_are_recognized() {
         let bytes = br#"{"model":"test","input":[{"type":"comp\u0061ction_trigger"}]}"#;
-        assert!(prepare(bytes, Mode::Text, None).unwrap().summary.is_some());
+        assert!(matches!(
+            prepare(bytes, Mode::Text, None),
+            Ok(RequestPlan::Summary(_))
+        ));
         let replay = br#"{"previous_response_\u0069d":"resp_model_router_1","input":[]}"#;
-        assert!(needs_full_history(replay, Mode::Native).unwrap());
+        assert!(matches!(
+            prepare(replay, Mode::Native, None),
+            Ok(RequestPlan::Replay(_))
+        ));
         for message in [
             "The input (100 tokens) is longer than the model's context length (50 tokens).",
             "Requested token count exceeds the model's maximum context length of 50 tokens.",
@@ -783,22 +652,24 @@ mod tests {
     }
 
     #[test]
-    fn text_compaction_rejects_previous_response_id_without_synthetic_checkpoint() {
-        let bytes = serde_json::json!({
-            "model":"test", "previous_response_id":"upstream-1",
-            "input":[{"type":"message","role":"user","content":"partial"},{"type":"compaction_trigger"}]
-        }).to_string();
-        assert!(prepare(bytes.as_bytes(), Mode::Text, None).is_err());
-    }
-
-    #[test]
     fn synthetic_response_ids_and_text_compaction_require_replay() {
-        let id = serde_json::json!({"previous_response_id":"resp_model_router_12","input":[]})
-            .to_string();
-        assert!(needs_full_history(id.as_bytes(), Mode::Native).unwrap());
-        let trigger = serde_json::json!({"previous_response_id":"upstream-id","input":[{"type":"compaction_trigger"}]}).to_string();
-        assert!(needs_full_history(trigger.as_bytes(), Mode::Text).unwrap());
-        assert!(!needs_full_history(trigger.as_bytes(), Mode::Native).unwrap());
+        let synthetic = br#"{"previous_response_id":"resp_model_router_12"}"#;
+        let upstream = br#"{"previous_response_id":"upstream-id"}"#;
+        for mode in [Mode::Native, Mode::Text] {
+            assert!(matches!(
+                prepare(synthetic, mode, None),
+                Ok(RequestPlan::Replay(_))
+            ));
+            assert_eq!(forward(upstream, mode), None);
+        }
+
+        let trigger =
+            br#"{"previous_response_id":"upstream-id","input":[{"type":"compaction_trigger"}]}"#;
+        assert!(matches!(
+            prepare(trigger, Mode::Text, None),
+            Ok(RequestPlan::Replay(_))
+        ));
+        assert_eq!(forward(trigger, Mode::Native), None);
     }
 
     #[test]
@@ -807,15 +678,15 @@ mod tests {
         let input = format!(
             r#"{{"previous_response_id":"upstream","input":[{{"type":"message","content":{deep}}},{TRIGGER}]}}"#
         );
-        assert!(needs_full_history(input.as_bytes(), Mode::Text).unwrap());
+        assert!(matches!(
+            prepare(input.as_bytes(), Mode::Text, None),
+            Ok(RequestPlan::Replay(_))
+        ));
     }
 
     #[test]
     fn only_completed_nonempty_nonrefused_text_summaries_are_accepted() {
-        let request = prepare(&request(TRIGGER), Mode::Text, None)
-            .unwrap()
-            .summary
-            .unwrap();
+        let request = summary_plan(&request(TRIGGER));
         for bytes in [
             br#"{"status":"incomplete","output":[]}"#.as_slice(),
             br#"{"status":"completed","output":[]}"#.as_slice(),
@@ -830,7 +701,7 @@ mod tests {
     #[test]
     fn trim_removes_oldest_call_and_matching_result_but_keeps_latest_user_segment() {
         let bytes = br#"{"model":"test","input":[{"type":"function_call","call_id":"c1"},{"type":"function_call_output","call_id":"c1","output":"done"},{"type":"message","role":"user","content":"older"},{"type":"message","role":"user","content":"latest"},{"type":"compaction_trigger"}]}"#;
-        let mut summary = prepare(bytes, Mode::Text, None).unwrap().summary.unwrap();
+        let mut summary = summary_plan(bytes);
         assert!(summary.trim_oldest());
         let body: Value = serde_json::from_slice(&summary.body().unwrap()).unwrap();
         let input = body["input"].as_array().unwrap();
@@ -838,5 +709,21 @@ mod tests {
         assert_eq!(input[1]["content"], "latest");
         assert!(summary.trim_oldest());
         assert!(!summary.trim_oldest());
+    }
+
+    #[test]
+    fn trim_protects_instructions_and_calls_spanning_a_hydrated_user_message() {
+        let bytes = br#"{"input":[
+            {"role":"developer","content":"keep"},
+            {"type":"instructions"},
+            {"type":"function_call","call_id":"c1"},
+            {"type":"compaction","encrypted_content":"model-router:compaction:v1:latest"},
+            {"type":"function_call_output","call_id":"c1"},
+            {"role":"assistant","content":"done"},
+            {"type":"compaction_trigger"}
+        ]}"#;
+        let mut summary = summary_plan(bytes);
+        assert!(!summary.trim_oldest());
+        assert_eq!(summary.history.len(), 6);
     }
 }

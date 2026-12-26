@@ -60,14 +60,14 @@ Set `responses_lite = false` for a provider or model that requires classic Respo
 
 If the current Lite list is missing from the start of input, the router reconstructs it from potentially incomplete declarations and removal notices. It flattens only the default `functions` namespace. Translating a Lite continuation requires full input without `previous_response_id`.
 
-Filtering covers `tools`, `additional_tools` and replayed items, including during compaction. An explicit choice of a disabled tool falls back to `auto`.
+Filtering covers `tools`, `additional_tools` and replayed items, including during compaction.
 
 | Setting | Request change |
 | --- | --- |
 | `web_search = false` | Removes hosted search declarations and `web_search_call`. |
 | `tool_search = false` | Removes tool discovery declarations, `tool_search_call` and `tool_search_output`. |
-| `image_generation = false` | Removes hosted image generation declarations and `image_generation_call`. |
-| `reasoning_effort_updates = false` | Drops `configuration_update` items. |
+| `image_generation = false` | Drops replayed `image_generation_call` items. |
+| `reasoning_effort_updates = false` | Copies the latest valid `configuration_update` effort to `reasoning.effort` and removes the updates. |
 | `standalone_tool_output = false` | Converts readable function outputs lacking a call ID to `role: "tool"` messages. Requires tool-role support. Encrypted outputs pass through. |
 | `tool_call_namespace = false` | Strips namespaces from function and custom tool calls and outputs. Leave unset on Flare to distinguish same-named tools. |
 
@@ -97,4 +97,5 @@ Synthetic compaction rejects unknown checkpoints and encrypted reasoning without
 Codex can [reuse a connection](https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs) across model changes. Routing only at upgrade could send a local turn to a hosted provider. The router resolves each `response.create` and reuses the upstream socket for the same provider. An omitted model falls back to the original handshake hint or the provider selected by authentication.
 
 - A provider switch with `previous_response_id` returns `previous_response_not_found`. Omit the ID on retry. Switching cancels unfinished upstream inference and queued writes.
+- Overrides targeting `reasoning_effort_updates = false` also require a full retry for every `previous_response_id` because continuations can omit earlier effort changes.
 - Only a fresh upgrade can return HTTP 426, [Codex's HTTP fallback signal](https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs). For HTTP-only destinations the router closes a reused socket and returns 426 on reconnect.

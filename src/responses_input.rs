@@ -6,12 +6,6 @@ use serde_json::value::RawValue;
 use crate::error::{Error, Result};
 
 #[derive(Deserialize)]
-pub(crate) struct Request<'a> {
-    #[serde(borrow)]
-    input: Option<&'a RawValue>,
-}
-
-#[derive(Deserialize)]
 struct Item<'a> {
     #[serde(rename = "type")]
     kind: Option<String>,
@@ -26,9 +20,13 @@ pub(crate) struct Input<'a> {
     items: Vec<(&'a RawValue, Option<Item<'a>>)>,
 }
 
-impl<'a> Request<'a> {
-    pub fn input(&self) -> Result<Option<Input<'a>>> {
-        let Some(raw) = self.input.filter(|raw| raw.get().starts_with('[')) else {
+fn string(raw: Option<&RawValue>) -> Option<String> {
+    raw.and_then(|raw| serde_json::from_str(raw.get()).ok())
+}
+
+impl<'a> Input<'a> {
+    pub fn parse(raw: Option<&'a RawValue>) -> Result<Option<Self>> {
+        let Some(raw) = raw.filter(|raw| raw.get().starts_with('[')) else {
             return Ok(None);
         };
         let items: Vec<&RawValue> = serde_json::from_str(raw.get()).map_err(Error::bad_request)?;
@@ -45,19 +43,18 @@ impl<'a> Request<'a> {
             .collect();
         Ok(Some(Input { raw, items }))
     }
-}
 
-fn string(raw: Option<&RawValue>) -> Option<String> {
-    raw.and_then(|raw| serde_json::from_str(raw.get()).ok())
-}
+    pub fn items_of_type(&self, kind: &str) -> impl DoubleEndedIterator<Item = &'a RawValue> {
+        self.items.iter().filter_map(move |(raw, item)| {
+            (item.as_ref()?.kind.as_deref() == Some(kind)).then_some(*raw)
+        })
+    }
 
-impl Input<'_> {
     pub fn filter(
         &self,
-        bytes: &[u8],
         unsupported: &BTreeSet<&str>,
         preserve: impl Fn(Option<&str>, Option<&RawValue>) -> bool,
-    ) -> Result<Option<Vec<u8>>> {
+    ) -> Option<Vec<&'a RawValue>> {
         let protected = |item: &Item<'_>| preserve(item.kind.as_deref(), item.encrypted_content);
         let unsupported_kind = |item: &Item<'_>| {
             item.kind
@@ -76,7 +73,7 @@ impl Input<'_> {
             })
             .collect();
         if !dropped {
-            return Ok(None);
+            return None;
         }
         let kept: Vec<&RawValue> = self
             .items
@@ -91,13 +88,17 @@ impl Input<'_> {
                 (!remove).then_some(*raw)
             })
             .collect();
+        Some(kept)
+    }
+
+    pub fn replace(&self, bytes: &[u8], kept: &[&RawValue]) -> Result<Vec<u8>> {
         let raw = self.raw.get();
         let start = raw.as_ptr() as usize - bytes.as_ptr() as usize;
         let mut rewritten = Vec::with_capacity(bytes.len());
         rewritten.extend_from_slice(&bytes[..start]);
-        serde_json::to_writer(&mut rewritten, &kept).map_err(Error::bad_request)?;
+        serde_json::to_writer(&mut rewritten, kept).map_err(Error::bad_request)?;
         rewritten.extend_from_slice(&bytes[start + raw.len()..]);
-        Ok(Some(rewritten))
+        Ok(rewritten)
     }
 }
 
@@ -105,13 +106,17 @@ pub(crate) fn filter_configured(bytes: &[u8], types: &[String]) -> Result<Option
     if types.is_empty() || bytes.is_empty() {
         return Ok(None);
     }
+    #[derive(Deserialize)]
+    struct Request<'a> {
+        #[serde(borrow)]
+        input: Option<&'a RawValue>,
+    }
     let request: Request<'_> = serde_json::from_slice(bytes).map_err(Error::bad_request)?;
-    let Some(input) = request.input()? else {
+    let Some(input) = Input::parse(request.input)? else {
         return Ok(None);
     };
-    input.filter(
-        bytes,
-        &types.iter().map(String::as_str).collect(),
-        |_, _| false,
-    )
+    input
+        .filter(&types.iter().map(String::as_str).collect(), |_, _| false)
+        .map(|kept| input.replace(bytes, &kept))
+        .transpose()
 }

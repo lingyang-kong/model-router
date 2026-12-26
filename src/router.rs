@@ -12,7 +12,7 @@ use tokio::sync::RwLock;
 use crate::protocol::{header, token};
 use crate::{
     Config,
-    adapters::{CatalogFormat, Client, ClientKind},
+    adapters::{CatalogFormat, ClientKind, codex},
     body::{BufferedRequest, stream_body},
     catalog::CatalogState,
     config::{Provider, RouteAction, header_has_token, sanitize_headers},
@@ -101,7 +101,6 @@ async fn handle_request(
     request: Request,
 ) -> Result<Response> {
     let client = ClientKind::from_headers(request.headers());
-    let adapter = client.adapter();
     let profile = state.config.clients.get(&client);
     let format = profile
         .and_then(|profile| profile.format)
@@ -124,9 +123,9 @@ async fn handle_request(
         ));
     }
     if header_has_token(request.headers(), header::UPGRADE, token::WEBSOCKET) {
-        return websocket::forward(&state, request, action, origin, adapter).await;
+        return websocket::forward(&state, request, action, origin, client).await;
     }
-    forward_http(&state, request, action, origin, adapter, format).await
+    forward_http(&state, request, action, origin, client, format).await
 }
 
 async fn forward_http(
@@ -134,7 +133,7 @@ async fn forward_http(
     request: Request,
     action: &RouteAction,
     origin: Option<&Arc<Provider>>,
-    adapter: Option<Client>,
+    client: ClientKind,
     format: CatalogFormat,
 ) -> Result<Response> {
     let (mut parts, body) = request.into_parts();
@@ -161,11 +160,8 @@ async fn forward_http(
             };
             (Arc::clone(provider), body)
         }
-        RouteAction::Model { .. } if adapter.is_some() => {
-            return adapter
-                .unwrap()
-                .forward_model(state, parts, body, origin)
-                .await;
+        RouteAction::Model { .. } if client == ClientKind::Codex => {
+            return codex::forward(state, parts, body, origin).await;
         }
         RouteAction::Model { .. } => {
             let buffered = BufferedRequest::collect(body, &parts.headers).await?;

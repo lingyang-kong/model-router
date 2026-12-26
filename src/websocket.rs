@@ -10,7 +10,7 @@ use hyper_util::rt::TokioIo;
 
 use crate::protocol::{header, token};
 use crate::{
-    adapters::{Client, websocket::WebSocketContext},
+    adapters::{ClientKind, codex, websocket::WebSocketContext},
     body::stream_body,
     config::{Provider, RouteAction, header_has_token, sanitize_headers},
     error::{Error, Result},
@@ -22,38 +22,39 @@ pub(crate) async fn forward(
     mut request: Request,
     action: &RouteAction,
     origin: Option<&Arc<Provider>>,
-    adapter: Option<Client>,
+    client: ClientKind,
 ) -> Result<Response> {
-    let (model, adapter) = match action {
-        RouteAction::Forward { .. } => (None, None),
+    let (hint, adapted) = match action {
+        RouteAction::Forward { .. } => (None, false),
+        RouteAction::Model { .. } if client == ClientKind::Codex => {
+            (codex::model_hint(request.headers())?, true)
+        }
         RouteAction::Model { .. } => {
-            let client = adapter.ok_or_else(|| {
-                Error::bad_request("WebSocket model routes require a supported client")
-            })?;
-            (client.model_hint(request.headers())?, Some(client))
+            return Err(Error::bad_request(
+                "WebSocket model routes require a supported client",
+            ));
         }
         RouteAction::Catalog { .. } => {
             return Err(Error::bad_request("Catalog actions use HTTP requests"));
         }
     };
-    let model = state.config.resolve_model(model)?;
-    let model = model.map(std::borrow::Cow::into_owned);
+    let model = state.config.resolve_model(hint)?;
     let provider = match action {
         RouteAction::Forward {
             provider: Some(name),
         } => Arc::clone(state.config.provider(name)?),
         _ => state.resolve_provider(model.as_deref(), origin).await?,
     };
-    if adapter.is_some() && !provider.capabilities.supports_websocket() {
+    if adapted && !provider.capabilities.supports_websocket() {
         provider.validate_credential_scope(origin)?;
         return Ok(StatusCode::UPGRADE_REQUIRED.into_response());
     }
+    let original_model = hint.map(str::to_owned);
     let mut downstream = hyper::upgrade::on(&mut request);
     let (mut parts, body) = request.into_parts();
-    if let Some(adapter) = adapter {
-        adapter.override_model_hint(&mut parts.headers, &state.config.model_overrides)?;
+    if adapted {
+        codex::override_model_hint(&mut parts.headers, &state.config.model_overrides)?;
     }
-    let adapted = adapter.is_some();
     let opening = connect(state, &provider, origin, &parts, stream_body(body), adapted);
     let response = tokio::select! {
         response = opening => response?,
@@ -72,24 +73,19 @@ pub(crate) async fn forward(
     sanitize_headers(&mut headers);
     restore_upgrade_headers(response.headers(), &mut headers);
     let upstream = response.upgrade().await.map_err(Error::bad_gateway)?;
-    let adaptation = adapter.map(|adapter| {
-        (
-            adapter,
-            WebSocketContext {
-                state: Arc::clone(state),
-                provider: Arc::clone(&provider),
-                headers: parts.headers,
-                uri: parts.uri,
-                model,
-                origin: origin.cloned(),
-            },
-        )
+    let adaptation = adapted.then(|| WebSocketContext {
+        state: Arc::clone(state),
+        provider: Arc::clone(&provider),
+        headers: parts.headers,
+        uri: parts.uri,
+        original_model,
+        origin: origin.cloned(),
     });
     tokio::spawn(async move {
         if let Ok(downstream) = downstream.await {
             let downstream = TokioIo::new(downstream);
-            if let Some((adapter, context)) = adaptation {
-                crate::adapters::websocket::relay(downstream, upstream, adapter, context).await;
+            if let Some(context) = adaptation {
+                crate::adapters::websocket::relay(downstream, upstream, context).await;
             } else {
                 let mut downstream = downstream;
                 let mut upstream = upstream;

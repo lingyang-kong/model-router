@@ -5,7 +5,7 @@ use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::tools::{Object, ToolKind, array, encode, text};
+use super::tools::{Object, ToolKind, array, encode, object, text};
 use crate::{
     capabilities::Capabilities,
     error::{Error, Result},
@@ -67,13 +67,7 @@ pub(super) fn needs_full_history(bytes: &[u8], http_marker: bool) -> Result<bool
         return Ok(false);
     }
     Ok(http_marker
-        || metadata(request.client_metadata)?.is_some_and(|metadata| ws_enabled(&metadata)))
-}
-
-pub(super) fn metadata(raw: Option<&RawValue>) -> Result<Option<Object<'_>>> {
-    raw.filter(|raw| raw.get().starts_with('{'))
-        .map(|raw| serde_json::from_str(raw.get()).map_err(Error::bad_request))
-        .transpose()
+        || object(request.client_metadata)?.is_some_and(|metadata| ws_enabled(&metadata)))
 }
 
 #[derive(Default)]
@@ -215,7 +209,7 @@ impl<'a> Catalog<'a> {
 // Codex's build_reasoning requests AllTurns only for Lite.
 // https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs
 pub(super) fn classic_reasoning(raw: Option<&RawValue>) -> Result<Option<Box<RawValue>>> {
-    let Some(mut reasoning) = metadata(raw)? else {
+    let Some(mut reasoning) = object(raw)? else {
         return Ok(None);
     };
     if reasoning

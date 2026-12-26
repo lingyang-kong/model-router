@@ -40,12 +40,15 @@ pub(in crate::adapters) async fn route(
     {
         return WebSocketAction::Forward(Message::Text(text));
     }
-    let original_model = selector.model.as_deref();
+    let original_model = selector
+        .model
+        .as_deref()
+        .or(context.original_model.as_deref());
     let resolved = match context.state.config.resolve_model(original_model) {
         Ok(resolved) => resolved,
         Err(error) => return failure(error, selector.stream_id),
     };
-    let model = resolved.as_deref().or(context.model.as_deref());
+    let model = resolved.as_deref();
     let provider = match context
         .state
         .resolve_provider(model, context.origin.as_ref())
@@ -58,8 +61,20 @@ pub(in crate::adapters) async fn route(
         return failure(error, selector.stream_id);
     }
     if Arc::ptr_eq(&provider, &context.provider) {
+        let overridden = model != original_model;
+        // A continuation can repeat the pinned effort but omit its latest update.
+        // https://github.com/openai/codex/blob/main/codex-rs/core/tests/suite/reasoning_effort_override.rs
+        if selector.previous_response_id.is_some()
+            && overridden
+            && provider.capabilities_for(model).reasoning_effort_updates == Some(false)
+        {
+            return previous_response_not_found(
+                "Reasoning effort translation requires full input",
+                selector.stream_id,
+            );
+        }
         let text = match model {
-            Some(target) if selector.model.is_some() && Some(target) != original_model => {
+            Some(target) if selector.model.is_some() && overridden => {
                 match rewrite_model(text.as_bytes(), target) {
                     Ok(bytes) => String::from_utf8(bytes).expect("JSON is UTF-8").into(),
                     Err(error) => return failure(error, selector.stream_id),
@@ -67,7 +82,7 @@ pub(in crate::adapters) async fn route(
             }
             _ => text,
         };
-        return transport::websocket_request(text, context, model, selector.stream_id).await;
+        return transport::websocket_request(text, context, model, selector.stream_id);
     }
     if selector.previous_response_id.is_some() {
         return previous_response_not_found(

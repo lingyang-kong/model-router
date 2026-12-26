@@ -485,7 +485,7 @@ async fn filters_incompatible_replay_for_http_websocket_and_synthetic_compaction
         Mode::Ok,
         Compatibility::Custom,
         json!({"drop_input_item_types":["provider_call"],"capabilities":{"responses_lite":false},
-            "models":{"gpt-test":{"capabilities":{"tool_call_namespace":false}}}}),
+            "models":{"gpt-test":{"capabilities":{"tool_call_namespace":false,"reasoning_effort_updates":false}}}}),
     )
     .await;
     let mut body = request(
@@ -493,13 +493,15 @@ async fn filters_incompatible_replay_for_http_websocket_and_synthetic_compaction
             {"type":"additional_tools","role":"developer","tools":[{"name":"parent-only"}]},
             {"type":"provider_call","call_id":"old-call","role":{"provider":"custom"}},
             {"type":"function_call_output","call_id":"old-call","output":"old result"},
+            {"type":"configuration_update","reasoning":{"effort":"medium"}},
+            {"type":"configuration_update","reasoning":{"effort":"low"}},
             {"type":"message","role":"user","content":"provider_call"},
             {"type":"function_call","name":"collaboration.spawn_agent","call_id":"spawn","arguments":"{}"},
             {"type":"function_call_output","name":"collaboration.spawn_agent","call_id":"spawn","output":"done"}
         ]),
         false,
     );
-    let mut expected_input = body["input"].as_array().unwrap()[3..].to_vec();
+    let mut expected_input = body["input"].as_array().unwrap()[5..].to_vec();
     for item in &mut expected_input[1..] {
         item["name"] = json!("spawn_agent");
     }
@@ -531,6 +533,9 @@ async fn filters_incompatible_replay_for_http_websocket_and_synthetic_compaction
     let seen = f.upstream.seen.lock().unwrap();
     let forwarded = captured_bodies(&seen);
     assert_eq!(forwarded.len(), 3);
+    for request in &forwarded {
+        assert_eq!(request["reasoning"]["effort"], "low");
+    }
     for request in &forwarded[..2] {
         assert_eq!(request["input"], json!(expected_input));
         assert_eq!(request["tools"], body["tools"]);

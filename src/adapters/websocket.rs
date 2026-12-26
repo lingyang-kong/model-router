@@ -23,8 +23,9 @@ use tokio_tungstenite::{
     },
 };
 
+use super::codex;
 use crate::protocol::header;
-use crate::{adapters::Client, config::Provider, error::Error, router::RouterState};
+use crate::{config::Provider, error::Error, router::RouterState};
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -34,8 +35,8 @@ pub(crate) struct WebSocketContext {
     pub provider: Arc<Provider>,
     pub headers: HeaderMap,
     pub uri: Uri,
-    /// The resolved handshake model, used when a request omits model.
-    pub model: Option<String>,
+    /// The client's handshake hint before overrides, used when a request omits model.
+    pub original_model: Option<String>,
     /// Credential owner, independent of the current upstream provider.
     pub origin: Option<Arc<Provider>>,
 }
@@ -84,7 +85,6 @@ type ResponseJob = BoxFuture<'static, Vec<Message>>;
 pub(crate) async fn relay(
     downstream: TokioIo<DownstreamUpgraded>,
     upstream: reqwest::Upgraded,
-    client: Client,
     context: WebSocketContext,
 ) {
     let config = WebSocketConfig::default()
@@ -117,7 +117,7 @@ pub(crate) async fn relay(
         {
             let context = Arc::clone(&context);
             preparation =
-                Some(async move { client.websocket_request(message, &context).await }.boxed());
+                Some(async move { codex::websocket_request(message, &context).await }.boxed());
         }
         tokio::select! {
             incoming = downstream_stream.next() => {
@@ -163,7 +163,7 @@ pub(crate) async fn relay(
                     Some(Ok(Message::Ping(_))) => {}
                     Some(Ok(message)) => {
                         let encrypted = context.provider.capabilities.encrypted_agent_message == Some(true);
-                        outgoing.push_back(client.adapt_websocket_response(message, encrypted));
+                        outgoing.push_back(codex::adapt_websocket_response(message, encrypted));
                     }
                     _ => return,
                 }

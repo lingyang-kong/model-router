@@ -18,8 +18,15 @@ mod tools;
 mod transport;
 mod websocket;
 
-pub(super) use transport::{adapt_websocket_response, forward};
+pub(super) use transport::adapt_websocket_response;
+pub(crate) use transport::forward;
 pub(super) use websocket::route as websocket_request;
+
+enum RequestPlan {
+    Forward(Option<Vec<u8>>),
+    Summary(compaction::SummaryRequest),
+    Replay(&'static str),
+}
 
 mod event {
     pub const CREATE: &str = "response.create";
@@ -310,7 +317,7 @@ fn rewrite_identity(template: &str, model: &Value) -> Option<String> {
     ))
 }
 
-pub(super) fn model_hint(headers: &HeaderMap) -> Result<Option<&str>> {
+pub(crate) fn model_hint(headers: &HeaderMap) -> Result<Option<&str>> {
     let mut model = None;
     for value in headers.get_all(ROUTING_HINT_HEADER) {
         let value = value
@@ -330,7 +337,7 @@ pub(super) fn model_hint(headers: &HeaderMap) -> Result<Option<&str>> {
     Ok(model)
 }
 
-pub(super) fn override_model_hint(
+pub(crate) fn override_model_hint(
     headers: &mut HeaderMap,
     overrides: &crate::model_overrides::ModelOverrides,
 ) -> Result<()> {

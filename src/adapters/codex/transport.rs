@@ -19,15 +19,10 @@ use crate::{
 };
 
 use super::{
-    compaction, compaction_transport, history, lite, multiagent, replay, response, tools, websocket,
+    RequestPlan, compaction, compaction_transport, history, lite, multiagent, replay, response,
+    tools, websocket,
 };
 use crate::adapters::websocket::{WebSocketAction, WebSocketContext};
-
-enum RequestPlan {
-    Forward(Option<Vec<u8>>),
-    Summary(compaction::SummaryRequest),
-    Replay(&'static str),
-}
 
 pub(crate) async fn forward(
     state: &Arc<RouterState>,
@@ -96,7 +91,7 @@ pub(in crate::adapters) fn adapt_websocket_response(message: Message, encrypted:
     }
 }
 
-pub(in crate::adapters) async fn websocket_request(
+pub(super) fn websocket_request(
     text: Utf8Bytes,
     context: &WebSocketContext,
     model: Option<&str>,
@@ -162,7 +157,7 @@ fn prepare_request(
     model: Option<&str>,
     capabilities: &Capabilities,
     lite_request: bool,
-) -> crate::error::Result<RequestPlan> {
+) -> Result<RequestPlan> {
     if capabilities.responses_lite == Some(false) && lite::needs_full_history(bytes, lite_request)?
     {
         return Ok(RequestPlan::Replay(
@@ -177,22 +172,15 @@ fn prepare_request(
     )?
     .or(filtered);
     let bytes = filtered.as_deref().unwrap_or(bytes);
-    let mut prepared = compaction::prepare(bytes, compaction::Mode::Native, model)?;
-    let mut mode = compaction::Mode::Native;
-    if prepared.native_trigger && capabilities.compaction_trigger == Some(false) {
-        mode = compaction::Mode::Text;
-    }
-    if compaction::needs_full_history(bytes, mode)? {
-        return Ok(RequestPlan::Replay(super::FULL_HISTORY_REQUIRED));
-    }
-    if mode == compaction::Mode::Text {
-        prepared = compaction::prepare(bytes, mode, model)?;
-    }
-    if let Some(summary) = prepared.summary {
-        return Ok(RequestPlan::Summary(summary));
-    }
-    let replayed = replay::prepare(prepared.rewritten.as_deref().unwrap_or(bytes), capabilities)?;
-    Ok(RequestPlan::Forward(
-        replayed.or(prepared.rewritten).or(filtered),
-    ))
+    let mode = if capabilities.compaction_trigger == Some(false) {
+        compaction::Mode::Text
+    } else {
+        compaction::Mode::Native
+    };
+    let plan = compaction::prepare(bytes, mode, model)?;
+    let RequestPlan::Forward(rewritten) = plan else {
+        return Ok(plan);
+    };
+    let replayed = replay::prepare(rewritten.as_deref().unwrap_or(bytes), capabilities)?;
+    Ok(RequestPlan::Forward(replayed.or(rewritten).or(filtered)))
 }

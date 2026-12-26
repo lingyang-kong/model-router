@@ -67,7 +67,7 @@ async fn fixture_with_overrides(overrides: Value) -> (Server, Server, Server) {
             "old": {"base_url": old.url, "auth": "none", "capabilities":{"websocket":true}, "models": {"gpt-5.6-luna": {}}},
             "new": {
                 "base_url": new.url, "auth": "none", "capabilities":{"websocket":true},
-                "models": {"gpt-6-luna": {}, "gpt-6.2-sol": {}, "Qwen": {}}
+                "models": {"gpt-6-luna": {}, "gpt-6.2-sol": {"capabilities":{"reasoning_effort_updates":false}}, "Qwen": {}}
             }
         },
         "clients": {"codex": {"provider": "old"}, "openai": {"provider": "old"}, "anthropic": {"provider": "old"}},
@@ -168,6 +168,20 @@ async fn websocket_override_rewrites_hint_and_frames_and_switches_provider() {
     let (gateway, _old, _new) = fixture().await;
     let request = codex_ws_request(&gateway, Some("gpt-5.6-sol"));
     let (mut socket, _) = connect_async(request).await.unwrap();
+    let mut send = async |body: Value| {
+        socket
+            .send(tungstenite::Message::Text(body.to_string().into()))
+            .await
+            .unwrap();
+        let response = timeout(Duration::from_secs(5), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        serde_json::from_slice::<Value>(&response.into_data()).unwrap()
+    };
+    let retry = send(json!({"type":"response.create","previous_response_id":"prev"})).await;
+    assert_eq!(retry["error"]["code"], "previous_response_not_found");
     for (body, expected_provider, expected_model, expected_hint) in [
         (
             json!({"type":"response.create", "model":"gpt-5.6-luna"}),
@@ -219,16 +233,7 @@ async fn websocket_override_rewrites_hint_and_frames_and_switches_provider() {
             "model=gpt-6-luna",
         ),
     ] {
-        socket
-            .send(tungstenite::Message::Text(body.to_string().into()))
-            .await
-            .unwrap();
-        let response = timeout(Duration::from_secs(5), socket.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let response: Value = serde_json::from_slice(&response.into_data()).unwrap();
+        let response = send(body).await;
         assert_eq!(response["provider"], expected_provider);
         assert_eq!(response["hint"], expected_hint);
         assert_eq!(response["body"]["model"], json!(expected_model));
