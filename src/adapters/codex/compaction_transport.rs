@@ -39,7 +39,7 @@ pub(super) async fn summarize(
     let capabilities = provider.capabilities_for(summary.model.as_deref());
     loop {
         let body = summary.body().map_err(IntoResponse::into_response)?;
-        let body = replay::prepare(&body, &capabilities)
+        let body = replay::prepare(&body, capabilities)
             .map_err(IntoResponse::into_response)?
             .unwrap_or(body);
         let (client, mut request) = state
@@ -47,7 +47,7 @@ pub(super) async fn summarize(
             .map_err(IntoResponse::into_response)?;
         // Internal summaries and retries use distinct payloads and cannot share an idempotency key.
         request.headers_mut().remove(header::IDEMPOTENCY_KEY);
-        lite::filter_http_header(request.headers_mut(), &capabilities);
+        lite::filter_http_header(request.headers_mut(), capabilities);
         let response = client
             .execute(request)
             .await

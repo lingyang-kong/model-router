@@ -1,4 +1,10 @@
-use std::{borrow::Cow, io, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    io,
+    sync::Arc,
+    time::Duration,
+};
 
 use anyhow::Context;
 use axum::{
@@ -15,9 +21,9 @@ use tokio_util::io::StreamReader;
 use crate::protocol::{encoding, field, header, media_type};
 use crate::{
     Config,
-    adapters::{CatalogFormat, adapt_tool_instructions, apply_configured_tool_mode},
+    adapters::{CatalogFormat, codex},
     compression::{accepts_gzip, decode_body, encode_body},
-    config::{ModelReference, Provider, RouteAction, header_has_token, remove_body_headers},
+    config::{CatalogSource, Provider, RouteAction, header_has_token, remove_body_headers},
     error::{Error, Result},
     router::{RouterState, stream_response},
 };
@@ -25,71 +31,56 @@ use crate::{
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(3);
 const VARY_HEADERS: [&str; 3] = ["Accept-Encoding", "Originator", "Anthropic-Version"];
 
-#[derive(Clone)]
-pub(crate) struct ModelEntry {
-    pub provider: Arc<Provider>,
-    pub format: CatalogFormat,
-    /// Source-format metadata after local settings, before output projection.
-    pub metadata: Value,
-    /// Unlisted IDs remain routable, including retired or unavailable models.
-    pub listed: bool,
+struct FileModel {
+    provider: Arc<Provider>,
+    metadata: Value,
 }
 
-impl ModelEntry {
-    fn reference(&self, id: &str) -> Option<&ModelReference> {
-        self.provider
-            .models
-            .get(id)
-            .and_then(|settings| settings.extends.as_ref())
-            .or(self.provider.defaults.extends.as_ref())
+fn validate_owner(
+    id: &str,
+    previous: Option<&Arc<Provider>>,
+    provider: &Arc<Provider>,
+) -> Result<()> {
+    if previous.is_some_and(|owner| !Arc::ptr_eq(owner, provider)) {
+        return Err(Error::service_unavailable(format!(
+            "Model belongs to multiple providers: {id}"
+        )));
     }
+    Ok(())
 }
-
-pub(crate) type ModelRegistry = IndexMap<String, ModelEntry>;
 
 pub(crate) struct CatalogState {
-    pub models: ModelRegistry,
+    file_models: IndexMap<String, FileModel>,
     pub local_routes: IndexMap<String, Arc<Provider>>,
 }
 
 impl CatalogState {
     pub(crate) fn load(config: &mut Config) -> anyhow::Result<Self> {
-        let models = if config
+        let file_models = if config
             .routes
             .iter()
             .any(|route| !matches!(route.action, RouteAction::Forward { .. }))
         {
             load_manual_models(config)?
         } else {
-            ModelRegistry::new()
+            IndexMap::new()
         };
-        Ok(Self::new(config, models)?)
-    }
-
-    fn new(config: &Config, models: ModelRegistry) -> Result<Self> {
         let mut local_routes = IndexMap::new();
         let configured = config
             .providers
             .values()
             .filter(|provider| !provider.uses_incoming_credentials())
             .flat_map(|provider| provider.models.keys().map(move |id| (id, provider)));
-        let files = models
+        let files = file_models
             .iter()
             .filter(|(_, entry)| !entry.provider.uses_incoming_credentials())
             .map(|(id, entry)| (id, &entry.provider));
         for (id, provider) in configured.chain(files) {
-            if local_routes
-                .get(id)
-                .is_some_and(|previous| !Arc::ptr_eq(previous, provider))
-            {
-                return Err(Error::service_unavailable(format!(
-                    "Model belongs to multiple providers: {id}"
-                )));
-            }
+            validate_owner(id, local_routes.get(id), provider)?;
             local_routes.insert(id.clone(), Arc::clone(provider));
         }
         Ok(Self {
-            models,
+            file_models,
             local_routes,
         })
     }
@@ -140,13 +131,13 @@ fn resolve_metadata(provider: &Provider, model: &Value, format: CatalogFormat) -
     }
     if format == CatalogFormat::Codex {
         // Native Codex rows may also be used as inheritance donors.
-        apply_configured_tool_mode(&mut resolved, provider, id, format);
+        codex::apply_configured_tool_mode(&mut resolved, provider, id, format);
     }
     Ok(resolved)
 }
 
-fn load_manual_models(config: &mut Config) -> anyhow::Result<ModelRegistry> {
-    let mut registry = ModelRegistry::new();
+fn load_manual_models(config: &mut Config) -> anyhow::Result<IndexMap<String, FileModel>> {
+    let mut registry = IndexMap::<String, FileModel>::new();
     for provider in config.providers.values() {
         let Some(settings) = &provider.catalog else {
             continue;
@@ -167,14 +158,16 @@ fn load_manual_models(config: &mut Config) -> anyhow::Result<ModelRegistry> {
                         file.display()
                     )
                 })?;
-            validate_ownership(&registry, &id, provider)?;
+            validate_owner(
+                &id,
+                registry.get(&id).map(|entry| &entry.provider),
+                provider,
+            )?;
             registry.insert(
                 id,
-                ModelEntry {
+                FileModel {
                     provider: Arc::clone(provider),
-                    format: settings.format,
                     metadata,
-                    listed: true,
                 },
             );
         }
@@ -182,15 +175,15 @@ fn load_manual_models(config: &mut Config) -> anyhow::Result<ModelRegistry> {
     Ok(registry)
 }
 
-struct CatalogSnapshot {
-    provider: Arc<Provider>,
+struct CatalogSnapshot<'a> {
+    name: &'a str,
+    provider: &'a Arc<Provider>,
     format: CatalogFormat,
-    document: Value,
-    headers: HeaderMap,
+    models: Vec<Value>,
 }
 
 enum CatalogReply {
-    Catalog(Box<CatalogSnapshot>),
+    Catalog { document: Value, headers: HeaderMap },
     Rejected(Response),
 }
 
@@ -198,13 +191,10 @@ impl RouterState {
     async fn fetch_catalog(
         &self,
         provider: &Arc<Provider>,
+        source: &CatalogSource,
         origin: Option<&Arc<Provider>>,
         incoming: Option<&Parts>,
     ) -> Result<CatalogReply> {
-        let source = provider
-            .catalog
-            .as_ref()
-            .expect("configured catalog source");
         let format = source.format;
         if source.file.is_some() {
             let mut document = format.empty_catalog();
@@ -212,17 +202,15 @@ impl RouterState {
                 self.catalog
                     .read()
                     .await
-                    .models
+                    .file_models
                     .values()
                     .filter(|entry| Arc::ptr_eq(&entry.provider, provider))
                     .map(|entry| entry.metadata.clone()),
             );
-            return Ok(CatalogReply::Catalog(Box::new(CatalogSnapshot {
-                provider: Arc::clone(provider),
-                format,
+            return Ok(CatalogReply::Catalog {
                 document,
                 headers: HeaderMap::new(),
-            })));
+            });
         }
 
         let path = source.path.as_deref().expect("remote catalog path");
@@ -291,12 +279,106 @@ impl RouterState {
         for model in format.models(&mut document)? {
             *model = resolve_metadata(provider, model, format)?;
         }
-        Ok(CatalogReply::Catalog(Box::new(CatalogSnapshot {
-            provider: Arc::clone(provider),
-            format,
+        Ok(CatalogReply::Catalog {
             document,
             headers: parts.headers,
-        })))
+        })
+    }
+
+    async fn merge_catalogs(
+        &self,
+        snapshots: &[CatalogSnapshot<'_>],
+        unavailable: &HashSet<&str>,
+        output: CatalogFormat,
+    ) -> Result<Vec<Value>> {
+        let mut donors = HashMap::new();
+        let mut staged = IndexMap::<&str, (&CatalogSnapshot<'_>, &Value)>::new();
+        let catalog = self.catalog.read().await;
+        for source in snapshots {
+            let provider = source.provider;
+            let passthrough = provider.uses_incoming_credentials();
+            for metadata in &source.models {
+                let id = source.format.model_id(metadata)?;
+                donors.insert((source.name, id), (metadata, source.format));
+                let owner = catalog.local_routes.get(id);
+                if passthrough && owner.is_some() {
+                    continue;
+                }
+                validate_owner(id, owner, provider)?;
+                if let Some((previous, _)) = staged.get(id) {
+                    match (previous.provider.uses_incoming_credentials(), passthrough) {
+                        (false, true) => continue,
+                        (true, false) => {}
+                        _ => validate_owner(id, Some(previous.provider), provider)?,
+                    }
+                }
+                staged.insert(id, (source, metadata));
+            }
+        }
+        drop(catalog);
+
+        let mut models = Vec::with_capacity(staged.len());
+        for (&id, &(source, metadata)) in &staged {
+            let provider = source.provider;
+            let reference = provider
+                .models
+                .get(id)
+                .and_then(|settings| settings.extends.as_ref())
+                .or(provider.defaults.extends.as_ref());
+            let base = match reference {
+                None => None,
+                Some(reference) if unavailable.contains(reference.provider.as_str()) => {
+                    if output == CatalogFormat::Codex {
+                        continue;
+                    }
+                    None
+                }
+                Some(reference) => {
+                    let key = (reference.provider.as_str(), reference.model.as_str());
+                    let Some(&donor) = donors.get(&key) else {
+                        self.config.provider(&reference.provider)?;
+                        return Err(Error::bad_gateway(format!(
+                            "Catalog reference not found: provider {:?}, model {:?}",
+                            reference.provider, reference.model
+                        )));
+                    };
+                    Some(donor)
+                }
+            };
+            if self.config.model_overrides.is_match(id) {
+                continue;
+            }
+            let Some(mut row) = output.project(
+                metadata,
+                source.name,
+                source.format,
+                base,
+                provider.capabilities_for(Some(id)),
+            )?
+            else {
+                continue;
+            };
+            if output == CatalogFormat::Codex {
+                if source.format != output {
+                    codex::apply_configured_tool_mode(&mut row, provider, id, source.format);
+                }
+                codex::adapt_tool_instructions(&mut row);
+            }
+            models.push(row);
+        }
+
+        let claims = staged
+            .iter()
+            .map(|(&id, (source, _))| (id, source.provider))
+            .filter(|(_, provider)| !provider.uses_incoming_credentials());
+        let mut catalog = self.catalog.write().await;
+        for (id, provider) in claims.clone() {
+            validate_owner(id, catalog.local_routes.get(id), provider)?;
+        }
+        catalog
+            .local_routes
+            .extend(claims.map(|(id, provider)| (id.to_owned(), Arc::clone(provider))));
+        Ok(models)
     }
 
     pub(crate) async fn catalog_response(
@@ -306,43 +388,46 @@ impl RouterState {
         output: CatalogFormat,
     ) -> Result<Response> {
         let gzip = accepts_gzip(&parts.headers)?;
-        // Fetch passthrough catalogs only for the selected credential owner.
-        let skipped = |provider: &&Arc<Provider>| {
-            provider
-                .catalog
-                .as_ref()
-                .is_some_and(|source| source.path.is_some())
-                && provider.uses_incoming_credentials()
-                && !origin.is_some_and(|origin| Arc::ptr_eq(provider, origin))
-        };
-        let mut unavailable: Vec<_> = self.config.providers.values().filter(skipped).collect();
-        let mut requests = self
-            .config
-            .providers
-            .values()
-            .filter(|provider| provider.catalog.is_some() && !skipped(provider))
-            .map(|provider| {
-                let incoming = origin
-                    .is_some_and(|origin| Arc::ptr_eq(provider, origin))
-                    .then_some(&parts);
-                async move {
-                    (
-                        provider,
-                        self.fetch_catalog(provider, origin, incoming).await,
-                    )
-                }
-            })
-            .collect::<FuturesOrdered<_>>();
+        let mut unavailable = HashSet::new();
+        let mut requests = FuturesOrdered::new();
+        for (name, provider) in &self.config.providers {
+            let Some(source) = &provider.catalog else {
+                continue;
+            };
+            let selected = origin.is_some_and(|origin| Arc::ptr_eq(provider, origin));
+            if source.path.is_some() && provider.uses_incoming_credentials() && !selected {
+                unavailable.insert(name.as_str());
+                continue;
+            }
+            let incoming = selected.then_some(&parts);
+            requests.push_back(async move {
+                let reply = self.fetch_catalog(provider, source, origin, incoming).await;
+                (name.as_str(), provider, source, selected, reply)
+            });
+        }
         let mut snapshots = Vec::new();
+        let mut envelope = None;
         let mut rejection = None;
-        while let Some((provider, reply)) = requests.next().await {
+        while let Some((name, provider, source, selected, reply)) = requests.next().await {
             match reply? {
-                CatalogReply::Catalog(snapshot) => snapshots.push(*snapshot),
+                CatalogReply::Catalog {
+                    mut document,
+                    headers,
+                } => {
+                    let format = source.format;
+                    snapshots.push(CatalogSnapshot {
+                        name,
+                        provider,
+                        format,
+                        models: std::mem::take(format.models(&mut document)?),
+                    });
+                    if envelope.is_none() && format == output && source.path.is_some() {
+                        envelope = Some((document, headers));
+                    }
+                }
                 CatalogReply::Rejected(response) => {
-                    unavailable.push(provider);
-                    if rejection.is_none()
-                        || origin.is_some_and(|origin| Arc::ptr_eq(provider, origin))
-                    {
+                    unavailable.insert(name);
+                    if rejection.is_none() || selected {
                         rejection = Some(response);
                     }
                 }
@@ -353,146 +438,11 @@ impl RouterState {
                 Error::bad_gateway("No catalog is available for the selected provider")
             });
         }
-        // References are provider-qualified, even when a local ID shadows a remote row.
-        let local_routes = self.catalog.read().await.local_routes.clone();
-        let mut donors = IndexMap::new();
-        let mut staged = ModelRegistry::new();
-        for snapshot in &mut snapshots {
-            for metadata in std::mem::take(snapshot.format.models(&mut snapshot.document)?) {
-                let id = snapshot.format.model_id(&metadata)?.to_owned();
-                let provider = &snapshot.provider;
-                let entry = ModelEntry {
-                    provider: Arc::clone(provider),
-                    format: snapshot.format,
-                    metadata,
-                    listed: true,
-                };
-                donors.insert((Arc::as_ptr(provider) as usize, id.clone()), entry.clone());
-                let remote = provider.uses_incoming_credentials();
-                let local_claim = local_routes
-                    .get(&id)
-                    .is_some_and(|owner| !Arc::ptr_eq(owner, provider));
-                if remote && local_routes.contains_key(&id) {
-                    continue;
-                }
-                if let Some(previous) = staged.get(&id) {
-                    let previous_remote = previous.provider.uses_incoming_credentials();
-                    match (previous_remote, remote) {
-                        (false, true) => continue,
-                        (true, false) => {}
-                        _ if !Arc::ptr_eq(&previous.provider, provider) => {
-                            return Err(Error::service_unavailable(format!(
-                                "Model belongs to multiple providers: {id}"
-                            )));
-                        }
-                        _ => {}
-                    }
-                }
-                if !remote && local_claim {
-                    return Err(Error::service_unavailable(format!(
-                        "Model belongs to multiple providers: {id}"
-                    )));
-                }
-                staged.insert(id, entry);
-            }
-        }
-        for (id, entry) in &mut staged {
-            if let Some(reference) = entry.reference(id) {
-                let provider = self.config.provider(&reference.provider)?;
-                entry.listed = !unavailable
-                    .iter()
-                    .any(|source| Arc::ptr_eq(source, provider));
-            }
-        }
-        let models: Vec<_> = staged
-            .iter()
-            .map(|(id, entry)| {
-                let hidden = self.config.model_overrides.is_match(id);
-                if !entry.listed && output == CatalogFormat::Codex {
-                    return Ok(None);
-                }
-                let capabilities = entry.provider.capabilities_for(Some(id));
-                let base = entry
-                    .reference(id)
-                    .filter(|_| entry.listed)
-                    .map(|reference| {
-                        let provider = self.config.provider(&reference.provider)?;
-                        donors
-                            .get(&(Arc::as_ptr(provider) as usize, reference.model.clone()))
-                            .map(|model| (&model.metadata, model.format))
-                            .ok_or_else(|| {
-                                Error::bad_gateway(format!(
-                                    "Catalog reference not found: provider {:?}, model {:?}",
-                                    reference.provider, reference.model
-                                ))
-                            })
-                    })
-                    .transpose()?;
-                let provider_name = self
-                    .config
-                    .providers
-                    .iter()
-                    .find(|(_, provider)| Arc::ptr_eq(provider, &entry.provider))
-                    .map(|(name, _)| name.as_str())
-                    .expect("configured model provider");
-                let mut projected = output.project(
-                    &entry.metadata,
-                    provider_name,
-                    entry.format,
-                    base,
-                    &capabilities,
-                )?;
-                if hidden {
-                    return Ok(None);
-                }
-                if output == CatalogFormat::Codex
-                    && let Some(row) = &mut projected
-                {
-                    if entry.format != output {
-                        apply_configured_tool_mode(row, &entry.provider, id, entry.format);
-                    }
-                    adapt_tool_instructions(row);
-                }
-                Ok(projected)
-            })
-            .filter_map(Result::transpose)
-            .collect::<Result<_>>()?;
-        // Only credential-independent destinations establish shared routes.
-        // Remote metadata remains in this request's snapshots.
-        let mut catalog = self.catalog.write().await;
-        for (id, entry) in &staged {
-            if !entry.provider.uses_incoming_credentials()
-                && catalog
-                    .local_routes
-                    .get(id)
-                    .is_some_and(|provider| !Arc::ptr_eq(provider, &entry.provider))
-            {
-                return Err(Error::service_unavailable(format!(
-                    "Model belongs to multiple providers: {id}"
-                )));
-            }
-        }
-        for (id, entry) in staged {
-            if !entry.provider.uses_incoming_credentials() {
-                catalog.local_routes.insert(id, entry.provider);
-            }
-        }
-        drop(catalog);
-        let matching = snapshots.iter().position(|snapshot| {
-            snapshot.format == output
-                && !snapshot
-                    .provider
-                    .catalog
-                    .as_ref()
-                    .is_some_and(|source| source.file.is_some())
-        });
-        let (mut document, mut headers) = match matching {
-            Some(index) => {
-                let snapshot = snapshots.swap_remove(index);
-                (snapshot.document, snapshot.headers)
-            }
-            None => (output.empty_catalog(), HeaderMap::new()),
-        };
+        let models = self
+            .merge_catalogs(&snapshots, &unavailable, output)
+            .await?;
+        let (mut document, mut headers) =
+            envelope.unwrap_or_else(|| (output.empty_catalog(), HeaderMap::new()));
         if output == CatalogFormat::Anthropic {
             document[field::FIRST_ID] = models
                 .first()
@@ -531,22 +481,6 @@ fn validate_complete_catalog(document: &Value) -> Result<()> {
         return Err(Error::bad_gateway(
             "Catalog sources must return a complete list; pagination is not supported",
         ));
-    }
-    Ok(())
-}
-
-fn validate_ownership(
-    registry: &ModelRegistry,
-    model: &str,
-    provider: &Arc<Provider>,
-) -> Result<()> {
-    let claimed_elsewhere = registry
-        .get(model)
-        .is_some_and(|previous| !Arc::ptr_eq(&previous.provider, provider));
-    if claimed_elsewhere {
-        return Err(Error::service_unavailable(format!(
-            "Model belongs to multiple providers: {model}"
-        )));
     }
     Ok(())
 }

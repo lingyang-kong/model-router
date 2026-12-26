@@ -44,7 +44,7 @@ pub(crate) async fn forward(
     provider.validate_credential_scope(origin)?;
     let capabilities = provider.capabilities_for(model);
     let lite_request = lite::http_enabled(&parts.headers);
-    let plan = prepare_request(&provider, decoded, model, &capabilities, lite_request)?;
+    let plan = prepare_request(&provider, decoded, model, capabilities, lite_request)?;
     let rewritten = match plan {
         RequestPlan::Replay(message) => return Err(Error::bad_request(message)),
         RequestPlan::Forward(rewritten) => rewritten,
@@ -73,7 +73,7 @@ pub(crate) async fn forward(
         &mut parts.headers,
     );
     let (client, mut request) = state.prepare_request(&provider, origin, &parts, body)?;
-    lite::filter_http_header(request.headers_mut(), &capabilities);
+    lite::filter_http_header(request.headers_mut(), capabilities);
     let upstream = client.execute(request).await.map_err(Error::bad_gateway)?;
     if parts.method == Method::HEAD {
         return Ok(crate::router::stream_response(upstream));
@@ -104,7 +104,7 @@ pub(in crate::adapters) async fn websocket_request(
 ) -> WebSocketAction {
     let provider = &context.provider;
     let capabilities = provider.capabilities_for(model);
-    let prepared = match prepare_request(provider, text.as_bytes(), model, &capabilities, false) {
+    let prepared = match prepare_request(provider, text.as_bytes(), model, capabilities, false) {
         Ok(prepared) => prepared,
         Err(error) => return websocket::failure(error, stream_id),
     };

@@ -93,7 +93,6 @@ pub(crate) mod value {
     pub const AUTO: &str = "auto";
     pub const DEFAULT: &str = "default";
     pub const NONE: &str = "none";
-    pub const TEXT: &str = "text";
     pub const IMAGE: &str = "image";
     pub const NULL: &str = "null";
     pub const COMPLETED: &str = "completed";

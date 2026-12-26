@@ -481,10 +481,10 @@ mod tests {
             .project(&local, "provider", CatalogFormat::Codex, None, &caps)
             .unwrap()
             .unwrap();
-        assert!(got.get("use_responses_lite").is_none());
+        assert_eq!(got["use_responses_lite"], false);
         assert_eq!(got["input_modalities"], json!(["text"]));
-        assert!(got.get("supports_search_tool").is_none());
-        assert!(got.get("supports_image_detail_original").is_none());
+        assert_eq!(got["supports_search_tool"], false);
+        assert_eq!(got["supports_image_detail_original"], false);
     }
 
     #[test]

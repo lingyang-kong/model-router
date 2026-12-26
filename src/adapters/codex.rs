@@ -239,8 +239,6 @@ pub(super) fn apply_capabilities(model: &mut Value, capabilities: &Capabilities)
             (_, Some(_)) => {}
         }
     }
-
-    prune_defaults(model);
 }
 
 fn apply_response_metadata(model: &mut Value, capabilities: &Capabilities) {
@@ -256,54 +254,6 @@ fn apply_response_metadata(model: &mut Value, capabilities: &Capabilities) {
     }
     if let Some(default) = &capabilities.verbosity_default {
         model[field::DEFAULT_VERBOSITY] = Value::String(default.clone());
-    }
-}
-
-fn prune_defaults(model: &mut Value) {
-    let Some(fields) = model.as_object_mut() else {
-        return;
-    };
-    if fields.get(field::SUPPORTS_REASONING_SUMMARY_PARAMETER) == Some(&Value::Bool(true)) {
-        fields.remove(field::SUPPORTS_REASONING_SUMMARY_PARAMETER);
-    }
-    for field in [
-        field::USE_RESPONSES_LITE,
-        field::SUPPORTS_SEARCH_TOOL,
-        field::SUPPORTS_IMAGE_DETAIL_ORIGINAL,
-        field::SUPPORTS_EXPERIMENTAL_CONTEXT,
-        field::SUPPORTS_REASONING_EFFORT_UPDATES,
-    ] {
-        if fields.get(field) == Some(&Value::Bool(false)) {
-            fields.remove(field);
-        }
-    }
-    for field in [field::ADDITIONAL_SPEED_TIERS, field::SERVICE_TIERS] {
-        if fields
-            .get(field)
-            .and_then(Value::as_array)
-            .is_some_and(Vec::is_empty)
-        {
-            fields.remove(field);
-        }
-    }
-    if fields
-        .get(field::DEFAULT_SERVICE_TIER)
-        .is_some_and(Value::is_null)
-    {
-        fields.remove(field::DEFAULT_SERVICE_TIER);
-    }
-    if fields
-        .get(field::AVAILABLE_ACCESS_PROGRAMS)
-        .is_some_and(Value::is_null)
-    {
-        fields.remove(field::AVAILABLE_ACCESS_PROGRAMS);
-    }
-    if fields
-        .get(field::WEB_SEARCH_TOOL_TYPE)
-        .and_then(Value::as_str)
-        == Some(value::TEXT)
-    {
-        fields.remove(field::WEB_SEARCH_TOOL_TYPE);
     }
 }
 
@@ -551,26 +501,16 @@ mod tests {
     }
 
     #[test]
-    fn codex_projection_prunes_omission_defaults_and_keeps_nondefault_values() {
-        let mut row = json!({
+    fn codex_projection_preserves_defaults_and_applies_overrides() {
+        let original = json!({
             "slug":"m", "additional_speed_tiers":[], "service_tiers":[],
             "default_service_tier":null, "available_access_programs":null,
             "web_search_tool_type":"text", "supports_search_tool":false,
             "supports_image_detail_original":false, "supports_experimental_context":false
         });
+        let mut row = original.clone();
         apply_capabilities(&mut row, &Capabilities::default());
-        for key in [
-            "additional_speed_tiers",
-            "service_tiers",
-            "default_service_tier",
-            "available_access_programs",
-            "web_search_tool_type",
-            "supports_search_tool",
-            "supports_image_detail_original",
-            "supports_experimental_context",
-        ] {
-            assert!(row.get(key).is_none(), "{key} should be omitted");
-        }
+        assert_eq!(row, original);
 
         let mut row = json!({"slug":"m"});
         apply_capabilities(
@@ -612,7 +552,7 @@ mod tests {
         assert!(row.get("default_service_tier").is_none());
         assert!(row.get("web_search_tool_type").is_none());
         assert_eq!(row["available_access_programs"], json!({"cyber":[]}));
-        assert!(row.get("supports_experimental_context").is_none());
+        assert_eq!(row["supports_experimental_context"], false);
 
         let mut unknown = json!({"slug":"m","web_search_tool_type":"text_and_image"});
         apply_capabilities(&mut unknown, &Capabilities::default());

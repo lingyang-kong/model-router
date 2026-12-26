@@ -36,26 +36,23 @@ impl Capabilities {
         self.compressed_requests == Some(false)
     }
 
-    pub(crate) fn validate_model_scope(&self) -> anyhow::Result<()> {
+    pub(crate) fn with_overrides(&self, overrides: Self) -> anyhow::Result<Self> {
         for (name, value) in [
-            ("websocket", self.websocket),
-            ("compressed_requests", self.compressed_requests),
-            ("agent_message", self.agent_message),
-            ("encrypted_agent_message", self.encrypted_agent_message),
-            ("compaction_trigger", self.compaction_trigger),
+            ("websocket", overrides.websocket),
+            ("compressed_requests", overrides.compressed_requests),
+            ("agent_message", overrides.agent_message),
+            ("encrypted_agent_message", overrides.encrypted_agent_message),
+            ("compaction_trigger", overrides.compaction_trigger),
         ] {
             if value.is_some() {
                 anyhow::bail!("{name} must be set at provider scope");
             }
         }
-        Ok(())
-    }
-
-    pub(crate) fn apply_overrides(&mut self, overrides: &Self) {
+        let mut resolved = self.clone();
         macro_rules! apply {
             ($($field:ident),+ $(,)?) => {
-                $(if let Some(value) = &overrides.$field {
-                    self.$field = Some(value.clone());
+                $(if overrides.$field.is_some() {
+                    resolved.$field = overrides.$field;
                 })+
             };
         }
@@ -78,5 +75,6 @@ impl Capabilities {
             verbosity,
             verbosity_default,
         );
+        Ok(resolved)
     }
 }

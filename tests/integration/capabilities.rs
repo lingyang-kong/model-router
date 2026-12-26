@@ -47,9 +47,9 @@ async fn configured_capabilities_override_provider_defaults_without_probes() {
         "providers":{
             "donor":{"base_url":source.url,"auth":"none","catalog":{"file":"donor.json","format":"codex"}},
             "custom":{"base_url":source.url,"auth":"none","catalog":{"path":"/catalog","format":"openai"},
-                "capabilities":{"tool_search":true,"responses_lite":true},
+                "capabilities":{"tool_search":true,"responses_lite":true,"verbosity_default":"low"},
                 "defaults":{"extends":{"provider":"donor","model":"donor"},
-                    "capabilities":{"tool_search":false,"responses_lite":false}},
+                    "capabilities":{"tool_search":false,"responses_lite":false,"history_notes":false}},
                 "models":{"worker":{"capabilities":{"tool_search":true,"responses_lite":true}}}}
         },
         "routes":[{"method":"GET","path":"/models","action":"catalog"},{"action":"model"}]
@@ -66,8 +66,12 @@ async fn configured_capabilities_override_provider_defaults_without_probes() {
     let other = models.iter().find(|row| row["slug"] == "other").unwrap();
     assert_eq!(worker["supports_search_tool"], true);
     assert_eq!(worker["use_responses_lite"], true);
-    assert_ne!(other["supports_search_tool"], true);
-    assert_ne!(other["use_responses_lite"], true);
+    assert_eq!(other["supports_search_tool"], false);
+    assert_eq!(other["use_responses_lite"], false);
+    for model in [worker, other] {
+        assert_eq!(model["default_verbosity"], "low");
+        assert_eq!(model["supports_experimental_context"], false);
+    }
     assert_eq!(other["supports_reasoning_effort_updates"], true);
     assert_eq!(other["input_modalities"], json!(["text", "image"]));
     assert_eq!(*requests.lock().unwrap(), vec!["/catalog"]);

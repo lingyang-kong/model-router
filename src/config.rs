@@ -52,7 +52,7 @@ pub(crate) struct ModelSettings {
     pub extends: Option<ModelReference>,
     #[serde(rename = "tool_mode")]
     pub codex_tool_mode: Option<CodexToolMode>,
-    pub capabilities: Option<Capabilities>,
+    capabilities: Option<Capabilities>,
     #[serde(flatten)]
     pub metadata: Map<String, Value>,
 }
@@ -323,16 +323,24 @@ impl Config {
                     _ => bail!("Catalog sources require exactly one of file or path"),
                 }
             }
-            if let Some(capabilities) = &provider.defaults.capabilities {
-                capabilities.validate_model_scope().with_context(|| {
-                    format!("Invalid default capabilities in provider {name:?}")
-                })?;
-            }
-            for (id, model) in &provider.models {
-                if let Some(capabilities) = &model.capabilities {
-                    capabilities.validate_model_scope().with_context(|| {
-                        format!("Invalid capabilities for {id:?} in provider {name:?}")
+            if let Some(defaults) = provider.defaults.capabilities.take() {
+                provider.capabilities = provider
+                    .capabilities
+                    .with_overrides(defaults)
+                    .with_context(|| {
+                        format!("Invalid default capabilities in provider {name:?}")
                     })?;
+            }
+            for (id, model) in &mut provider.models {
+                if let Some(overrides) = model.capabilities.take() {
+                    model.capabilities = Some(
+                        provider
+                            .capabilities
+                            .with_overrides(overrides)
+                            .with_context(|| {
+                                format!("Invalid capabilities for {id:?} in provider {name:?}")
+                            })?,
+                    );
                 }
                 model_overrides.validate_and_cache(id).with_context(|| {
                     format!("Invalid model override for {id:?} in provider {name:?}")
@@ -399,19 +407,11 @@ impl Config {
 }
 
 impl Provider {
-    pub(crate) fn capabilities_for(&self, model: Option<&str>) -> Cow<'_, Capabilities> {
-        let defaults = self.defaults.capabilities.as_ref();
-        let model = model
+    pub(crate) fn capabilities_for(&self, model: Option<&str>) -> &Capabilities {
+        model
             .and_then(|id| self.models.get(id))
-            .and_then(|settings| settings.capabilities.as_ref());
-        if defaults.is_none() && model.is_none() {
-            return Cow::Borrowed(&self.capabilities);
-        }
-        let mut capabilities = self.capabilities.clone();
-        for overrides in [defaults, model].into_iter().flatten() {
-            capabilities.apply_overrides(overrides);
-        }
-        Cow::Owned(capabilities)
+            .and_then(|settings| settings.capabilities.as_ref())
+            .unwrap_or(&self.capabilities)
     }
 
     pub(crate) fn uses_incoming_credentials(&self) -> bool {
