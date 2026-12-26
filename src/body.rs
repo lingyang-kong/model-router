@@ -101,12 +101,11 @@ impl BufferedRequest {
         let Some(model) = request_model(bytes)? else {
             return Ok((None, None));
         };
-        let resolved = overrides.resolve(&model)?;
-        if resolved == model {
+        let Some(target) = overrides.target(&model) else {
             return Ok((Some(model), None));
-        }
-        let rewritten = rewrite_model(bytes, &resolved)?;
-        Ok((Some(resolved.into_owned()), Some(rewritten)))
+        };
+        let rewritten = rewrite_model(bytes, target)?;
+        Ok((Some(target.to_owned()), Some(rewritten)))
     }
 
     pub(crate) fn into_forward_body(
@@ -274,7 +273,7 @@ mod tests {
         let buffered = BufferedRequest::collect(body, &HeaderMap::new())
             .await
             .unwrap();
-        let overrides = toml::from_str("'vendor/*' = ''").unwrap();
+        let overrides = toml::from_str("'vendor/雪' = ''").unwrap();
         let (model, rewritten) = buffered.resolve_model(&overrides).unwrap();
         assert!(rewritten.is_none());
         let mut forwarded = buffered.into_forward_body(None, false, &mut HeaderMap::new());

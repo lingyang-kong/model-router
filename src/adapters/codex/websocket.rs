@@ -43,11 +43,14 @@ pub(in crate::adapters) async fn route(
         .model
         .as_deref()
         .or(context.original_model.as_deref());
-    let resolved = match context.state.config.resolve_model(original_model) {
-        Ok(resolved) => resolved,
-        Err(error) => return failure(error, selector.stream_id),
-    };
-    let model = resolved.as_deref();
+    let model = original_model.map(|id| {
+        context
+            .state
+            .config
+            .model_overrides
+            .target(id)
+            .unwrap_or(id)
+    });
     let provider = match context
         .state
         .resolve_provider(model, context.origin.as_ref())

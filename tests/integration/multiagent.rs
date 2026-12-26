@@ -151,7 +151,7 @@ async fn harness() -> Harness {
                 "worker": worker_config,
                 "unknown": provider(&unknown_server, &unknown, "unknown.json")
             },
-            "model_overrides":{"hidden-*":""},
+            "model_overrides":{"hidden-worker-model":""},
             "routes":[{"path":"/models","action":"catalog"},{"path_prefix":"/responses","action":"model"}]
         }),
         root.path(),

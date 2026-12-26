@@ -42,12 +42,12 @@ pub(crate) async fn forward(
             return Err(Error::bad_request("Catalog actions use HTTP requests"));
         }
     };
-    let model = state.config.resolve_model(hint)?;
+    let model = hint.map(|id| state.config.model_overrides.target(id).unwrap_or(id));
     let provider = match action {
         RouteAction::Forward {
             provider: Some(name),
         } => Arc::clone(state.config.provider(name)?),
-        _ => state.resolve_provider(model.as_deref(), origin).await?,
+        _ => state.resolve_provider(model, origin).await?,
     };
     if mode == Mode::Adapted && !provider.capabilities.supports_websocket() {
         provider.validate_credential_scope(origin)?;

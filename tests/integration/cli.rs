@@ -133,44 +133,28 @@ fn check_config_accepts_remote_catalogs_without_starting_a_listener() {
 }
 
 #[test]
-fn check_config_reports_known_and_derived_model_resolutions() {
-    let root = tempfile::tempdir().unwrap();
-    std::fs::write(
-        root.path().join("models.json"),
-        r#"{"data":[{"id":"old-file"},{"id":"plain-file"},{"id":"hidden-file"}]}"#,
-    )
-    .unwrap();
+fn check_config_reports_final_destinations_and_omits_hidden_ids() {
     let config = r#"
 [providers.api]
 base_url = "http://localhost:1"
 auth = "none"
-catalog = { file = "models.json", format = "openai" }
-[providers.api.models.old-configured]
-[providers.api.models.plain-configured]
-[providers.api.models.hidden-configured]
 [model_overrides]
-"old-*" = "new-*"
-"new-specific" = "final"
-"hidden-*" = ""
+old = "intermediate"
+intermediate = "final"
+second = "old"
+final = ""
 [[routes]]
 action = "model"
 "#;
-    let mut command = inline_config(config);
-    command.current_dir(root.path());
     assert_eq!(
-        check_config(command)["resolved_model_overrides"],
-        serde_json::json!({
-            "old-configured": "new-configured",
-            "old-file": "new-file",
-            "old-specific": "final",
-            "new-specific": "final"
-        })
+        check_config(inline_config(config))["resolved_model_overrides"],
+        serde_json::json!({"old":"final", "intermediate":"final", "second":"final"})
     );
 }
 
 #[test]
-fn wildcard_cycles_and_growth_fail_at_startup() {
-    for overrides in ["'a*' = 'b*'\n'b*' = 'a*'", "'a*' = 'aa*'"] {
+fn model_override_cycles_fail_at_startup() {
+    for overrides in ["a = 'b'\nb = 'a'", "a = 'a'"] {
         let config = format!(
             "[providers.api]\nbase_url = 'http://localhost:1'\nauth = 'none'\n[model_overrides]\n{overrides}\n[[routes]]\naction = 'model'\n"
         );
@@ -185,54 +169,8 @@ fn wildcard_cycles_and_growth_fail_at_startup() {
                 .unwrap();
             assert!(!output.status.success());
             let error = String::from_utf8(output.stderr).unwrap();
-            assert!(error.contains("Invalid model override"), "{error}");
-            assert!(
-                error.contains("cycle") || error.contains("possible loop"),
-                "{error}"
-            );
+            assert!(error.contains("Model override cycle"), "{error}");
             assert!(!error.contains("listening"));
-        }
-    }
-}
-
-#[test]
-fn check_config_validates_overrides_for_known_models() {
-    let root = tempfile::tempdir().unwrap();
-    for (id, rules, expected) in [
-        ("a9x", "'a[0-9]*' = 'one'\n'*[0-9]x' = 'two'", "Conflicting"),
-        ("aba", "'ab*' = '*ba'", "cycle"),
-    ] {
-        std::fs::write(
-            root.path().join("models.json"),
-            serde_json::json!({"data": [{"id": id}]}).to_string(),
-        )
-        .unwrap();
-        for (source, route, location) in [
-            (
-                format!("[providers.api.models.'{id}']"),
-                "action = 'forward'\nprovider = 'api'",
-                "provider \"api\"",
-            ),
-            (
-                "catalog = { file = 'models.json', format = 'openai' }".into(),
-                "action = 'model'",
-                "models.json",
-            ),
-        ] {
-            let config = format!(
-                "[providers.api]\nbase_url = 'http://localhost:1'\nauth = 'passthrough'\n{source}\n[model_overrides]\n{rules}\n[[routes]]\n{route}\n"
-            );
-            let output = inline_config(&config)
-                .arg("--check-config")
-                .current_dir(root.path())
-                .output()
-                .unwrap();
-            assert!(!output.status.success(), "{source} {rules}");
-            let error = String::from_utf8(output.stderr).unwrap();
-            assert!(
-                error.contains(expected) && error.contains(id) && error.contains(location),
-                "{error}"
-            );
         }
     }
 }

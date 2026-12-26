@@ -74,15 +74,13 @@ The selected provider owns incoming credentials and handles unknown or missing m
 ```toml
 [model_overrides]
 "gpt-reserve" = ""
-"gpt-5.6-*" = "gpt-6-*"
-"gpt-{6,6.1}-sol" = "gpt-6.2-sol"
+"gpt-5.6-sol" = "gpt-6-sol"
+"gpt-6-sol" = "gpt-6.2-sol"
 ```
 
 On `model` routes the router rewrites model IDs in request bodies and Codex routing hints before selecting a provider. For example, `gpt-5.6-sol` resolves through `gpt-6-sol` to `gpt-6.2-sol`. Response model IDs stay unchanged.
 
-- Keys are case-sensitive [globs](https://docs.rs/globset/latest/globset/#syntax) matching whole IDs. `*` spans `/`. Escape literal metacharacters with TOML literal strings such as `'literal-\*'`.
-- Each destination `*` copies a greedy source capture. Substitution requires literal text and equal numbers of single stars on both sides. Use fixed destinations with `?`, classes, braces or `**`.
-- Every match must agree on the next ID. Empty destinations stop rewriting. Conflicts, cycles and chains exceeding 64 changes fail. Targets cannot contain semicolons or ASCII controls.
+Keys match exact, case-sensitive model IDs. The router resolves chains at startup and rejects cycles. An empty destination hides the model without rewriting its ID. Targets cannot contain semicolons or ASCII controls.
 
 Check configuration and local catalogs without starting the listener or fetching remote catalogs.
 
@@ -90,7 +88,7 @@ Check configuration and local catalogs without starting the listener or fetching
 MODEL_ROUTER_CONFIG=examples/router-config.toml cargo run --release --locked -- --check-config
 ```
 
-The JSON `resolved_model_overrides` map shows concrete startup rewrites. Startup samples wildcards and bounds reverse lookup at 1,024 IDs. The router checks remaining IDs on demand.
+The JSON `resolved_model_overrides` map lists each alias and its final destination.
 
 ## Catalogs
 

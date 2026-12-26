@@ -44,15 +44,14 @@ pub(crate) fn override_model_hint(
             if index != 0 {
                 rewritten.push(';');
             }
-            if let Some(source) = field.trim().strip_prefix("model=") {
-                let target = overrides.resolve(source)?;
-                if target != source {
-                    rewritten.push_str("model=");
-                    rewritten.push_str(&target);
-                    continue;
-                }
+            if let Some(source) = field.trim().strip_prefix("model=")
+                && let Some(target) = overrides.target(source)
+            {
+                rewritten.push_str("model=");
+                rewritten.push_str(target);
+            } else {
+                rewritten.push_str(field);
             }
-            rewritten.push_str(field);
         }
         if rewritten == text {
             values.push(value.clone());
@@ -76,7 +75,7 @@ mod tests {
 
     #[test]
     fn model_hint_overrides_preserve_unrelated_fields_and_http_hints() {
-        let overrides = toml::from_str("'old-*' = 'new-*'\nnew-sol = 'final'").unwrap();
+        let overrides = toml::from_str("old-sol = 'new-sol'\nnew-sol = 'final'").unwrap();
         let mut headers = HeaderMap::new();
         for hint in [
             "session=opaque; model=old-sol;extra=1",

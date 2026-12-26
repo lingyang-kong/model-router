@@ -38,7 +38,7 @@ async fn hidden_models_remain_routable_and_cannot_mask_ownership_conflicts() {
                     "base_url": fixture.manual_server.url, "auth": "none",
                     "catalog": {"file": "models.json", "format": format}
                 }
-            }, "model_overrides": {"hidden-{live,manual}": "", "old-live": "absent", "live-alias": "visible-live"},
+            }, "model_overrides": {"hidden-live": "", "hidden-manual": "", "old-live": "absent", "live-alias": "visible-live"},
             "clients": {"openai": {"provider": "live", "format": format}}, "routes": [
                 {"path": "/models", "action": "catalog"},
                 {"action": "model"}

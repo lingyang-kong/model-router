@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
@@ -241,20 +240,10 @@ pub struct Config {
 }
 
 impl Config {
-    /// Validate startup data and report concrete rewrites, including local catalog models.
-    pub fn check_config(mut self) -> anyhow::Result<BTreeMap<String, String>> {
-        CatalogState::load(&mut self)?;
-        Ok(self.model_overrides.into_resolved())
-    }
-
-    /// Returns the concrete rewrites known so far. Wildcards can match other IDs at runtime.
-    #[must_use]
-    pub fn resolved_model_overrides(&self) -> &BTreeMap<String, String> {
-        self.model_overrides.resolved()
-    }
-
-    pub(crate) fn resolve_model<'a>(&self, model: Option<&'a str>) -> Result<Option<Cow<'a, str>>> {
-        model.map(|id| self.model_overrides.resolve(id)).transpose()
+    /// Validates local catalogs and reports the final model rewrites.
+    pub fn check_config(self) -> anyhow::Result<BTreeMap<String, String>> {
+        CatalogState::load(&self)?;
+        Ok(self.model_overrides.into_rewrites())
     }
 
     /// Reads the file named by `MODEL_ROUTER_CONFIG`, falling back to inline
@@ -285,7 +274,7 @@ impl Config {
     pub fn from_toml(text: &str, root: &Path) -> anyhow::Result<Self> {
         let ConfigDocument {
             mut providers,
-            mut model_overrides,
+            model_overrides,
             clients,
             routes,
         } = toml::from_str(text).context("Invalid router configuration")?;
@@ -352,9 +341,6 @@ impl Config {
                             })?,
                     );
                 }
-                model_overrides.validate_and_cache(id).with_context(|| {
-                    format!("Invalid model override for {id:?} in provider {name:?}")
-                })?;
             }
         }
         if routes.is_empty() {
@@ -587,7 +573,7 @@ mod tests {
     }
 
     #[test]
-    fn model_overrides_reject_ambiguous_or_invalid_targets() {
+    fn model_overrides_reject_cycles_and_invalid_ids() {
         let base = r#"
             [providers.api]
             base_url = "http://localhost:30000"
@@ -604,7 +590,6 @@ mod tests {
             r#"a = "a""#,
             r#"a = " ""#,
             "a = 'b'\nb = 'a'",
-            "'[' = 'b'",
             r#"a = "b;model=c""#,
             r#"a = "b\nc""#,
         ] {
@@ -675,80 +660,6 @@ mod tests {
             assert!(
                 Config::from_toml(&format!("{base}\n{settings}"), Path::new(".")).is_err(),
                 "{settings}"
-            );
-        }
-    }
-
-    #[test]
-    fn model_overrides_match_globs_with_alternatives_and_escapes() {
-        let config = Config::from_toml(
-            r#"
-            [providers.test]
-            base_url = "http://localhost:30000"
-            auth = "none"
-            [model_overrides]
-            "gpt-{5.6-*,6-sol}" = ""
-            "vendor/model-?" = ""
-            "variant-[0-2]" = ""
-            "letter-[!0-9]" = ""
-            "model{,-preview}" = ""
-            'literal-\*' = ""
-            "nested-{a,{b,c}}" = ""
-            "模型/*雪" = ""
-            [[routes]]
-            action = "forward"
-            provider = "test"
-            "#,
-            Path::new("."),
-        )
-        .unwrap();
-        let patterns = &config.model_overrides;
-        for (id, expected) in [
-            ("gpt-5.6-sol", true),
-            ("gpt-5.6-", true),
-            ("gpt-5.6-vendor/model", true),
-            ("prefix-gpt-5.6-sol", false),
-            ("gpt-6-sol", true),
-            ("gpt-6-sol-next", false),
-            ("GPT-6-sol", false),
-            ("vendor/model-a", true),
-            ("vendor/model-ab", false),
-            ("variant-2", true),
-            ("variant-3", false),
-            ("letter-x", true),
-            ("letter-2", false),
-            ("model", true),
-            ("model-preview", true),
-            ("model-other", false),
-            ("literal-*", true),
-            ("literal-x", false),
-            ("nested-c", true),
-            ("nested-d", false),
-            ("模型/小雪", true),
-        ] {
-            assert_eq!(patterns.is_match(id), expected, "{id}");
-        }
-    }
-
-    #[test]
-    fn malformed_model_override_patterns_fail_configuration_loading() {
-        for pattern in ["[", "[z-a]", "model-{a,b", "model-}", "model-\\"] {
-            let text = format!(
-                r#"
-                [providers.test]
-                base_url = "http://localhost:30000"
-                auth = "none"
-                [model_overrides]
-                {} = ""
-                [[routes]]
-                action = "forward"
-                provider = "test"
-                "#,
-                toml::Value::String(pattern.to_owned())
-            );
-            assert!(
-                Config::from_toml(&text, Path::new(".")).is_err(),
-                "{pattern}"
             );
         }
     }

@@ -4,7 +4,6 @@ use std::io;
 use std::sync::Arc;
 use std::time::Duration;
 
-use anyhow::Context;
 use axum::body::Body;
 use axum::extract::Request;
 use axum::http::request::Parts;
@@ -51,7 +50,7 @@ pub(crate) struct CatalogState {
 }
 
 impl CatalogState {
-    pub(crate) fn load(config: &mut Config) -> anyhow::Result<Self> {
+    pub(crate) fn load(config: &Config) -> anyhow::Result<Self> {
         let file_models = if config
             .routes
             .iter()
@@ -132,7 +131,7 @@ fn resolve_metadata(provider: &Provider, model: &Value, format: CatalogFormat) -
     Ok(resolved)
 }
 
-fn load_manual_models(config: &mut Config) -> anyhow::Result<IndexMap<String, FileModel>> {
+fn load_manual_models(config: &Config) -> anyhow::Result<IndexMap<String, FileModel>> {
     let mut registry = IndexMap::<String, FileModel>::new();
     for provider in config.providers.values() {
         let Some(settings) = &provider.catalog else {
@@ -145,15 +144,6 @@ fn load_manual_models(config: &mut Config) -> anyhow::Result<IndexMap<String, Fi
         for model in settings.format.models(&mut document)? {
             let metadata = resolve_metadata(provider, model, settings.format)?;
             let id = settings.format.model_id(&metadata)?.to_owned();
-            config
-                .model_overrides
-                .validate_and_cache(&id)
-                .with_context(|| {
-                    format!(
-                        "Invalid model override for {id:?} in catalog {}",
-                        file.display()
-                    )
-                })?;
             validate_owner(
                 &id,
                 registry.get(&id).map(|entry| &entry.provider),
@@ -341,7 +331,7 @@ impl RouterState {
                     Some(donor)
                 }
             };
-            if self.config.model_overrides.is_match(id) {
+            if self.config.model_overrides.hides(id) {
                 continue;
             }
             let Some(mut row) = output.project(

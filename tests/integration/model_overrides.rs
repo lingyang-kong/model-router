@@ -3,7 +3,6 @@ use std::time::Duration;
 
 use axum::extract::ws::Message;
 use axum::extract::{FromRequestParts, Request, WebSocketUpgrade};
-use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, body};
 use futures_util::{SinkExt, StreamExt};
@@ -47,23 +46,20 @@ async fn capture(name: &'static str, request: Request) -> Response {
 }
 
 async fn fixture() -> (Server, Server, Server) {
-    fixture_with_overrides(json!({
-        "gpt-5.6-*": "gpt-6-*",
-        "gpt-{6,6.1}-sol": "gpt-6.2-sol",
-        "worker-*": "gpt-6-*",
-        "quick": "Qwen",
-        "Qwen": "qwen-inference",
-        "retired": "hidden",
-        "hidden": ""
-    }))
-    .await
-}
-
-async fn fixture_with_overrides(overrides: Value) -> (Server, Server, Server) {
     let old = common::serve(Router::new().fallback(|request| capture("old", request))).await;
     let new = common::serve(Router::new().fallback(|request| capture("new", request))).await;
     let gateway = common::serve_router(json!({
-        "model_overrides": overrides,
+        "model_overrides": {
+            "gpt-5.6-luna": "gpt-6-luna",
+            "gpt-5.6-sol": "gpt-6-sol",
+            "gpt-6-sol": "gpt-6.2-sol",
+            "gpt-6.1-sol": "gpt-6.2-sol",
+            "worker-luna": "gpt-6-luna",
+            "quick": "Qwen",
+            "Qwen": "qwen-inference",
+            "retired": "hidden",
+            "hidden": ""
+        },
         "providers": {
             "old": {"base_url": old.url, "auth": "none", "capabilities":{"websocket":true}, "models": {"gpt-5.6-luna": {}}},
             "new": {
@@ -91,7 +87,8 @@ async fn http_overrides_follow_final_ownership_and_preserve_forward_requests() {
             ("gpt-5.6-sol", "gpt-6.2-sol", "new"),
             ("gpt-6.1-sol", "gpt-6.2-sol", "new"),
             ("worker-luna", "gpt-6-luna", "new"),
-            ("worker-unknown", "gpt-6-unknown", "old"),
+            ("worker-unknown", "worker-unknown", "old"),
+            ("Worker-luna", "Worker-luna", "old"),
             ("quick", "qwen-inference", "old"),
             ("retired", "hidden", "old"),
             ("hidden", "hidden", "old"),
@@ -238,86 +235,5 @@ async fn websocket_override_rewrites_hint_and_frames_and_switches_provider() {
         assert_eq!(response["provider"], expected_provider);
         assert_eq!(response["hint"], expected_hint);
         assert_eq!(response["body"]["model"], json!(expected_model));
-    }
-}
-
-#[tokio::test]
-async fn conflicts_outside_startup_analysis_fail_before_http_and_websocket_inference() {
-    for (rules, expected_error) in [(json!({"a[0-9]*":"one", "*[0-9]x":"two"}), "Conflicting")] {
-        let (gateway, _old, _new) = fixture_with_overrides(rules).await;
-        let client = common::http_client();
-        for originator in ["codex_cli_rs", "other"] {
-            let response = client
-                .post(gateway.url.clone() + "/responses")
-                .header("originator", originator)
-                .json(&json!({"model":"a9x"}))
-                .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-            assert!(response.text().await.unwrap().contains(expected_error));
-        }
-        let response = client
-            .post(gateway.url.clone() + "/responses")
-            .header("originator", "codex_cli_rs")
-            .header("x-codex-routing-hint", "model=a9x")
-            .json(&json!({"model":"safe"}))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        assert!(response.text().await.unwrap().contains(expected_error));
-        let mut request = common::codex_ws_request(&gateway, None);
-        let (mut socket, _) = tokio_tungstenite::connect_async(request.clone())
-            .await
-            .unwrap();
-        socket
-            .send(tungstenite::Message::Text(
-                json!({"type":"response.create", "model":"a9x"})
-                    .to_string()
-                    .into(),
-            ))
-            .await
-            .unwrap();
-        let event = time::timeout(Duration::from_secs(5), socket.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let event: Value = serde_json::from_slice(&event.into_data()).unwrap();
-        assert_eq!(event["type"], "error");
-        assert!(
-            event["error"]["message"]
-                .as_str()
-                .unwrap()
-                .contains(expected_error)
-        );
-
-        // A rejected request leaves the WebSocket usable for valid models.
-        socket
-            .send(tungstenite::Message::Text(
-                json!({"type":"response.create", "model":"safe"})
-                    .to_string()
-                    .into(),
-            ))
-            .await
-            .unwrap();
-        let event = time::timeout(Duration::from_secs(5), socket.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let event: Value = serde_json::from_slice(&event.into_data()).unwrap();
-        assert_eq!(event["provider"], "old");
-        assert_eq!(event["body"]["model"], "safe");
-
-        request
-            .headers_mut()
-            .insert("x-codex-routing-hint", "model=a9x".parse().unwrap());
-        let error = tokio_tungstenite::connect_async(request).await.unwrap_err();
-        let tungstenite::Error::Http(response) = error else {
-            panic!("expected an HTTP rejection")
-        };
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 }

@@ -81,8 +81,8 @@ fn http_client_builder() -> reqwest::ClientBuilder {
 ///
 /// Serve it only to trusted clients. The router can use provider credentials
 /// from the environment and does not authenticate callers.
-pub fn router(mut config: Config) -> anyhow::Result<Router> {
-    let catalog = CatalogState::load(&mut config)?;
+pub fn router(config: Config) -> anyhow::Result<Router> {
+    let catalog = CatalogState::load(&config)?;
     let client = http_client_builder().build()?;
     let state = RouterState {
         config,
