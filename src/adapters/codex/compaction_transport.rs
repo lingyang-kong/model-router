@@ -102,7 +102,7 @@ fn sse_chunks(
 
     let terminal_event = async move {
         match work.await {
-            Ok(response) => encode_sse(event::compaction_sequence(&response, None)),
+            Ok(response) => encode_sse(event::compaction_sequence(&response)),
             Err(response) => encode_sse(vec![sse_failure_event(*response).await]),
         }
     };
@@ -137,13 +137,9 @@ async fn sse_failure_event(response: Response) -> Value {
     serde_json::json!({"type":event::FAILED, "status":status, "response":{"status":"failed", "error":error}})
 }
 
-pub(super) async fn failure_event(response: Response, stream_id: Option<&Value>) -> Value {
+pub(super) async fn failure_event(response: Response) -> Value {
     let (status, error) = failure_details(response).await;
-    let mut event = serde_json::json!({"type":"error", "status":status, "error":error});
-    if let Some(stream_id) = stream_id {
-        event[field::STREAM_ID] = stream_id.clone();
-    }
-    event
+    serde_json::json!({"type":"error", "status":status, "error":error})
 }
 
 async fn failure_details(response: Response) -> (u16, Value) {
@@ -259,8 +255,8 @@ mod tests {
             }}})
         );
         assert_eq!(
-            failure_event(response(), Some(&json!("lane"))).await,
-            json!({"type":"error", "status":503, "stream_id":"lane",
+            failure_event(response()).await,
+            json!({"type":"error", "status":503,
                 "error":{"code":"server_is_overloaded", "message":"busy", "headers":{"retry-after":"17"}}})
         );
     }
@@ -308,7 +304,7 @@ mod tests {
             ))
             .unwrap();
         assert_eq!(
-            failure_event(response, None).await,
+            failure_event(response).await,
             json!({"type":"error", "status":502, "error":{"message":"upstream unavailable"}})
         );
     }
@@ -328,18 +324,13 @@ mod tests {
                 Json(json!({"error":{"code":code,"message":"upstream rejected request","type":"invalid_request_error"}})),
             )
                 .into_response();
-            let event = tokio::time::timeout(
-                Duration::from_secs(1),
-                failure_event(response, Some(&json!("lane"))),
-            )
-            .await
-            .expect("upstream errors must be emitted promptly");
+            let event = tokio::time::timeout(Duration::from_secs(1), failure_event(response))
+                .await
+                .expect("upstream errors must be emitted promptly");
             assert_eq!(
                 event,
-                json!({
-                    "type":"error", "status":400, "stream_id":"lane",
-                    "error":{"code":expected,"message":"upstream rejected request","type":"invalid_request_error"}
-                })
+                json!({"type":"error", "status":400,
+                    "error":{"code":expected,"message":"upstream rejected request","type":"invalid_request_error"}})
             );
         }
     }

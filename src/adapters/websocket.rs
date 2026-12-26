@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use axum::http::{HeaderMap, Method, Request, Uri};
 use futures_util::future::{self, BoxFuture, OptionFuture};
-use futures_util::stream::{FuturesUnordered, SplitSink};
+use futures_util::stream::SplitSink;
 use futures_util::{FutureExt, Sink, SinkExt, StreamExt};
 use hyper::upgrade::Upgraded as DownstreamUpgraded;
 use hyper_util::rt::TokioIo;
@@ -30,8 +30,6 @@ pub(crate) struct WebSocketContext {
     pub provider: Arc<Provider>,
     pub headers: HeaderMap,
     pub uri: Uri,
-    /// The client's handshake hint before overrides, used when a request omits model.
-    pub original_model: Option<String>,
     /// Credential owner, independent of the current upstream provider.
     pub origin: Option<Arc<Provider>>,
 }
@@ -71,11 +69,17 @@ pub(crate) struct WebSocketSwitch {
 
 pub(crate) enum WebSocketAction {
     Forward(Message),
-    Respond(ResponseJob),
+    Respond(Vec<Message>),
     Switch(Box<WebSocketSwitch>),
 }
 
-type ResponseJob = BoxFuture<'static, Vec<Message>>;
+fn start_preparation(
+    message: Message,
+    context: &Arc<WebSocketContext>,
+) -> BoxFuture<'static, WebSocketAction> {
+    let context = Arc::clone(context);
+    async move { codex::websocket_request(message, &context).await }.boxed()
+}
 
 pub(crate) async fn relay(
     downstream: TokioIo<DownstreamUpgraded>,
@@ -92,10 +96,9 @@ pub(crate) async fn relay(
     let mut context = Arc::new(context);
     let mut upstream_sink = Some(sink);
     let mut upstream_stream = Some(stream);
-    let mut pending = VecDeque::new();
+    let mut deferred: Option<Message> = None;
     let mut preparation: Option<BoxFuture<'static, WebSocketAction>> = None;
     let mut replacing: Option<WebSocketSwitch> = None;
-    let mut jobs = FuturesUnordered::new();
     let mut outbound = VecDeque::new();
     let mut outgoing = VecDeque::new();
     let mut upstream_writing = false;
@@ -108,14 +111,12 @@ pub(crate) async fn relay(
         if preparation.is_none()
             && upstream_sink.is_some()
             && !ending
-            && let Some(message) = pending.pop_front()
+            && let Some(message) = deferred.take()
         {
-            let context = Arc::clone(&context);
-            preparation =
-                Some(async move { codex::websocket_request(message, &context).await }.boxed());
+            preparation = Some(start_preparation(message, &context));
         }
         tokio::select! {
-            incoming = downstream_stream.next() => {
+            incoming = downstream_stream.next(), if deferred.is_none() => {
                 let Some(Ok(message)) = incoming else { return };
                 match message {
                     Message::Ping(_) => continue,
@@ -127,14 +128,14 @@ pub(crate) async fn relay(
                         }
                         return;
                     }
-                    message => pending.push_back(message),
+                    message => deferred = Some(message),
                 }
             }
             Some(action) = OptionFuture::from(preparation.as_mut()) => {
                 preparation = None;
                 match action {
                     WebSocketAction::Forward(message) => outbound.push_back(message),
-                    WebSocketAction::Respond(job) => jobs.push(job),
+                    WebSocketAction::Respond(messages) => outgoing.extend(messages),
                     WebSocketAction::Switch(change) => {
                         outbound.clear();
                         upstream_writing = false;
@@ -188,7 +189,7 @@ pub(crate) async fn relay(
                         upstream_sink = Some(sink);
                         upstream_stream = Some(stream);
                         context = Arc::new(change.context);
-                        pending.push_front(change.request);
+                        preparation = Some(start_preparation(change.request, &context));
                     }
                     Err(messages) => {
                         outgoing.extend(messages);
@@ -196,7 +197,6 @@ pub(crate) async fn relay(
                     }
                 }
             }
-            Some(messages) = jobs.next(), if !jobs.is_empty() && !ending && outgoing.is_empty() && !downstream_writing => outgoing.extend(messages),
             result = future::poll_fn(|cx| poll_write(
                 &mut downstream_sink,
                 &mut outgoing,

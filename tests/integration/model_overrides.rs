@@ -178,55 +178,52 @@ async fn websocket_override_rewrites_hint_and_frames_and_switches_provider() {
             .unwrap();
         serde_json::from_slice::<Value>(&response.into_data()).unwrap()
     };
-    let retry = send(json!({"type":"response.create","previous_response_id":"prev"})).await;
+    let retry = send(json!({
+        "type":"response.create", "model":"gpt-5.6-sol", "previous_response_id":"prev"
+    }))
+    .await;
     assert_eq!(retry["error"]["code"], "previous_response_not_found");
     for (body, expected_provider, expected_model, expected_hint) in [
         (
             json!({"type":"response.create", "model":"gpt-5.6-luna"}),
             "new",
-            Some("gpt-6-luna"),
-            "model=gpt-6.2-sol",
-        ),
-        (
-            json!({"type":"response.create"}),
-            "new",
-            None,
+            "gpt-6-luna",
             "model=gpt-6.2-sol",
         ),
         (
             json!({"type":"response.create", "model":"worker-luna"}),
             "new",
-            Some("gpt-6-luna"),
+            "gpt-6-luna",
             "model=gpt-6.2-sol",
         ),
         (
             json!({"type":"response.create", "model":"gpt-5.6-sol"}),
             "new",
-            Some("gpt-6.2-sol"),
+            "gpt-6.2-sol",
             "model=gpt-6.2-sol",
         ),
         (
             json!({"type":"response.create", "model":"retired"}),
             "old",
-            Some("hidden"),
+            "hidden",
             "model=hidden",
         ),
         (
             json!({"type":"response.create", "model":"hidden"}),
             "old",
-            Some("hidden"),
+            "hidden",
             "model=hidden",
         ),
         (
             json!({"type":"response.create", "model":"gpt-5.6-luna"}),
             "new",
-            Some("gpt-6-luna"),
+            "gpt-6-luna",
             "model=gpt-6-luna",
         ),
         (
             json!({"type":"response.create", "model":"gpt-5.6-sol"}),
             "new",
-            Some("gpt-6.2-sol"),
+            "gpt-6.2-sol",
             // Both models use this connection; its handshake remains fixed.
             "model=gpt-6-luna",
         ),
@@ -234,6 +231,6 @@ async fn websocket_override_rewrites_hint_and_frames_and_switches_provider() {
         let response = send(body).await;
         assert_eq!(response["provider"], expected_provider);
         assert_eq!(response["hint"], expected_hint);
-        assert_eq!(response["body"]["model"], json!(expected_model));
+        assert_eq!(response["body"]["model"], expected_model);
     }
 }

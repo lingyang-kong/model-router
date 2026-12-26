@@ -85,7 +85,7 @@ async fn endpoint(State(state): State<Upstream>, request: Request) -> Response {
                     if socket.send(Message::Text(response.to_string().into())).await.is_err() { break; }
                     continue;
                 }
-                let response = json!({"type":"response.created","stream_id":value.get("stream_id"),"response":{"id":"upstream-response"}});
+                let response = json!({"type":"response.created","response":{"id":"upstream-response"}});
                 if socket.send(Message::Text(response.to_string().into())).await.is_err() { break; }
                 let response = json!({"type":"response.completed","response":{"id":"upstream-response","status":"completed"}});
                 if socket.send(Message::Text(response.to_string().into())).await.is_err() { break; }
@@ -413,8 +413,10 @@ async fn cached_templates_follow_http_and_websocket_versions() {
     headers.insert("originator", "codex_cli_rs".parse().unwrap());
     headers.insert("version", "0.180.0".parse().unwrap());
     let (mut socket, _) = tokio_tungstenite::connect_async(handshake).await.unwrap();
+    let mut ws_body = body.clone();
+    ws_body["type"] = json!("response.create");
     socket
-        .send(tungstenite::Message::Text(body.to_string().into()))
+        .send(tungstenite::Message::Text(ws_body.to_string().into()))
         .await
         .unwrap();
     let message = time::timeout(Duration::from_secs(2), socket.next())
@@ -593,8 +595,10 @@ async fn filters_incompatible_replay_for_http_websocket_and_synthetic_compaction
     assert_eq!(response.status(), StatusCode::OK);
 
     let (mut socket, _) = tokio_tungstenite::connect_async(f.ws(None)).await.unwrap();
+    let mut frame = body.clone();
+    frame["type"] = json!("response.create");
     socket
-        .send(tungstenite::Message::Text(body.to_string().into()))
+        .send(tungstenite::Message::Text(frame.to_string().into()))
         .await
         .unwrap();
     time::timeout(Duration::from_secs(2), socket.next())
@@ -704,6 +708,7 @@ async fn native_compaction_composes_multiagent_adaptation_over_http_and_websocke
                 body["input"].as_array_mut().unwrap().push(trigger());
             }
             if let Some(socket) = socket.as_mut() {
+                body["type"] = json!("response.create");
                 socket
                     .send(tungstenite::Message::Text(body.to_string().into()))
                     .await
@@ -897,69 +902,20 @@ async fn dropping_sse_cancels_pending_summary_request() {
 }
 
 #[tokio::test]
-async fn websocket_summary_uses_handshake_model_unless_body_overrides_it() {
-    for body_model in [None, Some("body-model")] {
-        let f = fixture(Mode::Ok, Compatibility::Custom).await;
-        let mut handshake = f.ws(Some("handshake-model"));
-        handshake
-            .headers_mut()
-            .insert("idempotency-key", "websocket-operation".parse().unwrap());
-        let (mut socket, _) = time::timeout(
-            Duration::from_secs(2),
-            tokio_tungstenite::connect_async(handshake),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let mut body =
-            json!({"input":[{"type":"message","role":"user","content":"history"},trigger()]});
-        if let Some(model) = body_model {
-            body["model"] = json!(model);
-        }
-        socket
-            .send(tungstenite::Message::Text(body.to_string().into()))
-            .await
-            .unwrap();
-        loop {
-            let message = time::timeout(Duration::from_secs(2), socket.next())
-                .await
-                .unwrap()
-                .unwrap()
-                .unwrap();
-            let event: Value = serde_json::from_slice(&message.into_data()).unwrap();
-            assert_ne!(event["type"], "error", "{event}");
-            if event["type"] == "response.completed" {
-                break;
-            }
-        }
-        let seen = f.upstream.seen.lock().unwrap().clone();
-        assert_eq!(seen.len(), 1);
-        for capture in &seen {
-            assert_eq!(capture.path, "/responses");
-            let body: Value = serde_json::from_slice(&capture.body).unwrap();
-            assert_eq!(body["model"], body_model.unwrap_or("handshake-model"));
-            assert!(!capture.headers.contains_key("idempotency-key"));
-        }
-        time::timeout(Duration::from_secs(2), socket.close(None))
-            .await
-            .unwrap()
-            .unwrap();
-    }
-}
-
-#[tokio::test]
 async fn websocket_trigger_uses_http_summary_and_native_messages_still_forward() {
     let f = fixture(Mode::Ok, Compatibility::Custom).await;
-    let mut handshake = f.ws(Some("gpt-test"));
+    let mut handshake = f.ws(Some("handshake-model"));
     handshake
         .headers_mut()
         .insert("authorization", "Bearer client".parse().unwrap());
+    handshake
+        .headers_mut()
+        .insert("idempotency-key", "websocket-operation".parse().unwrap());
     let (mut socket, _) = tokio_tungstenite::connect_async(handshake).await.unwrap();
-    socket.send(tungstenite::Message::Text(json!({"model":"gpt-test","stream_id":"s-1","input":[{"type":"message","role":"user","content":"history"},trigger()]}).to_string().into())).await.unwrap();
+    socket.send(tungstenite::Message::Text(json!({"type":"response.create","model":"gpt-test","input":[{"type":"message","role":"user","content":"history"},trigger()]}).to_string().into())).await.unwrap();
     let event: Value =
         serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data()).unwrap();
     assert_eq!(event["type"], "response.created");
-    assert_eq!(event["stream_id"], "s-1");
     let synthetic_id = event["response"]["id"].as_str().unwrap().to_owned();
     let event: Value =
         serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data()).unwrap();
@@ -971,7 +927,7 @@ async fn websocket_trigger_uses_http_summary_and_native_messages_still_forward()
     let completed: Value =
         serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data()).unwrap();
     assert_eq!(completed["type"], "response.completed");
-    let native = json!({"model":"gpt-test","input":[{"type":"message","role":"user","content":"ordinary native websocket request"}]});
+    let native = json!({"type":"response.create","model":"gpt-test","input":[{"type":"message","role":"user","content":"ordinary native websocket request"}]});
     socket
         .send(tungstenite::Message::Text(native.to_string().into()))
         .await
@@ -980,16 +936,18 @@ async fn websocket_trigger_uses_http_summary_and_native_messages_still_forward()
         serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data()).unwrap();
     assert_eq!(reply["type"], "response.created");
     let seen = f.upstream.seen.lock().unwrap().clone();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&seen.last().unwrap().body).unwrap(),
-        native
-    );
+    assert_eq!(seen.len(), 2);
+    assert_eq!(seen[0].path, "/responses");
+    assert!(!seen[0].headers.contains_key("idempotency-key"));
+    let bodies = captured_bodies(&seen);
+    assert_eq!(bodies[0]["model"], "gpt-test");
+    assert_eq!(bodies[1], native);
     let native_completed: Value =
         serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data()).unwrap();
     assert_eq!(native_completed["type"], "response.completed");
     socket
         .send(tungstenite::Message::Text(
-            json!({"model":"gpt-test","previous_response_id":synthetic_id,"input":[]})
+            json!({"type":"response.create","model":"gpt-test","previous_response_id":synthetic_id,"input":[]})
                 .to_string()
                 .into(),
         ))
@@ -998,7 +956,7 @@ async fn websocket_trigger_uses_http_summary_and_native_messages_still_forward()
     let error: Value =
         serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data()).unwrap();
     assert_eq!(error["error"]["code"], "previous_response_not_found");
-    socket.send(tungstenite::Message::Text(json!({"model":"gpt-test","input":[{"type":"message","role":"user","content":"full replay"},trigger()]}).to_string().into())).await.unwrap();
+    socket.send(tungstenite::Message::Text(json!({"type":"response.create","model":"gpt-test","input":[{"type":"message","role":"user","content":"full replay"},trigger()]}).to_string().into())).await.unwrap();
     let replay: Value =
         serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data()).unwrap();
     assert_eq!(replay["type"], "response.created");
@@ -1012,7 +970,7 @@ async fn closing_either_websocket_hop_cancels_pending_http_summary() {
         let (mut socket, _) = tokio_tungstenite::connect_async(f.ws(Some("gpt-test")))
             .await
             .unwrap();
-        socket.send(tungstenite::Message::Text(json!({"model":"gpt-test","stream_id":"cancel-1","input":[{"type":"message","role":"user","content":"history"},trigger()]}).to_string().into())).await.unwrap();
+        socket.send(tungstenite::Message::Text(json!({"type":"response.create","model":"gpt-test","input":[{"type":"message","role":"user","content":"history"},trigger()]}).to_string().into())).await.unwrap();
         time::timeout(Duration::from_secs(2), f.upstream.entered.notified())
             .await
             .unwrap();

@@ -11,7 +11,7 @@ pub(super) const INCOMPLETE: &str = "response.incomplete";
 pub(super) const OUTPUT_ITEM_ADDED: &str = "response.output_item.added";
 pub(super) const OUTPUT_ITEM_DONE: &str = "response.output_item.done";
 
-pub(super) fn compaction_sequence(response: &Value, stream_id: Option<&Value>) -> Vec<Value> {
+pub(super) fn compaction_sequence(response: &Value) -> Vec<Value> {
     let id = response.get(field::ID).cloned().unwrap_or(Value::Null);
     let output = response
         .get(field::OUTPUT)
@@ -24,9 +24,6 @@ pub(super) fn compaction_sequence(response: &Value, stream_id: Option<&Value>) -
         if let Some(object) = data.as_object_mut() {
             object.insert(field::TYPE.into(), Value::String(kind.into()));
             object.insert(field::SEQUENCE_NUMBER.into(), Value::from(seq));
-            if let Some(stream_id) = stream_id {
-                object.insert(field::STREAM_ID.into(), stream_id.clone());
-            }
         }
         seq += 1;
         events.push(data);

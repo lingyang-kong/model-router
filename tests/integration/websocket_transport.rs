@@ -89,7 +89,7 @@ async fn turn_body(socket: &mut Socket, body: Value) -> Vec<Value> {
 async fn turn(socket: &mut Socket, model: &str) -> Vec<Value> {
     turn_body(
         socket,
-        json!({"type":"response.create","model":model,"input":[],"stream_id":"lane"}),
+        json!({"type":"response.create","model":model,"input":[]}),
     )
     .await
 }
@@ -169,33 +169,19 @@ async fn upstream_close_racing_opaque_and_pong_frames_ends_session() {
 async fn active_original_response_loss_after_local_work_ends_session() {
     for eof in [false, true] {
         for started in [false, true] {
-            for concurrent in [false, true] {
-                for stream_ids in [false, true] {
-                    original_response_loss(eof, started, concurrent, stream_ids).await;
-                }
-            }
+            original_response_loss(eof, started).await;
         }
     }
 }
 
-async fn original_response_loss(eof: bool, started: bool, concurrent: bool, stream_ids: bool) {
+async fn original_response_loss(eof: bool, started: bool) {
     let primary = common::serve(Router::new().fallback(move |ws: WebSocketUpgrade| async move {
         ws.on_upgrade(move |mut socket| async move {
-            for i in 0..if concurrent { 2 } else { 1 } {
-                let request = socket.recv().await.unwrap().unwrap();
-                let request: Value = serde_json::from_slice(&request.into_data()).unwrap();
-                if started {
-                    let mut event = json!({"type":"response.created","response":{"id":format!("resp_{i}"),"status":"in_progress"}});
-                    if stream_ids { event["stream_id"] = request["stream_id"].clone(); }
-                    socket.send(Message::Text(event.to_string().into())).await.unwrap();
-                }
-                if concurrent && i == 1 {
-                    let mut event = json!({"type":"response.completed","response":{"id":"resp_1","status":"completed"}});
-                    if stream_ids { event["stream_id"] = request["stream_id"].clone(); }
-                    socket.send(Message::Text(event.to_string().into())).await.unwrap();
-                }
+            let _ = socket.recv().await.unwrap().unwrap();
+            if started {
+                socket.send(Message::Text(json!({"type":"response.created","response":{"id":"resp_0","status":"in_progress"}}).to_string().into())).await.unwrap();
             }
-            socket.send(Message::Text(json!({"type":"error","stream_id":"unrelated","error":{"message":"another request failed"}}).to_string().into())).await.unwrap();
+            socket.send(Message::Text(json!({"type":"error","error":{"message":"generation failed"}}).to_string().into())).await.unwrap();
             if !eof {
                 socket.send(Message::Close(Some(axum::extract::ws::CloseFrame {
                     code: 1011, reason: "generation failed".into(),
@@ -215,16 +201,13 @@ async fn original_response_loss(eof: bool, started: bool, concurrent: bool, stre
         turn(&mut socket, "missing").await.last().unwrap()["type"],
         "error"
     );
-    for i in 0..if concurrent { 2 } else { 1 } {
-        let mut request = json!({"type":"response.create","model":"primary","input":[]});
-        if stream_ids {
-            request["stream_id"] = json!(format!("lane_{i}"));
-        }
-        send_json(&mut socket, request).await;
-    }
+    send_json(
+        &mut socket,
+        json!({"type":"response.create","model":"primary","input":[]}),
+    )
+    .await;
     let mut created = 0;
-    let mut completed = 0;
-    let mut unrelated_errors = 0;
+    let mut errors = 0;
     time::timeout(Duration::from_secs(2), async {
         loop {
             match socket.next().await {
@@ -232,10 +215,9 @@ async fn original_response_loss(eof: bool, started: bool, concurrent: bool, stre
                     let event: Value = serde_json::from_str(&text).unwrap();
                     match event["type"].as_str().unwrap() {
                         "response.created" => created += 1,
-                        "response.completed" => completed += 1,
                         "error" => {
-                            assert_eq!(event["stream_id"], "unrelated");
-                            unrelated_errors += 1;
+                            assert_eq!(event["error"]["message"], "generation failed");
+                            errors += 1;
                         }
                         other => panic!("unexpected event {other}"),
                     }
@@ -252,16 +234,8 @@ async fn original_response_loss(eof: bool, started: bool, concurrent: bool, stre
     })
     .await
     .expect("active original response disappeared after upstream loss");
-    assert_eq!(
-        created,
-        if started {
-            if concurrent { 2 } else { 1 }
-        } else {
-            0
-        }
-    );
-    assert_eq!(completed, usize::from(concurrent));
-    assert_eq!(unrelated_errors, 1);
+    assert_eq!(created, usize::from(started));
+    assert_eq!(errors, 1);
 }
 
 #[tokio::test]
@@ -383,10 +357,7 @@ async fn endpoint(State(state): State<Backend>, request: Request) -> Response {
                                 .lock()
                                 .unwrap()
                                 .push((true, auth.clone(), body.clone()));
-                            for mut event in events(state.name, &body["model"]) {
-                                if let Some(stream_id) = body.get("stream_id") {
-                                    event["stream_id"] = stream_id.clone();
-                                }
+                            for event in events(state.name, &body["model"]) {
                                 if socket
                                     .send(Message::Text(event.to_string().into()))
                                     .await
@@ -493,16 +464,13 @@ async fn switches_between_websocket_providers_without_sending_worker_to_primary(
         let response = if model == "worker" && f.b.requests.lock().unwrap().len() == 1 {
             turn_body(
                 &mut socket,
-                json!({"type":"response.create","model":"worker","previous_response_id":"resp_b","input":[],"stream_id":"lane"}),
+                json!({"type":"response.create","model":"worker","previous_response_id":"resp_b","input":[]}),
             )
             .await
         } else {
             turn(&mut socket, model).await
         };
         assert_eq!(response.last().unwrap()["response"]["model"], model);
-        if model == "worker" {
-            assert!(response.iter().all(|event| event["stream_id"] == "lane"));
-        }
     }
     assert_eq!(f.a.upgrades.load(Ordering::Relaxed), 2);
     assert_eq!(f.b.upgrades.load(Ordering::Relaxed), 1);
@@ -522,48 +490,42 @@ async fn switches_between_websocket_providers_without_sending_worker_to_primary(
 }
 
 #[tokio::test]
-async fn missing_model_after_switch_uses_original_handshake_model() {
-    let f = fixture(StatusCode::SWITCHING_PROTOCOLS).await;
-    let mut socket = connect(handshake(&f, Some("gpt-test"))).await;
-    assert_eq!(
-        turn(&mut socket, "worker").await.last().unwrap()["response"]["model"],
-        "worker"
-    );
-    let events = turn_body(&mut socket, json!({"type":"response.create","input":[]})).await;
-    assert_eq!(events.last().unwrap()["type"], "response.completed");
-    assert!(events.iter().all(|event| event["type"] != "error"));
-    assert_eq!(f.a.upgrades.load(Ordering::Relaxed), 2);
-    assert_eq!(f.b.requests.lock().unwrap().len(), 1);
-    assert_eq!(f.a.requests.lock().unwrap().len(), 1);
+async fn missing_model_after_switch_is_rejected() {
+    for hint in [None, Some("gpt-test")] {
+        let f = fixture(StatusCode::SWITCHING_PROTOCOLS).await;
+        let mut socket = connect(handshake(&f, hint)).await;
+        turn(&mut socket, "worker").await;
+        let events = turn_body(&mut socket, json!({"type":"response.create","input":[]})).await;
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0]["type"], "error");
+        assert_eq!(events[0]["status"], 400);
+        assert_eq!(f.a.upgrades.load(Ordering::Relaxed), 1);
+        assert_eq!(f.b.upgrades.load(Ordering::Relaxed), 1);
+        assert!(f.a.requests.lock().unwrap().is_empty());
+        assert_eq!(f.b.requests.lock().unwrap().len(), 1);
+    }
 }
 
 #[tokio::test]
-async fn model_less_return_to_fallback_does_not_reuse_switched_model_hint() {
-    let f = fixture(StatusCode::SWITCHING_PROTOCOLS).await;
-    let mut socket = connect(handshake(&f, None)).await;
-    turn(&mut socket, "worker").await;
-    let events = turn_body(&mut socket, json!({"type":"response.create","input":[]})).await;
-    assert_eq!(events.last().unwrap()["type"], "response.completed");
-    assert!(events.iter().all(|event| event["type"] != "error"));
-    assert_eq!(f.a.upgrades.load(Ordering::Relaxed), 2);
-    assert_eq!(*f.a.hints.lock().unwrap(), [None, None]);
-    assert_eq!(f.a.requests.lock().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn opaque_json_without_model_stays_on_current_provider() {
+async fn non_inference_frames_stay_on_current_provider() {
     let f = fixture(StatusCode::SWITCHING_PROTOCOLS).await;
     let mut socket = connect(handshake(&f, Some("gpt-test"))).await;
     turn(&mut socket, "worker").await;
-    let control = json!({"type":"session.custom_control","payload":{"value":42}});
-    let events = turn_body(&mut socket, control.clone()).await;
-    assert_eq!(events.last().unwrap()["type"], "response.completed");
+    let controls = [
+        json!({"type":"session.custom_control","payload":{"value":42}}),
+        json!({"model":"gpt-test","payload":{}}),
+    ];
+    for control in &controls {
+        let events = turn_body(&mut socket, control.clone()).await;
+        assert_eq!(events.last().unwrap()["type"], "response.completed");
+    }
     assert_eq!(f.a.upgrades.load(Ordering::Relaxed), 1);
     assert_eq!(f.b.upgrades.load(Ordering::Relaxed), 1);
     assert!(f.a.requests.lock().unwrap().is_empty());
     let worker = f.b.requests.lock().unwrap();
-    assert_eq!(worker.len(), 2);
-    assert_eq!(worker[1].2, control);
+    assert_eq!(worker.len(), 3);
+    assert_eq!(worker[1].2, controls[0]);
+    assert_eq!(worker[2].2, controls[1]);
 }
 
 #[tokio::test]
@@ -705,7 +667,6 @@ async fn opted_in_upgrade_failures_preserve_errors_on_fresh_and_reused_sockets()
         if !status.is_success() {
             assert_eq!(events[0]["error"], handshake_error(status)["error"]);
         }
-        assert_eq!(events[0]["stream_id"], "lane");
         assert_closed(&mut socket).await;
         assert!(f.b.requests.lock().unwrap().is_empty());
     }
@@ -777,8 +738,8 @@ async fn pipelined_local_error_survives_following_provider_switch() {
     let f = fixture(StatusCode::SWITCHING_PROTOCOLS).await;
     let mut socket = connect(handshake(&f, Some("gpt-test"))).await;
     for body in [
-        json!({"type":"response.create","model":"worker","previous_response_id":"stale","stream_id":"stale","input":[]}),
-        json!({"type":"response.create","model":"worker","stream_id":"replay","input":[]}),
+        json!({"type":"response.create","model":"worker","previous_response_id":"stale","input":[]}),
+        json!({"type":"response.create","model":"worker","input":[]}),
     ] {
         send_json(&mut socket, body).await;
     }
@@ -798,116 +759,8 @@ async fn pipelined_local_error_survives_following_provider_switch() {
     .await
     .unwrap();
     assert_eq!(error["error"]["code"], "previous_response_not_found");
-    assert_eq!(error["stream_id"], "stale");
-    assert_eq!(completed["stream_id"], "replay");
     assert_eq!(completed["response"]["model"], "worker");
     assert_eq!(f.b.requests.lock().unwrap().len(), 1);
-}
-
-#[tokio::test]
-async fn local_summary_finishes_during_switched_handshake() {
-    let summary_started = Arc::new(tokio::sync::Notify::new());
-    let summary_release = Arc::new(tokio::sync::Notify::new());
-    let switch_started = Arc::new(tokio::sync::Notify::new());
-    let switch_release = Arc::new(tokio::sync::Notify::new());
-    let primary = common::serve(Router::new().fallback({
-        let summary_started = Arc::clone(&summary_started);
-        let summary_release = Arc::clone(&summary_release);
-        move |request: Request| {
-            let summary_started = Arc::clone(&summary_started);
-            let summary_release = Arc::clone(&summary_release);
-            async move {
-                if request.headers().contains_key("upgrade") {
-                    let (mut parts, _) = request.into_parts();
-                    return WebSocketUpgrade::from_request_parts(&mut parts, &()).await.unwrap().on_upgrade(|mut socket| async move {
-                        while let Some(Ok(message)) = socket.recv().await {
-                            if let Message::Close(frame) = message {
-                                let _ = socket.send(Message::Close(frame)).await;
-                                break;
-                            }
-                        }
-                    });
-                }
-                summary_started.notify_one();
-                summary_release.notified().await;
-                axum::Json(json!({"id":"upstream-summary","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"remembered state"}]}]})).into_response()
-            }
-        }
-    })).await;
-    let worker = common::serve(Router::new().fallback({
-        let switch_started = Arc::clone(&switch_started);
-        let switch_release = Arc::clone(&switch_release);
-        move |ws: WebSocketUpgrade| {
-            let switch_started = Arc::clone(&switch_started);
-            let switch_release = Arc::clone(&switch_release);
-            async move {
-                switch_started.notify_one();
-                switch_release.notified().await;
-                ws.on_upgrade(|mut socket| async move {
-                    if let Some(Ok(Message::Text(text))) = socket.recv().await {
-                        let body: Value = serde_json::from_str(&text).unwrap();
-                        let response =
-                            json!({"type":"response.completed","stream_id":body["stream_id"]});
-                        let _ = socket
-                            .send(Message::Text(response.to_string().into()))
-                            .await;
-                    }
-                })
-            }
-        }
-    }))
-    .await;
-    let gateway = common::serve_router(json!({
-        "clients": {"codex": {"provider": "primary"}},
-        "providers":{
-            "primary":{"base_url":primary.url,"auth":"none","models":{"primary":{}},"capabilities":{"websocket":true,"compaction_trigger":false}},
-            "worker": websocket_provider(&worker, "worker")
-        },
-        "routes":[{"action":"model"}]
-    }))
-    .await;
-    let mut socket = connect(common::codex_ws_request(&gateway, Some("primary"))).await;
-    send_json(
-        &mut socket,
-        json!({
-            "type": "response.create", "model": "primary", "stream_id": "summary",
-            "input": [
-                {"type": "message", "role": "user", "content": "history"},
-                {"type": "compaction_trigger"}
-            ]
-        }),
-    )
-    .await;
-    time::timeout(Duration::from_secs(2), summary_started.notified())
-        .await
-        .expect("summary did not start");
-    send_json(
-        &mut socket,
-        json!({"type":"response.create","model":"worker","stream_id":"switched","input":[]}),
-    )
-    .await;
-    time::timeout(Duration::from_secs(2), switch_started.notified())
-        .await
-        .expect("switched handshake did not start");
-    summary_release.notify_one();
-    time::timeout(Duration::from_secs(2), async {
-        loop {
-            let event = recv_json(&mut socket).await;
-            assert_ne!(event["type"], "error", "{event}");
-            if event["type"] == "response.completed" {
-                assert_eq!(event["stream_id"], "summary");
-                break;
-            }
-        }
-    })
-    .await
-    .expect("summary was lost or blocked during switched handshake");
-    switch_release.notify_one();
-    let event = time::timeout(Duration::from_secs(2), recv_json(&mut socket))
-        .await
-        .unwrap();
-    assert_eq!(event["type"], "response.completed");
-    assert_eq!(event["stream_id"], "switched");
 }
 
 #[tokio::test]
@@ -945,8 +798,7 @@ async fn requests_buffered_during_switch_are_delivered_once_in_order() {
                     while let Some(Ok(Message::Text(text))) = socket.recv().await {
                         let body: Value = serde_json::from_str(&text).unwrap();
                         requests.lock().unwrap().push(body.clone());
-                        let response =
-                            json!({"type":"response.completed","stream_id":body["stream_id"]});
+                        let response = json!({"type":"response.completed"});
                         if socket
                             .send(Message::Text(response.to_string().into()))
                             .await
@@ -970,46 +822,31 @@ async fn requests_buffered_during_switch_are_delivered_once_in_order() {
     }))
     .await;
     let mut socket = connect(common::codex_ws_request(&gateway, Some("primary"))).await;
-    send_json(
-        &mut socket,
-        json!({"type":"response.create","model":"worker","stream_id":"first","input":[]}),
-    )
-    .await;
+    send_json(&mut socket, json!({"type":"response.create","model":"worker","input":[{"type":"message","role":"user","content":"first"}]})).await;
     time::timeout(Duration::from_secs(2), started.notified())
         .await
         .expect("switched handshake did not start");
-    for id in ["second", "third"] {
-        send_json(
-            &mut socket,
-            json!({"type":"response.create","model":"worker","stream_id":id,"input":[]}),
-        )
-        .await;
-    }
+    send_json(&mut socket, json!({"type":"response.create","model":"worker","input":[{"type":"message","role":"user","content":"second"}]})).await;
     release.notify_one();
-    let received = time::timeout(Duration::from_secs(2), async {
-        let mut ids = Vec::new();
-        while ids.len() < 3 {
+    time::timeout(Duration::from_secs(2), async {
+        let mut completed = 0;
+        while completed < 2 {
             let event = recv_json(&mut socket).await;
-            if event["type"] == "response.completed" {
-                ids.push(event["stream_id"].as_str().unwrap().to_owned());
-            } else {
-                assert_ne!(event["type"], "error");
-            }
+            assert_ne!(event["type"], "error", "{event}");
+            completed += usize::from(event["type"] == "response.completed");
         }
-        ids
     })
     .await
-    .unwrap();
-    assert_eq!(received, ["first", "second", "third"]);
+    .expect("buffered request was not delivered after the switch");
     assert_eq!(upgrades.load(Ordering::SeqCst), 1);
     let bodies = requests.lock().unwrap();
-    assert_eq!(bodies.len(), 3);
+    assert_eq!(bodies.len(), 2);
     assert_eq!(
         bodies
             .iter()
-            .map(|body| body["stream_id"].as_str().unwrap())
+            .map(|body| body["input"][0]["content"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        ["first", "second", "third"]
+        ["first", "second"]
     );
 }
 
@@ -1133,10 +970,14 @@ async fn blocked_upstream_write_allows_local_reply_and_preserves_request_order()
             )
             .await;
         }
-        send_json(&mut socket, json!({"model":"missing","stream_id":"local"})).await;
+        send_json(&mut socket, json!({"type":"response.create"})).await;
         let event = recv_json(&mut socket).await;
         assert_eq!(event["type"], "error");
-        assert_eq!(event["stream_id"], "local");
+        assert_eq!(event["status"], 400);
+        assert_eq!(
+            event["error"]["message"],
+            "WebSocket inference requires a model"
+        );
         release.notify_one();
         for byte in [1, 2] {
             let Message::Binary(frame) = frames.recv().await.unwrap() else {
@@ -1189,13 +1030,11 @@ async fn provider_switch_cancels_blocked_old_writes_and_preserves_later_requests
                 ws.on_upgrade(move |mut socket| async move {
                     while let Some(Ok(Message::Text(text))) = socket.recv().await {
                         let request: Value = serde_json::from_str(&text).unwrap();
-                        let stream_id = request["stream_id"].clone();
-                        requests.lock().unwrap().push(stream_id.clone());
+                        let content = request["input"][0]["content"].clone();
+                        requests.lock().unwrap().push(content.clone());
                         socket
                             .send(Message::Text(
-                                json!({"type":"response.completed","stream_id":stream_id})
-                                    .to_string()
-                                    .into(),
+                                json!({"type":"response.completed"}).to_string().into(),
                             ))
                             .await
                             .unwrap();
@@ -1229,7 +1068,7 @@ async fn provider_switch_cancels_blocked_old_writes_and_preserves_later_requests
         }
         send_json(
             &mut socket,
-            json!({"type":"response.create","model":"worker","stream_id":"first","input":[]}),
+            json!({"type":"response.create","model":"worker","input":[{"type":"message","role":"user","content":"first"}]}),
         )
         .await;
         time::timeout(Duration::from_secs(3), worker_started.notified())
@@ -1238,19 +1077,17 @@ async fn provider_switch_cancels_blocked_old_writes_and_preserves_later_requests
 
         send_json(
             &mut socket,
-            json!({"type":"response.create","model":"worker","stream_id":"second","input":[]}),
+            json!({"type":"response.create","model":"worker","input":[{"type":"message","role":"user","content":"second"}]}),
         )
         .await;
         release_worker.notify_one();
 
-        let mut completed = Vec::new();
-        while completed.len() < 2 {
+        let mut completed = 0;
+        while completed < 2 {
             let event = recv_json(&mut socket).await;
-            if event["type"] == "response.completed" {
-                completed.push(event["stream_id"].as_str().unwrap().to_owned());
-            }
+            assert_ne!(event["type"], "error", "{event}");
+            completed += usize::from(event["type"] == "response.completed");
         }
-        assert_eq!(completed, ["first", "second"]);
         assert_eq!(*requests.lock().unwrap(), [json!("first"), json!("second")]);
     })
     .await
@@ -1408,7 +1245,6 @@ async fn switched_auth_and_transient_upgrade_failures_preserve_error_then_close(
         assert_eq!(result[0]["error"], handshake_error(status)["error"]);
         assert_eq!(result[0]["status"], status.as_u16());
         assert!(f.b.requests.lock().unwrap().is_empty());
-        assert_eq!(result[0]["stream_id"], "lane");
         assert_closed(&mut socket).await;
     }
 }

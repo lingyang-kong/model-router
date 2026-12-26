@@ -53,7 +53,6 @@ pub(crate) async fn forward(
         provider.validate_credential_scope(origin)?;
         return Ok(StatusCode::UPGRADE_REQUIRED.into_response());
     }
-    let original_model = hint.map(str::to_owned);
     let mut downstream = hyper::upgrade::on(&mut request);
     let (mut parts, body) = request.into_parts();
     if mode == Mode::Adapted {
@@ -89,7 +88,6 @@ pub(crate) async fn forward(
         provider: Arc::clone(&provider),
         headers: parts.headers,
         uri: parts.uri,
-        original_model,
         origin: origin.cloned(),
     });
     tokio::spawn(async move {

@@ -60,7 +60,6 @@ pub const SERVICE_TIERS: &str = "service_tiers";
 pub const SLUG: &str = "slug";
 pub const STATUS: &str = "status";
 pub const STREAM: &str = "stream";
-pub const STREAM_ID: &str = "stream_id";
 pub const SUMMARY: &str = "summary";
 pub const SUPPORTED_REASONING_LEVELS: &str = "supported_reasoning_levels";
 pub const SUPPORTS_EXPERIMENTAL_CONTEXT: &str = "supports_experimental_context";

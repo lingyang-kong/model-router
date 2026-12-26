@@ -3,7 +3,6 @@ use std::sync::Arc;
 use axum::extract::Request;
 use axum::http::{Method, Request as HttpRequest};
 use axum::response::Response;
-use serde_json::Value;
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 
 use super::compaction::{self, RequestPlan};
@@ -94,14 +93,11 @@ pub(in crate::adapters) fn adapt_websocket_response(message: Message, encrypted:
     }
 }
 
-pub(super) fn websocket_request(
+pub(super) async fn websocket_request(
     text: Utf8Bytes,
     context: &WebSocketContext,
     model: Option<&str>,
-    stream_id: Option<Value>,
 ) -> WebSocketAction {
-    use futures_util::FutureExt;
-
     let provider = &context.provider;
     let capabilities = provider.capabilities_for(model);
     let prompts = context
@@ -117,11 +113,11 @@ pub(super) fn websocket_request(
         &prompts,
     ) {
         Ok(prepared) => prepared,
-        Err(error) => return websocket::failure(error, stream_id),
+        Err(error) => return websocket::failure(error).await,
     };
     let summary = match prepared {
         RequestPlan::Replay(message) => {
-            return websocket::previous_response_not_found(message, stream_id);
+            return websocket::previous_response_not_found(message);
         }
         RequestPlan::Forward(rewritten) => {
             return WebSocketAction::Forward(match rewritten {
@@ -140,30 +136,23 @@ pub(super) fn websocket_request(
     *request.headers_mut() = context.headers.clone();
     request.headers_mut().remove(header::CODEX_RESPONSES_LITE);
     let (parts, _) = request.into_parts();
-    let state = Arc::clone(&context.state);
-    let provider = Arc::clone(provider);
+    let events = match compaction_transport::summarize(
+        Arc::clone(&context.state),
+        Arc::clone(provider),
+        Some(Arc::clone(provider)),
+        parts,
+        summary,
+    )
+    .await
+    {
+        Ok(response) => event::compaction_sequence(&response),
+        Err(response) => vec![compaction_transport::failure_event(*response).await],
+    };
     WebSocketAction::Respond(
-        async move {
-            let events = match compaction_transport::summarize(
-                state,
-                Arc::clone(&provider),
-                Some(provider),
-                parts,
-                summary,
-            )
-            .await
-            {
-                Ok(response) => event::compaction_sequence(&response, stream_id.as_ref()),
-                Err(response) => {
-                    vec![compaction_transport::failure_event(*response, stream_id.as_ref()).await]
-                }
-            };
-            events
-                .into_iter()
-                .map(|event| Message::Text(event.to_string().into()))
-                .collect()
-        }
-        .boxed(),
+        events
+            .into_iter()
+            .map(|event| Message::Text(event.to_string().into()))
+            .collect(),
     )
 }
 

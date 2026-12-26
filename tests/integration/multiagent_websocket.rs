@@ -286,25 +286,6 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
             .unwrap(),
         tungstenite::Message::Pong(vec![7, 8].into())
     );
-    // A frame without a model falls back to the handshake hint.
-    let no_frame_model = json!({"type":"response.create","input":[{"type":"agent_message","author":"worker","content":[{"type":"input_text","text":"fallback"}]}]});
-    socket
-        .send(tungstenite::Message::Text(
-            no_frame_model.to_string().into(),
-        ))
-        .await
-        .unwrap();
-    for _ in 0..3 {
-        time::timeout(Duration::from_secs(2), socket.next())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-    }
-    assert_eq!(
-        capture.messages.lock().unwrap()[1]["input"][0]["type"],
-        "message"
-    );
     let mut encrypted_request = original.clone();
     encrypted_request["model"] = json!("encrypted/model");
     socket
@@ -323,7 +304,7 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
             .into_data();
         encrypted_events.push(serde_json::from_slice::<Value>(&bytes).unwrap());
     }
-    let encrypted_wire = capture.messages.lock().unwrap()[2].clone();
+    let encrypted_wire = capture.messages.lock().unwrap()[1].clone();
     assert_eq!(encrypted_wire["input"][3]["type"], "agent_message");
     assert_eq!(
         encrypted_wire["tools"][0]["tools"][0]["parameters"]["properties"]["message"]["encrypted"],
@@ -382,7 +363,7 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
             .unwrap()
             .unwrap();
     }
-    assert_eq!(capture.messages.lock().unwrap().len(), 4);
+    assert_eq!(capture.messages.lock().unwrap().len(), 3);
     socket
         .send(tungstenite::Message::Close(Some(
             tungstenite::protocol::CloseFrame {

@@ -98,7 +98,7 @@ Requests use the newest cached prompt and prefix at or below the client version.
 
 ## WebSocket routing
 
-Codex can [reuse a connection](https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs) across model changes. Routing only at upgrade could send a local turn to a hosted provider. The router resolves each `response.create` and reuses the upstream socket for the same provider. An omitted model falls back to the original handshake hint or the provider selected by authentication.
+Codex can [reuse a connection](https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs) across model changes. Routing only at upgrade could send a local turn to a hosted provider. The handshake hint selects the initial provider. Each `response.create` requires a `model`. The router resolves it for each turn and reuses the upstream socket when the provider stays the same.
 
 - A provider switch with `previous_response_id` returns `previous_response_not_found`. Omit the ID on retry. Switching cancels unfinished upstream inference and queued writes.
 - Overrides to models with `reasoning_effort_updates = false` require full retries because continuations can omit effort changes.

@@ -135,7 +135,11 @@ async fn concurrent_credentials_select_provider_without_catalog_ownership() {
             ("shared-native", expected, Some(format!("Bearer {key}"))),
         ] {
             socket
-                .send(Message::Text(json!({"model":model}).to_string().into()))
+                .send(Message::Text(
+                    json!({"type":"response.create","model":model})
+                        .to_string()
+                        .into(),
+                ))
                 .await
                 .unwrap();
             let response: Value =
