@@ -7,6 +7,11 @@ use crate::config::Provider;
 use crate::protocol::{field, value};
 
 const GPT_IDENTITY_PREFIX: &str = "GPT-";
+const IDENTITY_OPENINGS: [&str; 3] = [
+    "You are ",
+    "You are Codex, an agent based on ",
+    "You are Codex, a coding agent based on ",
+];
 const TOOL_MODE: &str = "tool_mode";
 const INSTRUCTIONS_TEMPLATE_PATH: &str = "/model_messages/instructions_template";
 
@@ -229,7 +234,12 @@ pub(in crate::adapters) fn rewrite_inherited_instructions(
 }
 
 fn rewrite_identity(template: &str, model: &Value) -> Option<String> {
-    let start = template.find(GPT_IDENTITY_PREFIX)?;
+    let opening = IDENTITY_OPENINGS.iter().find(|opening| {
+        template
+            .strip_prefix(**opening)
+            .is_some_and(|text| text.starts_with(GPT_IDENTITY_PREFIX))
+    })?;
+    let start = opening.len();
     let token = template[start..].split(char::is_whitespace).next()?;
     let name = token.trim_end_matches(|ch: char| {
         ch.is_ascii_punctuation() || matches!(ch, '’' | '”' | '»' | '…' | '—' | '–')
@@ -333,14 +343,11 @@ mod tests {
     }
 
     #[test]
-    fn identity_rewrite_does_not_depend_on_opening_wording() {
-        let original = "Custom identity: GPT-6.1. Later GPT-6 stays literal.";
-        let mut row = json!({"display_name":"local","base_instructions":original});
+    fn ordinary_prose_mentioning_a_model_is_left_verbatim() {
+        let text = "You are Codex. Compare GPT-4.";
+        let mut row = json!({"display_name":"local","base_instructions":text});
         rewrite_inherited_instructions(&mut row, None);
-        assert_eq!(
-            row["base_instructions"],
-            "Custom identity: local, not GPT. Later GPT-6 stays literal."
-        );
+        assert_eq!(row["base_instructions"], text);
     }
 
     #[test]

@@ -39,7 +39,7 @@ To disable both built-in search modes, set [`web_search = "disabled"`](https://l
 
 ## Model metadata
 
-For [catalog inheritance](../README.md#metadata-and-inheritance), choose a Codex donor with suitable instructions and reasoning levels. The router replaces the first inherited `GPT-…` identity in each instruction template with the local name or ID. Explicit local identities take precedence.
+For [catalog inheritance](../README.md#metadata-and-inheritance), choose a Codex donor with suitable instructions and reasoning levels. The router substitutes the local name or ID in recognized opening lines such as `You are Codex, an agent based on GPT-…`. Explicit local identities take precedence.
 
 Set `tool_mode` to `direct`, `code_mode` or `code_mode_only`. Precedence is per-model setting, native Codex row, provider default, then donor. The router adapts GPT's `functions.exec` batching instructions wherever direct tools are possible.
 

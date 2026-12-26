@@ -109,10 +109,13 @@ pub(crate) fn overlay(target: &mut Value, fields: Cow<'_, Map<String, Value>>) {
 fn resolve_metadata(provider: &Provider, model: &Value, format: CatalogFormat) -> Result<Value> {
     let id = format.model_id(model)?;
     let mut resolved = Value::Object(format.settings(&provider.defaults.metadata));
-    overlay(
-        &mut resolved,
-        Cow::Owned(format.settings(model.as_object().expect("model ID requires an object"))),
-    );
+    let native = model.as_object().expect("model ID requires an object");
+    overlay(&mut resolved, Cow::Borrowed(native));
+    if !native.contains_key(field::DISPLAY_NAME)
+        && let Some(name) = native.get(field::NAME).filter(|name| name.is_string())
+    {
+        resolved[field::DISPLAY_NAME] = name.clone();
+    }
     if let Some(overrides) = provider.models.get(id) {
         overlay(
             &mut resolved,
@@ -305,6 +308,9 @@ impl RouterState {
 
         let mut models = Vec::with_capacity(staged.len());
         for (&id, &(source, metadata)) in &staged {
+            if self.config.model_overrides.hides(id) {
+                continue;
+            }
             let provider = source.provider;
             let reference = provider
                 .models
@@ -331,9 +337,6 @@ impl RouterState {
                     Some(donor)
                 }
             };
-            if self.config.model_overrides.hides(id) {
-                continue;
-            }
             let Some(mut row) = output.project(
                 metadata,
                 source.name,

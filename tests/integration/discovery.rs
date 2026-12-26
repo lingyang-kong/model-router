@@ -453,7 +453,7 @@ async fn template_source(State(source): State<TemplateSource>, request: Request)
 }
 
 #[tokio::test]
-async fn explicit_inheritance_tracks_remote_donor_updates_and_missing_donor_rolls_back() {
+async fn missing_donor_skips_hidden_and_rolls_back_visible() {
     let client = common::http_client();
     let donor = Arc::new(Mutex::new(json!({
         "slug":"gpt-6-luna", "display_name":"GPT-6 Luna",
@@ -464,6 +464,7 @@ async fn explicit_inheritance_tracks_remote_donor_updates_and_missing_donor_roll
     let source = TemplateSource {
         models: Arc::new(Mutex::new(vec![
             json!({"id":"vendor/model","display_name":"Vendor Model"}),
+            json!({"id":"hidden/model","display_name":"Hidden Model"}),
         ])),
         donor: donor.clone(),
     };
@@ -477,8 +478,9 @@ async fn explicit_inheritance_tracks_remote_donor_updates_and_missing_donor_roll
         "anchor":{"base_url":server.url,"auth":"none","catalog":{"path":"/models","format":"codex"}},
         "remote":{"base_url":server.url,"auth":"none","catalog":{"path":"/openai/models","format":"openai"},
             "models":{"vendor/model":{"extends":{"provider":"anchor","model":"gpt-6-luna"}},
-                "broken/model":{"extends":{"provider":"anchor","model":"missing-template"}}}}
-    },"routes":[
+                "broken/model":{"extends":{"provider":"anchor","model":"missing-template"}},
+                "hidden/model":{"extends":{"provider":"anchor","model":"missing-template"}}}}
+    },"model_overrides":{"hidden/model":""},"routes":[
         {"method":"GET","path":"/models","action":"catalog"},
         {"action":"model"}
     ]})).await;
@@ -490,9 +492,9 @@ async fn explicit_inheritance_tracks_remote_donor_updates_and_missing_donor_roll
     };
 
     let catalog: Value = list().send().await.unwrap().json().await.unwrap();
-    let inherited = catalog["models"]
-        .as_array()
-        .unwrap()
+    let models = catalog["models"].as_array().unwrap();
+    assert!(!models.iter().any(|model| model["slug"] == "hidden/model"));
+    let inherited = models
         .iter()
         .find(|model| model["slug"] == "vendor/model")
         .unwrap();
@@ -559,7 +561,7 @@ async fn file_backed_catalog_origin_uses_startup_metadata_without_reading_file_o
     let catalog: Value = response.json().await.unwrap();
     assert_eq!(
         catalog["data"],
-        json!([{"id":"file-origin","display_name":"Cached model"}])
+        json!([{"id":"file-origin","name":"Cached model","display_name":"Cached model"}])
     );
     assert_eq!(catalog["object"], "list");
     assert_eq!(catalog.as_object().unwrap().len(), 2);
@@ -875,7 +877,7 @@ async fn native_codex_metadata_values_pass_through_unchanged() {
     let client = common::http_client();
     let native_model = |context_window: Value, max_context_window: Value| {
         json!({
-            "slug":"native-model","display_name":"Native model",
+            "slug":"native-model","name":"Native name","display_name":"Native model",
             "model_messages":{"instructions_template":"You are Codex, an agent based on GPT-6.1."},
             "supported_reasoning_levels":[{"effort":"high","description":"High effort"}],
             "shell_type":"shell_command","visibility":"list","supported_in_api":true,
@@ -916,6 +918,7 @@ async fn native_codex_metadata_values_pass_through_unchanged() {
         );
         let catalog: Value = response.json().await.unwrap();
         assert_eq!(catalog["models"][0]["display_name"], "Native model");
+        assert_eq!(catalog["models"][0]["name"], "Native name");
         assert!(
             catalog["models"][0]
                 .get("default_reasoning_level")
