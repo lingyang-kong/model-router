@@ -6,7 +6,7 @@ use std::{
 };
 
 use super::{
-    RequestPlan, error_code, event,
+    RequestPlan, Templates, error_code, event,
     tools::{Object, array, encode, text},
 };
 use crate::error::{Error, Result};
@@ -14,9 +14,6 @@ use crate::protocol::{field, item_type, pointer, role, value};
 
 const MARKER: &str = "model-router:compaction:v1:";
 const SYNTHETIC_RESPONSE_PREFIX: &str = "resp_model_router_";
-const NATIVE_PROMPT: &str = include_str!(concat!(env!("CODEX_PROMPTS_DIR"), "/compact_prompt.txt"));
-const NATIVE_SUMMARY_PREFIX: &str =
-    include_str!(concat!(env!("CODEX_PROMPTS_DIR"), "/summary_prefix.txt"));
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Copy, Clone, PartialEq)]
@@ -48,6 +45,7 @@ pub(super) struct SummaryRequest {
     reasoning: Option<Box<RawValue>>,
     max_output_tokens: Option<Box<RawValue>>,
     history: Vec<HistoryItem>,
+    prompt: Box<RawValue>,
     pub(super) stream: bool,
 }
 
@@ -79,8 +77,7 @@ fn user_message(text: &str) -> Result<Box<RawValue>> {
 impl SummaryRequest {
     pub(super) fn body(&self) -> Result<Vec<u8>> {
         let mut input: Vec<&RawValue> = self.history.iter().map(|item| item.raw.as_ref()).collect();
-        let prompt = user_message(NATIVE_PROMPT)?;
-        input.push(&prompt);
+        input.push(&self.prompt);
         let body = SummaryBody {
             model: self.model.as_deref(),
             instructions: self.instructions.as_deref(),
@@ -266,6 +263,7 @@ pub(super) fn prepare(
     bytes: &[u8],
     mode: Mode,
     effective_model: Option<&str>,
+    prompts: &Templates,
 ) -> Result<RequestPlan> {
     let has_compaction = may_contain(bytes, item_type::COMPACTION.as_bytes());
     if !has_compaction && !may_contain(bytes, field::PREVIOUS_RESPONSE_ID.as_bytes()) {
@@ -314,7 +312,7 @@ pub(super) fn prepare(
     for (raw, meta) in items {
         if let Some(summary) = meta.checkpoint {
             history.push(HistoryItem {
-                raw: user_message(&format!("{NATIVE_SUMMARY_PREFIX}\n{summary}"))?,
+                raw: user_message(&format!("{}\n{summary}", prompts.summary_prefix))?,
                 meta: ItemMeta {
                     role: Some(role::USER.into()),
                     ..Default::default()
@@ -365,6 +363,7 @@ pub(super) fn prepare(
         reasoning: owned(field::REASONING),
         max_output_tokens: owned(field::MAX_OUTPUT_TOKENS),
         history,
+        prompt: user_message(&prompts.prompt)?,
         stream: fields
             .get(field::STREAM)
             .is_some_and(|raw| raw.get() == "true"),
@@ -440,6 +439,7 @@ pub(super) fn events(response: &Value, stream_id: Option<&Value>) -> Vec<Value> 
 
 #[cfg(test)]
 mod tests {
+    use super::super::prompts::FALLBACK;
     use super::*;
 
     const TRIGGER: &str = r#"{"type":"compaction_trigger"}"#;
@@ -456,15 +456,19 @@ mod tests {
         }).to_string().into_bytes()
     }
 
+    fn plan(bytes: &[u8], mode: Mode) -> Result<RequestPlan> {
+        prepare(bytes, mode, None, &FALLBACK)
+    }
+
     fn forward(bytes: &[u8], mode: Mode) -> Option<Vec<u8>> {
-        match prepare(bytes, mode, None).unwrap() {
+        match plan(bytes, mode).unwrap() {
             RequestPlan::Forward(rewritten) => rewritten,
             _ => panic!("expected forward plan"),
         }
     }
 
     fn summary_plan(bytes: &[u8]) -> SummaryRequest {
-        match prepare(bytes, Mode::Text, None).unwrap() {
+        match plan(bytes, Mode::Text).unwrap() {
             RequestPlan::Summary(summary) => summary,
             _ => panic!("expected summary plan"),
         }
@@ -481,7 +485,7 @@ mod tests {
 
         let misplaced = request(&format!(r#"{TRIGGER},{{"type":"message","role":"user"}}"#));
         assert_eq!(forward(&misplaced, Mode::Native), None);
-        assert!(prepare(&misplaced, Mode::Text, None).is_err());
+        assert!(plan(&misplaced, Mode::Text).is_err());
 
         let escaped = request(r#"{"type":"compaction\u005ftrigger"}"#);
         assert_eq!(forward(&escaped, Mode::Native), None);
@@ -541,7 +545,10 @@ mod tests {
         let resumed = rewritten["input"][0]["content"][0]["text"]
             .as_str()
             .unwrap();
-        assert!(resumed.starts_with("Another language model started to solve this problem"));
+        assert_eq!(
+            resumed,
+            format!("{}\nremember the work", FALLBACK.summary_prefix)
+        );
         assert_eq!(rewritten["input"][2]["type"], "compaction_trigger");
     }
 
@@ -550,7 +557,7 @@ mod tests {
         let opaque = request(&format!(
             r#"{{"type":"compaction","encrypted_content":"ciphertext"}},{TRIGGER}"#
         ));
-        assert!(prepare(&opaque, Mode::Text, None).is_err());
+        assert!(plan(&opaque, Mode::Text).is_err());
     }
 
     #[test]
@@ -584,7 +591,7 @@ mod tests {
             let bytes =
                 serde_json::json!({"input":[input[0], input[index], input[5], {"type":"compaction_trigger"}]})
                     .to_string();
-            assert!(prepare(bytes.as_bytes(), Mode::Text, None).is_err());
+            assert!(plan(bytes.as_bytes(), Mode::Text).is_err());
         }
     }
 
@@ -600,12 +607,12 @@ mod tests {
         let body: Value = serde_json::from_slice(&summary_plan(&bytes).body().unwrap()).unwrap();
         assert_eq!(body["input"].as_array().unwrap().len(), 2);
         assert_eq!(body["input"][0]["role"], "user");
-        assert_eq!(body["input"][1]["content"][0]["text"], NATIVE_PROMPT);
+        assert_eq!(body["input"][1]["content"][0]["text"], FALLBACK.prompt);
 
         let reasoning = request(&format!(
             r#"{{"type":"reasoning","encrypted_content":"opaque"}},{TRIGGER}"#
         ));
-        assert!(prepare(&reasoning, Mode::Text, None).is_err());
+        assert!(plan(&reasoning, Mode::Text).is_err());
 
         let readable = request(&format!(
             r#"{{"type":"reasoning","encrypted_content":"provider-owned","summary":[{{"type":"summary_text","text":"The result is 45"}}]}},{TRIGGER}"#
@@ -629,12 +636,12 @@ mod tests {
     fn escaped_compaction_fields_and_explicit_overflow_diagnostics_are_recognized() {
         let bytes = br#"{"model":"test","input":[{"type":"comp\u0061ction_trigger"}]}"#;
         assert!(matches!(
-            prepare(bytes, Mode::Text, None),
+            plan(bytes, Mode::Text),
             Ok(RequestPlan::Summary(_))
         ));
         let replay = br#"{"previous_response_\u0069d":"resp_model_router_1","input":[]}"#;
         assert!(matches!(
-            prepare(replay, Mode::Native, None),
+            plan(replay, Mode::Native),
             Ok(RequestPlan::Replay(_))
         ));
         for message in [
@@ -656,17 +663,14 @@ mod tests {
         let synthetic = br#"{"previous_response_id":"resp_model_router_12"}"#;
         let upstream = br#"{"previous_response_id":"upstream-id"}"#;
         for mode in [Mode::Native, Mode::Text] {
-            assert!(matches!(
-                prepare(synthetic, mode, None),
-                Ok(RequestPlan::Replay(_))
-            ));
+            assert!(matches!(plan(synthetic, mode), Ok(RequestPlan::Replay(_))));
             assert_eq!(forward(upstream, mode), None);
         }
 
         let trigger =
             br#"{"previous_response_id":"upstream-id","input":[{"type":"compaction_trigger"}]}"#;
         assert!(matches!(
-            prepare(trigger, Mode::Text, None),
+            plan(trigger, Mode::Text),
             Ok(RequestPlan::Replay(_))
         ));
         assert_eq!(forward(trigger, Mode::Native), None);
@@ -679,7 +683,7 @@ mod tests {
             r#"{{"previous_response_id":"upstream","input":[{{"type":"message","content":{deep}}},{TRIGGER}]}}"#
         );
         assert!(matches!(
-            prepare(input.as_bytes(), Mode::Text, None),
+            plan(input.as_bytes(), Mode::Text),
             Ok(RequestPlan::Replay(_))
         ));
     }

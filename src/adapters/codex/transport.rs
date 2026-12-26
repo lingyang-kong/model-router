@@ -1,10 +1,6 @@
 use std::sync::Arc;
 
-use axum::{
-    body::Body,
-    http::{Method, request::Parts},
-    response::Response,
-};
+use axum::{extract::Request, http::Method, response::Response};
 use futures_util::FutureExt;
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
@@ -19,17 +15,18 @@ use crate::{
 };
 
 use super::{
-    RequestPlan, compaction, compaction_transport, history, lite, multiagent, replay, response,
-    tools, websocket,
+    RequestPlan, Templates, compaction, compaction_transport, history, lite, multiagent, replay,
+    response, tools, websocket,
 };
 use crate::adapters::websocket::{WebSocketAction, WebSocketContext};
 
 pub(crate) async fn forward(
     state: &Arc<RouterState>,
-    mut parts: Parts,
-    body: Body,
+    request: Request,
     origin: Option<&Arc<Provider>>,
+    prompts: &Templates,
 ) -> Result<Response> {
+    let (mut parts, body) = request.into_parts();
     let buffered = BufferedRequest::collect(body, &parts.headers).await?;
     let (model, overridden) = buffered.resolve_model(&state.config.model_overrides)?;
     let model = model.as_deref();
@@ -39,7 +36,14 @@ pub(crate) async fn forward(
     provider.validate_credential_scope(origin)?;
     let capabilities = provider.capabilities_for(model);
     let lite_request = lite::http_enabled(&parts.headers);
-    let plan = prepare_request(&provider, decoded, model, capabilities, lite_request)?;
+    let plan = prepare_request(
+        &provider,
+        decoded,
+        model,
+        capabilities,
+        lite_request,
+        prompts,
+    )?;
     let rewritten = match plan {
         RequestPlan::Replay(message) => return Err(Error::bad_request(message)),
         RequestPlan::Forward(rewritten) => rewritten,
@@ -99,7 +103,18 @@ pub(super) fn websocket_request(
 ) -> WebSocketAction {
     let provider = &context.provider;
     let capabilities = provider.capabilities_for(model);
-    let prepared = match prepare_request(provider, text.as_bytes(), model, capabilities, false) {
+    let prompts = context
+        .state
+        .prompts
+        .for_request(&context.headers, &context.uri);
+    let prepared = match prepare_request(
+        provider,
+        text.as_bytes(),
+        model,
+        capabilities,
+        false,
+        &prompts,
+    ) {
         Ok(prepared) => prepared,
         Err(error) => return websocket::failure(error, stream_id),
     };
@@ -157,6 +172,7 @@ fn prepare_request(
     model: Option<&str>,
     capabilities: &Capabilities,
     lite_request: bool,
+    prompts: &Templates,
 ) -> Result<RequestPlan> {
     if capabilities.responses_lite == Some(false) && lite::needs_full_history(bytes, lite_request)?
     {
@@ -177,7 +193,7 @@ fn prepare_request(
     } else {
         compaction::Mode::Native
     };
-    let plan = compaction::prepare(bytes, mode, model)?;
+    let plan = compaction::prepare(bytes, mode, model, prompts)?;
     let RequestPlan::Forward(rewritten) = plan else {
         return Ok(plan);
     };

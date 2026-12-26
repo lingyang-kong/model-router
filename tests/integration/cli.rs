@@ -1,3 +1,4 @@
+use std::io::BufRead;
 use std::process::{Command, Stdio};
 
 fn command() -> Command {
@@ -32,6 +33,50 @@ fn check_config(mut command: Command) -> serde_json::Value {
     );
     assert!(output.stderr.is_empty());
     serde_json::from_slice(&output.stdout).unwrap()
+}
+
+pub(crate) struct Process(std::process::Child);
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+pub(crate) async fn start_router(
+    config: &serde_json::Value,
+    cache: &std::path::Path,
+) -> (Process, String) {
+    let mut process = Process(
+        inline_config(&toml::to_string(config).unwrap())
+            .env("MODEL_ROUTER_PORT", "0")
+            .env("XDG_CACHE_HOME", cache)
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let stderr = process.0.stderr.take().unwrap();
+    let line = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        tokio::task::spawn_blocking(move || {
+            let mut line = String::new();
+            std::io::BufReader::new(stderr)
+                .read_line(&mut line)
+                .unwrap();
+            line
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let address = line
+        .trim()
+        .strip_prefix("Model router listening on ")
+        .unwrap()
+        .to_owned();
+    (process, address)
 }
 
 #[test]
@@ -245,24 +290,12 @@ fn inline_configuration_requires_toml() {
 #[cfg(unix)]
 #[tokio::test]
 async fn sigterm_stops_accepting_and_drains_an_inflight_request() {
-    use std::{
-        io::{BufRead, BufReader},
-        sync::Arc,
-        time::Duration,
-    };
+    use std::{sync::Arc, time::Duration};
     use tokio::{
         net::TcpStream,
         sync::Notify,
         time::{sleep, timeout},
     };
-
-    struct Process(std::process::Child);
-    impl Drop for Process {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
 
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
@@ -284,31 +317,8 @@ async fn sigterm_stops_accepting_and_drains_an_inflight_request() {
         "providers":{"api":{"base_url":backend.url,"auth":"none"}},
         "routes":[{"action":"forward","provider":"api"}]
     });
-    let mut process = Process(
-        inline_config(&toml::to_string(&config).unwrap())
-            .env("MODEL_ROUTER_PORT", "0")
-            .stdout(Stdio::null())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap(),
-    );
-    let stderr = process.0.stderr.take().unwrap();
-    let line = timeout(
-        Duration::from_secs(5),
-        tokio::task::spawn_blocking(move || {
-            let mut line = String::new();
-            BufReader::new(stderr).read_line(&mut line).unwrap();
-            line
-        }),
-    )
-    .await
-    .unwrap()
-    .unwrap();
-    let address = line
-        .trim()
-        .strip_prefix("Model router listening on ")
-        .unwrap()
-        .to_owned();
+    let cache = tempfile::tempdir().unwrap();
+    let (mut process, address) = start_router(&config, cache.path()).await;
     let port = url::Url::parse(&address).unwrap().port().unwrap();
     let pending = tokio::spawn(async move {
         crate::common::http_client()

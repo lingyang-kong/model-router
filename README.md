@@ -6,7 +6,7 @@ See [Codex setup and limitations](docs/codex.md) or [Claude Code setup](docs/cla
 
 ## Run
 
-Use Rust with edition 2024 support. A clean build needs `curl` and network access to fetch Codex compaction prompts and their license, even with Cargo's `--offline` flag. When Codex changes its prompts, review the [revision pinned in build.rs](build.rs).
+Use Rust with edition 2024 support. The router [fetches and caches Codex compaction templates](docs/codex.md#compaction) at runtime.
 
 Adapt [router-config.toml](examples/router-config.toml) for your providers. The example combines ChatGPT, OpenAI API keys, SGLang and Flare.
 

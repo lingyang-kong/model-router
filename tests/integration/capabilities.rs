@@ -170,7 +170,7 @@ async fn codex_filters_unsupported_search_in_fork_history() {
     });
     let mut filtered = body.clone();
     filtered["tools"] = local_tools;
-    let mut filtered_declaration = mixed_declaration.clone();
+    let mut filtered_declaration = mixed_declaration;
     filtered_declaration["tools"] = json!([filtered["tools"][0]]);
     filtered["input"] = json!([
         filtered_declaration,
@@ -183,35 +183,25 @@ async fn codex_filters_unsupported_search_in_fork_history() {
     let client = http_client();
     let post = async |body: &Value, codex| forwarded_http(&client, &gateway, body, codex).await;
     assert_eq!(post(&body, true).await, filtered);
+    assert_eq!(post(&body, false).await, body);
+
+    let mut request = body.clone();
     for model in ["search", "unknown"] {
-        let mut request = body.clone();
         request["model"] = json!(model);
         assert_eq!(post(&request, true).await, request);
     }
-    assert_eq!(post(&body, false).await, body);
-
-    let mut web_only = body.clone();
-    web_only["model"] = json!("web-only");
-    let web_only = post(&web_only, true).await;
-    assert_eq!(web_only["tool_choice"], body["tool_choice"]);
-    assert_eq!(web_only["tools"][0], hosted_search);
-    assert_eq!(
-        web_only["input"][0]["tools"],
-        json!([hosted_search, filtered["tools"][0]])
-    );
-    assert_eq!(web_only["input"][2], web_call);
-
-    let mut tool_only = body.clone();
-    tool_only["model"] = json!("tool-only");
-    let tool_only = post(&tool_only, true).await;
-    assert_eq!(tool_only["tool_choice"], body["tool_choice"]);
-    assert_eq!(tool_only["tools"][0], discovery);
-    assert_eq!(
-        tool_only["input"][0]["tools"],
-        json!([discovery, filtered["tools"][0]])
-    );
-    assert_eq!(tool_only["input"][3], search_call);
-    assert_eq!(tool_only["input"][4], search_output);
+    for (model, tool, start, calls) in [
+        ("web-only", hosted_search, 2, &[web_call][..]),
+        ("tool-only", discovery, 3, &[search_call, search_output]),
+    ] {
+        request["model"] = json!(model);
+        let result = post(&request, true).await;
+        assert_eq!(result["tool_choice"], body["tool_choice"]);
+        assert_eq!(result["tools"][0], tool);
+        let input = result["input"].as_array().unwrap();
+        assert_eq!(input[0]["tools"], json!([tool, filtered["tools"][0]]));
+        assert_eq!(&input[start..start + calls.len()], calls);
+    }
 
     assert_ws_request(&gateway, "search", "worker", body, filtered).await;
 }
@@ -225,11 +215,12 @@ async fn codex_adapts_unsupported_replayed_items() {
             "models":{"limited":{"capabilities":{"standalone_tool_output":false,"tool_call_namespace":false,"image_generation":false}},"native":{}}}},
         "routes":[{"path":"/responses","action":"model"}]
     })).await;
+    let tools = json!([{"type":"image_generation"},{"type":"function","name":"inspect","parameters":{"type":"object"}}]);
     let body = json!({
         "model":"limited",
-        "tools":[{"type":"image_generation"},{"type":"function","name":"inspect","parameters":{"type":"object"}}],
+        "tools":tools,
         "input":[
-            {"type":"additional_tools","tools":[{"type":"image_generation"},{"type":"function","name":"inspect","parameters":{"type":"object"}}]},
+            {"type":"additional_tools","tools":tools},
             {"type":"image_generation_call","id":"ig_1","status":"completed","result":"data"},
             {"type":"function_call_output","name":"automation","output":"scheduled result"},
             {"type":"function_call","name":"inspect","namespace":"scope","call_id":"fc1","arguments":"{}"},
@@ -246,10 +237,10 @@ async fn codex_adapts_unsupported_replayed_items() {
         native
     );
     let adapted = forwarded_http(&client, &gateway, &body, true).await;
-    assert_eq!(adapted["tools"], body["tools"]);
+    assert_eq!(adapted["tools"], tools);
     let input = adapted["input"].as_array().unwrap();
     assert_eq!(input.len(), 6);
-    assert_eq!(input[0]["tools"], body["input"][0]["tools"]);
+    assert_eq!(input[0]["tools"], tools);
     assert_eq!(input[1]["type"], "message");
     assert_eq!(input[1]["role"], "tool");
     let content = input[1]["content"].to_string();

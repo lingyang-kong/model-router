@@ -23,6 +23,7 @@ use crate::{
 pub(crate) struct RouterState {
     pub config: Config,
     pub catalog: RwLock<CatalogState>,
+    pub prompts: Arc<codex::PromptCache>,
     client: reqwest::Client,
     loopback_client: reqwest::Client,
 }
@@ -72,10 +73,12 @@ impl RouterState {
 
 pub fn router(mut config: Config) -> anyhow::Result<Router> {
     let catalog = CatalogState::load(&mut config)?;
+    let client = build_http_client(false)?;
     let state = RouterState {
         config,
         catalog: RwLock::new(catalog),
-        client: build_http_client(false)?,
+        prompts: codex::PromptCache::new(client.clone()),
+        client,
         loopback_client: build_http_client(true)?,
     };
     Ok(Router::new()
@@ -122,18 +125,24 @@ async fn handle_request(
             "Forward routes require a provider in the route or selected client profile",
         ));
     }
-    if header_has_token(request.headers(), header::UPGRADE, token::WEBSOCKET) {
+    let upgrade = header_has_token(request.headers(), header::UPGRADE, token::WEBSOCKET);
+    if client == ClientKind::Codex {
+        let prompts = state.prompts.for_request(request.headers(), request.uri());
+        if !upgrade && matches!(action, RouteAction::Model { .. }) {
+            return codex::forward(&state, request, origin, &prompts).await;
+        }
+    }
+    if upgrade {
         return websocket::forward(&state, request, action, origin, client).await;
     }
-    forward_http(&state, request, action, origin, client, format).await
+    forward_http(&state, request, action, origin, format).await
 }
 
 async fn forward_http(
-    state: &Arc<RouterState>,
+    state: &RouterState,
     request: Request,
     action: &RouteAction,
     origin: Option<&Arc<Provider>>,
-    client: ClientKind,
     format: CatalogFormat,
 ) -> Result<Response> {
     let (mut parts, body) = request.into_parts();
@@ -159,9 +168,6 @@ async fn forward_http(
                 stream_body(body)
             };
             (Arc::clone(provider), body)
-        }
-        RouteAction::Model { .. } if client == ClientKind::Codex => {
-            return codex::forward(state, parts, body, origin).await;
         }
         RouteAction::Model { .. } => {
             let buffered = BufferedRequest::collect(body, &parts.headers).await?;

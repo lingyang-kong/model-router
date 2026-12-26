@@ -221,20 +221,11 @@ impl Fixture {
     }
 }
 
-async fn fixture(mode: Mode, compatibility: Compatibility) -> Fixture {
-    fixture_with_provider(
-        mode,
-        compatibility,
-        json!({"http_headers":{"x-provider-secret":"local-secret"}}),
-    )
-    .await
-}
-
-async fn fixture_with_provider(
+async fn upstream_fixture(
     mode: Mode,
     compatibility: Compatibility,
     mut provider: Value,
-) -> Fixture {
+) -> (Server, Upstream, Value) {
     let upstream = Upstream {
         seen: Arc::new(Mutex::new(Vec::new())),
         calls: Arc::new(AtomicUsize::new(0)),
@@ -267,18 +258,36 @@ async fn fixture_with_provider(
     if provider.get("auth").is_none() {
         provider["auth"] = json!("none");
     }
-    let server = serve_router(json!({
+    let config = json!({
         "clients": {"codex": {"provider": "api"}, "openai": {"provider": "api"}},
         "providers": {"api": provider},
         "routes": [{"action": "model"}]
-    }))
-    .await;
+    });
+    (backend, upstream, config)
+}
+
+async fn fixture_with_provider(
+    mode: Mode,
+    compatibility: Compatibility,
+    provider: Value,
+) -> Fixture {
+    let (backend, upstream, config) = upstream_fixture(mode, compatibility, provider).await;
+    let server = serve_router(config).await;
     Fixture {
         server,
         _backend: backend,
         upstream,
         client: http_client(),
     }
+}
+
+async fn fixture(mode: Mode, compatibility: Compatibility) -> Fixture {
+    fixture_with_provider(
+        mode,
+        compatibility,
+        json!({"http_headers":{"x-provider-secret":"local-secret"}}),
+    )
+    .await
 }
 
 fn request(input: Value, stream: bool) -> Value {
@@ -357,9 +366,78 @@ async fn text_trigger_summarizes_on_same_provider_and_streams_one_checkpoint_eve
         input.last().unwrap()["content"][0]["text"]
             .as_str()
             .unwrap()
-            .contains("CONTEXT CHECKPOINT COMPACTION")
+            .starts_with("Summarize the preceding history")
     );
     assert!(!String::from_utf8_lossy(&summary_capture.body).contains("compaction_trigger"));
+}
+
+#[tokio::test]
+async fn cached_templates_follow_http_and_websocket_versions() {
+    use tungstenite::client::IntoClientRequest;
+
+    let cache = tempfile::tempdir().unwrap();
+    let path = cache.path().join("model-router/codex-prompts.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(
+        path,
+        json!({
+            "versions": {"0.179.0": 0, "0.180.0": 1},
+            "templates": [
+                {"prompt": "prompt 179", "summary_prefix": "prefix 179"},
+                {"prompt": "prompt 180", "summary_prefix": "prefix 180"}
+            ]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (_backend, upstream, config) =
+        upstream_fixture(Mode::Ok, Compatibility::Custom, json!({})).await;
+    let (_process, address) = crate::cli::start_router(&config, cache.path()).await;
+    let body = request(
+        json!([
+            {"type":"compaction", "encrypted_content":"model-router:compaction:v1:remembered"},
+            trigger()
+        ]),
+        false,
+    );
+    let url = format!("{address}/responses");
+    let response = http_client()
+        .post(&url)
+        .header("originator", "codex_cli_rs")
+        .header("version", "0.179.0")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let mut handshake = url.replace("http:", "ws:").into_client_request().unwrap();
+    let headers = handshake.headers_mut();
+    headers.insert("originator", "codex_cli_rs".parse().unwrap());
+    headers.insert("version", "0.180.0".parse().unwrap());
+    let (mut socket, _) = connect_async(handshake).await.unwrap();
+    socket
+        .send(tungstenite::Message::Text(body.to_string().into()))
+        .await
+        .unwrap();
+    let message = timeout(Duration::from_secs(2), socket.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let event: Value = serde_json::from_slice(&message.into_data()).unwrap();
+    assert_eq!(event["type"], "response.created", "{event}");
+
+    let seen = captured_bodies(&upstream.seen.lock().unwrap());
+    assert_eq!(seen.len(), 2);
+    for (body, version) in seen.iter().zip([179, 180]) {
+        let input = &body["input"];
+        assert_eq!(
+            input[0]["content"][0]["text"],
+            format!("prefix {version}\nremembered")
+        );
+        assert_eq!(input[1]["content"][0]["text"], format!("prompt {version}"));
+    }
 }
 
 #[tokio::test]

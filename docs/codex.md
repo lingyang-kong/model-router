@@ -67,7 +67,7 @@ Filtering covers `tools`, `additional_tools` and replayed items, including durin
 | `web_search = false` | Removes hosted search declarations and `web_search_call`. |
 | `tool_search = false` | Removes tool discovery declarations, `tool_search_call` and `tool_search_output`. |
 | `image_generation = false` | Drops replayed `image_generation_call` items. |
-| `reasoning_effort_updates = false` | Copies the latest valid `configuration_update` effort to `reasoning.effort` and removes the updates. |
+| `reasoning_effort_updates = false` | Drops `configuration_update` items, keeping the latest valid effort in `reasoning.effort`. |
 | `standalone_tool_output = false` | Converts readable function outputs lacking a call ID to `role: "tool"` messages. Requires tool-role support. Encrypted outputs pass through. |
 | `tool_call_namespace = false` | Strips namespaces from function and custom tool calls and outputs. Leave unset on Flare to distinguish same-named tools. |
 
@@ -92,10 +92,14 @@ Native compaction is the default. With `compaction_trigger = false` on a provide
 
 Synthetic compaction rejects unknown checkpoints and encrypted reasoning without readable content or a summary.
 
+The router uses the [`version` header](https://github.com/openai/codex/blob/main/codex-rs/model-provider-info/src/lib.rs) or the catalog's [`client_version` query parameter](https://github.com/openai/codex/blob/main/codex-rs/codex-api/src/endpoint/models.rs). It fetches missing [templates](https://github.com/openai/codex/tree/main/codex-rs/prompts/templates/compact) in the background from `raw.githubusercontent.com`, sending only the version. Failed downloads retry on demand after five minutes.
+
+Requests use the newest cached prompt and prefix at or below the client version. If the version is unknown or no such pair exists, the router uses generic text. Identical pairs share one entry in `$XDG_CACHE_HOME/model-router/codex-prompts.json` (default `~/.cache/model-router/codex-prompts.json`). If unwritable, the cache stays in memory.
+
 ## WebSocket routing
 
 Codex can [reuse a connection](https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs) across model changes. Routing only at upgrade could send a local turn to a hosted provider. The router resolves each `response.create` and reuses the upstream socket for the same provider. An omitted model falls back to the original handshake hint or the provider selected by authentication.
 
 - A provider switch with `previous_response_id` returns `previous_response_not_found`. Omit the ID on retry. Switching cancels unfinished upstream inference and queued writes.
-- Overrides targeting `reasoning_effort_updates = false` also require a full retry for every `previous_response_id` because continuations can omit earlier effort changes.
+- Overrides to models with `reasoning_effort_updates = false` require full retries because continuations can omit effort changes.
 - Only a fresh upgrade can return HTTP 426, [Codex's HTTP fallback signal](https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs). For HTTP-only destinations the router closes a reused socket and returns 426 on reconnect.

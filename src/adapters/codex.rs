@@ -12,12 +12,15 @@ mod compaction_transport;
 mod history;
 mod lite;
 mod multiagent;
+mod prompts;
 mod replay;
 mod response;
 mod tools;
 mod transport;
 mod websocket;
 
+pub(crate) use prompts::PromptCache;
+use prompts::Templates;
 pub(super) use transport::adapt_websocket_response;
 pub(crate) use transport::forward;
 pub(super) use websocket::route as websocket_request;
