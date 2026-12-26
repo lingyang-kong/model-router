@@ -1,15 +1,14 @@
-use std::{borrow::Cow, collections::BTreeMap};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::lite;
-use crate::{
-    body,
-    capabilities::Capabilities,
-    error::{Error, Result},
-    protocol::{field, item_type, value},
-};
+use crate::body;
+use crate::capabilities::Capabilities;
+use crate::error::{Error, Result};
+use crate::protocol::{field, item_type, value};
 
 pub(super) type Object<'json> = BTreeMap<String, &'json RawValue>;
 

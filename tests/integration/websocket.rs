@@ -1,21 +1,21 @@
 use std::time::Duration;
 
-use axum::{
-    Router,
-    extract::{FromRequestParts, Request, WebSocketUpgrade, ws::Message},
-    http::StatusCode,
-    response::Response,
-};
+use axum::Router;
+use axum::extract::ws::Message;
+use axum::extract::{FromRequestParts, Request, WebSocketUpgrade};
+use axum::http::StatusCode;
+use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
-use model_router::router;
 use serde_json::{Value, json};
-use tokio::{io::AsyncReadExt, net::TcpListener, sync::oneshot, time::timeout};
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{self, client::IntoClientRequest},
-};
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpListener;
+use tokio::sync::oneshot;
+use tokio::time;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{self};
 
-use crate::common::*;
+use crate::common;
+use crate::common::Fixture;
 
 #[tokio::test]
 async fn websocket_upgrade_accepts_token_lists_and_repeated_headers() {
@@ -48,8 +48,8 @@ async fn websocket_upgrade_accepts_token_lists_and_repeated_headers() {
                     .unwrap();
             })
     }
-    let backend = serve(Router::new().fallback(accept)).await;
-    let gateway = forward_to(&backend.url).await;
+    let backend = common::serve(Router::new().fallback(accept)).await;
+    let gateway = common::forward_to(&backend.url).await;
     for values in [
         vec!["websocket"],
         vec!["h2c, WebSocket"],
@@ -68,7 +68,7 @@ async fn websocket_upgrade_accepts_token_lists_and_repeated_headers() {
         let mut response = Vec::new();
         while !response.ends_with(b"\r\n\r\n") {
             response.push(
-                timeout(Duration::from_secs(2), raw.read_u8())
+                time::timeout(Duration::from_secs(2), raw.read_u8())
                     .await
                     .unwrap()
                     .unwrap(),
@@ -105,7 +105,7 @@ async fn catalog_refresh_does_not_change_a_websocket_destination() {
         assert!(rows.iter().any(|row| row["slug"] == expected), "{catalog}");
     };
     refresh("gpt-test").await;
-    let (mut socket, _) = connect_async(ws_request(
+    let (mut socket, _) = tokio_tungstenite::connect_async(common::ws_request(
         fixture.routed.url.replace("http:", "ws:") + "/responses",
         "service-a",
     ))
@@ -133,7 +133,7 @@ async fn catalog_refresh_does_not_change_a_websocket_destination() {
         ))
         .await
         .unwrap();
-    let response = timeout(Duration::from_secs(2), socket.next())
+    let response = time::timeout(Duration::from_secs(2), socket.next())
         .await
         .unwrap()
         .unwrap()
@@ -147,7 +147,7 @@ async fn catalog_refresh_does_not_change_a_websocket_destination() {
 #[tokio::test]
 async fn model_websockets_select_a_provider_from_handshake_hints() {
     let fixture = Fixture::new().await;
-    let gateway = serve_router_in(json!({
+    let gateway = common::serve_router_in(json!({
         "clients": {"openai": {"format": "codex"}},
         "providers": {
             "live": {
@@ -175,13 +175,15 @@ async fn model_websockets_select_a_provider_from_handshake_hints() {
         (Some("model=unknown"), 404),
         (Some("model="), 400),
     ] {
-        let mut request = codex_ws_request(&gateway, None);
+        let mut request = common::codex_ws_request(&gateway, None);
         if let Some(hint) = hint {
             request
                 .headers_mut()
                 .insert("x-codex-routing-hint", hint.parse().unwrap());
         }
-        let tungstenite::Error::Http(response) = connect_async(request).await.unwrap_err() else {
+        let tungstenite::Error::Http(response) =
+            tokio_tungstenite::connect_async(request).await.unwrap_err()
+        else {
             panic!("Expected HTTP rejection before upgrade");
         };
         assert_eq!(response.status().as_u16(), expected_status);
@@ -190,32 +192,38 @@ async fn model_websockets_select_a_provider_from_handshake_hints() {
     request
         .headers_mut()
         .insert("x-codex-routing-hint", "model=gpt-test".parse().unwrap());
-    let tungstenite::Error::Http(response) = connect_async(request).await.unwrap_err() else {
+    let tungstenite::Error::Http(response) =
+        tokio_tungstenite::connect_async(request).await.unwrap_err()
+    else {
         panic!("Expected unsupported client rejection");
     };
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     for hint in ["model=gpt-test", "model=publisher/model;model=gpt-test"] {
-        let mut request = codex_ws_request(&gateway, Some("publisher/model"));
+        let mut request = common::codex_ws_request(&gateway, Some("publisher/model"));
         request
             .headers_mut()
             .append("x-codex-routing-hint", hint.parse().unwrap());
-        let tungstenite::Error::Http(response) = connect_async(request).await.unwrap_err() else {
+        let tungstenite::Error::Http(response) =
+            tokio_tungstenite::connect_async(request).await.unwrap_err()
+        else {
             panic!("Expected conflicting model hints");
         };
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
-    let mut codex_request = codex_ws_request(&gateway, None);
+    let mut codex_request = common::codex_ws_request(&gateway, None);
     codex_request.headers_mut().insert(
         "x-codex-routing-hint",
         "model=publisher/model;tier=priority".parse().unwrap(),
     );
-    let (mut codex_socket, _) = connect_async(codex_request).await.unwrap();
+    let (mut codex_socket, _) = tokio_tungstenite::connect_async(codex_request)
+        .await
+        .unwrap();
     let codex_body = "{ \"model\" : \"publisher/model\", \"input\" : \"codex\" }";
     codex_socket
         .send(tungstenite::Message::Text(codex_body.into()))
         .await
         .unwrap();
-    let reply = timeout(Duration::from_secs(2), codex_socket.next())
+    let reply = time::timeout(Duration::from_secs(2), codex_socket.next())
         .await
         .unwrap()
         .unwrap()
@@ -231,7 +239,7 @@ async fn model_websockets_select_a_provider_from_handshake_hints() {
 async fn websocket_destination_is_selected_by_handshake_metadata() {
     let fixture = Fixture::new().await;
     for provider in ["service-a", "service-b"] {
-        let mut request = ws_request(
+        let mut request = common::ws_request(
             fixture.routed.url.replace("http:", "ws:") + "/v1/responses",
             provider,
         );
@@ -241,7 +249,7 @@ async fn websocket_destination_is_selected_by_handshake_metadata() {
         request
             .headers_mut()
             .insert("cookie", "client-cookie".parse().unwrap());
-        let (mut socket, _) = connect_async(request).await.unwrap();
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
         for (model, binary) in [("gpt-test", false), ("publisher/model", true)] {
             let bytes = format!("{{ \"model\":\"{model}\" }}");
             socket
@@ -252,7 +260,7 @@ async fn websocket_destination_is_selected_by_handshake_metadata() {
                 })
                 .await
                 .unwrap();
-            let reply = timeout(Duration::from_secs(2), socket.next())
+            let reply = time::timeout(Duration::from_secs(2), socket.next())
                 .await
                 .unwrap()
                 .unwrap()
@@ -274,7 +282,7 @@ async fn websocket_destination_is_selected_by_handshake_metadata() {
 async fn rejects_duplicate_manual_ownership_and_unknown_websocket_providers() {
     let fixture = Fixture::new().await;
     let url = fixture.routed.url.replace("http:", "ws:") + "/responses";
-    let error = connect_async(ws_request(url, "unknown-provider"))
+    let error = tokio_tungstenite::connect_async(common::ws_request(url, "unknown-provider"))
         .await
         .err()
         .unwrap();
@@ -282,7 +290,7 @@ async fn rejects_duplicate_manual_ownership_and_unknown_websocket_providers() {
         panic!("expected HTTP rejection");
     };
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    let config = parse_config(
+    let config = common::parse_config(
         &json!({
             "providers": {
                 "first": {"base_url": fixture.live_server.url, "auth": "none",
@@ -295,17 +303,17 @@ async fn rejects_duplicate_manual_ownership_and_unknown_websocket_providers() {
         fixture.root.path(),
     )
     .unwrap();
-    let error = router(config).expect_err("conflicting manual owners were accepted");
+    let error = model_router::router(config).expect_err("conflicting manual owners were accepted");
     assert!(error.to_string().contains("multiple providers"));
 }
 
 #[tokio::test]
 async fn websocket_preserves_handshake_status_and_retry_headers() {
     let fixture = Fixture::new().await;
-    let client = raw_client();
+    let client = common::raw_client();
     for status in [401, 429] {
         let url = fixture.routed.url.replace("http:", "ws:") + "/responses";
-        let mut request = ws_request(url, "service-a");
+        let mut request = common::ws_request(url, "service-a");
         request
             .headers_mut()
             .insert("x-reject-status", status.to_string().parse().unwrap());
@@ -348,20 +356,20 @@ async fn client_disconnect_cancels_a_pending_upstream_handshake() {
         accepted_tx.send(()).unwrap();
         socket.read_u8().await.is_err()
     });
-    let gateway = forward_to(&format!("http://localhost:{port}")).await;
+    let gateway = common::forward_to(&format!("http://localhost:{port}")).await;
     use tokio::io::AsyncWriteExt;
     let gateway_url: url::Url = gateway.url.parse().unwrap();
     let mut socket = tokio::net::TcpStream::connect(("localhost", gateway_url.port().unwrap()))
         .await
         .unwrap();
     socket.write_all(b"GET /responses HTTP/1.1\r\nHost: localhost\r\nConnection: upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n").await.unwrap();
-    timeout(Duration::from_secs(2), accepted_rx)
+    time::timeout(Duration::from_secs(2), accepted_rx)
         .await
         .unwrap()
         .unwrap();
     drop(socket);
     assert!(
-        timeout(Duration::from_secs(2), task)
+        time::timeout(Duration::from_secs(2), task)
             .await
             .unwrap()
             .unwrap()
@@ -389,8 +397,8 @@ async fn profile_forward_websockets_use_client_provider_without_model_hints() {
             }
         })
     }
-    let backend = serve(Router::new().fallback(upgrade)).await;
-    let gateway = serve_router(json!({
+    let backend = common::serve(Router::new().fallback(upgrade)).await;
+    let gateway = common::serve_router(json!({
         "clients": {"codex": {"provider": "codex"}, "openai": {"provider": "openai"}},
         "providers": {
             "codex": {"base_url": format!("{}/codex", backend.url), "auth": "none"},
@@ -408,7 +416,7 @@ async fn profile_forward_websockets_use_client_provider_without_model_hints() {
         request
             .headers_mut()
             .insert("originator", originator.parse().unwrap());
-        let (mut socket, _) = connect_async(request).await.unwrap();
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
         assert_eq!(
             socket.next().await.unwrap().unwrap().into_text().unwrap(),
             expected
@@ -419,7 +427,7 @@ async fn profile_forward_websockets_use_client_provider_without_model_hints() {
         ] {
             socket.send(frame.clone()).await.unwrap();
             assert_eq!(
-                timeout(Duration::from_secs(2), socket.next())
+                time::timeout(Duration::from_secs(2), socket.next())
                     .await
                     .unwrap()
                     .unwrap()
@@ -433,7 +441,9 @@ async fn profile_forward_websockets_use_client_provider_without_model_hints() {
     request
         .headers_mut()
         .insert("anthropic-version", "2023-06-01".parse().unwrap());
-    let tungstenite::Error::Http(response) = connect_async(request).await.unwrap_err() else {
+    let tungstenite::Error::Http(response) =
+        tokio_tungstenite::connect_async(request).await.unwrap_err()
+    else {
         panic!("Expected missing provider rejection");
     };
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -460,9 +470,9 @@ async fn forwarding_rule_relays_non_json_websocket_frames() {
             }
         })
     }
-    let backend = serve(Router::new().fallback(upgrade)).await;
+    let backend = common::serve(Router::new().fallback(upgrade)).await;
     let root = tempfile::tempdir().unwrap();
-    let gateway = serve_router_in(
+    let gateway = common::serve_router_in(
         json!({
             "providers": {"frames": {
                 "base_url": backend.url, "auth": "none",
@@ -473,16 +483,17 @@ async fn forwarding_rule_relays_non_json_websocket_frames() {
         root.path(),
     )
     .await;
-    let (mut socket, _) = connect_async(gateway.url.replace("http:", "ws:") + "/custom/ws")
-        .await
-        .unwrap();
+    let (mut socket, _) =
+        tokio_tungstenite::connect_async(gateway.url.replace("http:", "ws:") + "/custom/ws")
+            .await
+            .unwrap();
     for frame in [
         tungstenite::Message::Text("raw protocol frame".into()),
         tungstenite::Message::Binary(vec![0u8, 255, 9].into()),
     ] {
         socket.send(frame.clone()).await.unwrap();
         assert_eq!(
-            timeout(Duration::from_secs(2), socket.next())
+            time::timeout(Duration::from_secs(2), socket.next())
                 .await
                 .unwrap()
                 .unwrap()
@@ -520,8 +531,8 @@ async fn websocket_relays_server_first_messages_and_upstream_subprotocol() {
             .insert("x-upstream-handshake-key", key);
         response
     }
-    let upstream = serve(Router::new().fallback(greet)).await;
-    let gateway = forward_to(&upstream.url).await;
+    let upstream = common::serve(Router::new().fallback(greet)).await;
+    let gateway = common::forward_to(&upstream.url).await;
     let mut request = gateway
         .url
         .replace("http:", "ws:")
@@ -531,14 +542,14 @@ async fn websocket_relays_server_first_messages_and_upstream_subprotocol() {
         .headers_mut()
         .insert("sec-websocket-protocol", "provider-stream".parse().unwrap());
     let key = request.headers()["sec-websocket-key"].clone();
-    let (mut socket, response) = connect_async(request).await.unwrap();
+    let (mut socket, response) = tokio_tungstenite::connect_async(request).await.unwrap();
     assert_eq!(
         response.headers()["sec-websocket-protocol"],
         "provider-stream"
     );
     assert_eq!(response.headers()["x-upstream-handshake-key"], key);
     assert_eq!(
-        timeout(Duration::from_secs(2), socket.next())
+        time::timeout(Duration::from_secs(2), socket.next())
             .await
             .unwrap()
             .unwrap()

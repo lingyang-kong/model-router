@@ -1,19 +1,17 @@
-use std::{collections::VecDeque, io, pin::Pin};
+use std::collections::VecDeque;
+use std::io;
+use std::pin::Pin;
 
-use axum::{
-    body::{Body, Bytes},
-    http::{HeaderMap, StatusCode},
-    response::Response,
-};
+use axum::body::{Body, Bytes};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
 use futures_util::{Stream, StreamExt};
 use tokio_util::io::ReaderStream;
 
 use super::multiagent;
-use crate::{
-    compression,
-    error::{Error, Result},
-    protocol::header,
-};
+use crate::compression;
+use crate::error::{Error, Result};
+use crate::protocol::header;
 
 pub(super) const SSE_DATA_PREFIX: &[u8] = b"data: ";
 const SSE_DATA_FIELD: &str = "data:";

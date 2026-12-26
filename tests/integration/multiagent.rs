@@ -1,27 +1,25 @@
 use std::sync::{Arc, Mutex};
 
-use axum::{
-    Router,
-    body::to_bytes,
-    extract::{Request, State},
-    http::{HeaderMap, StatusCode},
-    response::Response,
-};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::{Router, body};
 use serde_json::{Value, json};
 
-use crate::common::*;
+use crate::common;
+use crate::common::{Mock, Server};
 
 #[tokio::test]
 async fn omitted_model_uses_provider_capability() {
     let api = Mock::new("api", "unused");
     let upstream = api.serve().await;
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "clients":{"codex":{"provider":"api"}},
         "providers":{"api":{"base_url":upstream.url,"auth":"none","capabilities":{"agent_message":false}}},
         "routes":[{"action":"model"}]
     }))
     .await;
-    let response = http_client()
+    let response = common::http_client()
         .post(format!("{}/responses", gateway.url))
         .header("originator", "codex_cli_rs")
         .json(&json!({"input":[{"type":"agent_message","author":"/root",
@@ -52,9 +50,9 @@ struct Upstream {
 async fn capture(State(upstream): State<Upstream>, request: Request) -> Response {
     let (parts, body) = request.into_parts();
     assert_eq!(parts.headers["x-upstream-key"], upstream.key);
-    let bytes = to_bytes(body, usize::MAX).await.unwrap();
+    let bytes = body::to_bytes(body, usize::MAX).await.unwrap();
     if bytes.is_empty() {
-        return json_response(
+        return common::json_response(
             StatusCode::OK,
             json!({
                 "provider": upstream.key, "method": parts.method.as_str(), "path": parts.uri.path()
@@ -70,14 +68,14 @@ async fn capture(State(upstream): State<Upstream>, request: Request) -> Response
         headers: parts.headers,
     });
     let mut response = if parent {
-        json_response(
+        common::json_response(
             StatusCode::ACCEPTED,
             json!({"object":"response","output":[{"type":"function_call","namespace":"collaboration_compat","name":"spawn_agent","call_id":"call-1","arguments":"{}"}]}),
             true,
         )
         .await
     } else {
-        json_response(
+        common::json_response(
             StatusCode::OK,
             json!({"object":"response","output":[]}),
             false,
@@ -95,7 +93,7 @@ async fn spawn_upstream(key: &'static str) -> (Upstream, Server) {
         key,
         requests: Arc::new(Mutex::new(Vec::new())),
     };
-    let server = serve(Router::new().fallback(capture).with_state(upstream.clone())).await;
+    let server = common::serve(Router::new().fallback(capture).with_state(upstream.clone())).await;
     (upstream, server)
 }
 
@@ -145,7 +143,7 @@ async fn harness() -> Harness {
     };
     let mut worker_config = provider(&worker_server, &worker, "worker.json");
     worker_config["capabilities"] = json!({"agent_message": false});
-    let gateway = serve_router_in(
+    let gateway = common::serve_router_in(
         json!({
             "clients":{"codex":{"provider":"parent"},"openai":{"provider":"parent","format":"codex"}},
             "providers":{
@@ -164,7 +162,7 @@ async fn harness() -> Harness {
         parent,
         worker,
         unknown,
-        client: raw_client(),
+        client: common::raw_client(),
         _servers: [parent_server, worker_server, unknown_server],
     }
 }
@@ -207,7 +205,7 @@ async fn parent_request_is_rewritten_and_response_restored() {
         .header("content-encoding", "gzip")
         .header("digest", "sha-256=stale")
         .body(
-            gzip(
+            common::gzip(
                 initial
                     .to_string()
                     .replace("collaboration", r"collab\u006fration")

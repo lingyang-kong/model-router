@@ -1,23 +1,20 @@
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
-};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::{
-    Json, Router,
-    body::{Body, to_bytes},
-    extract::{FromRequestParts, Request, State},
-    http::HeaderMap,
-    http::StatusCode,
-    response::{IntoResponse, Response},
-};
+use axum::body::{self, Body};
+use axum::extract::{FromRequestParts, Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::{sync::Notify, time::timeout};
-use tokio_tungstenite::{connect_async, tungstenite};
+use tokio::sync::Notify;
+use tokio::time;
+use tokio_tungstenite::tungstenite;
 
-use crate::common::{Server, codex_ws_request, gzip, http_client, raw_client, serve, serve_router};
+use crate::common;
+use crate::common::Server;
 
 #[derive(Clone)]
 struct Captured {
@@ -99,7 +96,7 @@ async fn endpoint(State(state): State<Upstream>, request: Request) -> Response {
     let path = parts.uri.path().to_owned();
     let headers = parts.headers;
     let has_idempotency_key = headers.contains_key("idempotency-key");
-    let bytes = to_bytes(body, usize::MAX).await.unwrap().to_vec();
+    let bytes = body::to_bytes(body, usize::MAX).await.unwrap().to_vec();
     state.seen.lock().unwrap().push(Captured {
         body: bytes.clone(),
         path,
@@ -144,7 +141,7 @@ async fn endpoint(State(state): State<Upstream>, request: Request) -> Response {
                     .into_response();
             }
             Mode::GzipError(status) => {
-                let compressed = gzip(br#"{"error":{"message":"unavailable"}}"#).await;
+                let compressed = common::gzip(br#"{"error":{"message":"unavailable"}}"#).await;
                 return Response::builder()
                     .status(status)
                     .header("content-type", "application/json")
@@ -217,7 +214,7 @@ impl Fixture {
     }
 
     fn ws(&self, model: Option<&str>) -> tungstenite::handshake::client::Request {
-        codex_ws_request(&self.server, model)
+        common::codex_ws_request(&self.server, model)
     }
 }
 
@@ -235,7 +232,7 @@ async fn upstream_fixture(
         compatibility,
         close_websocket: Arc::new(Notify::new()),
     };
-    let backend = serve(
+    let backend = common::serve(
         Router::new()
             .fallback(endpoint)
             .with_state(upstream.clone()),
@@ -272,12 +269,12 @@ async fn fixture_with_provider(
     provider: Value,
 ) -> Fixture {
     let (backend, upstream, config) = upstream_fixture(mode, compatibility, provider).await;
-    let server = serve_router(config).await;
+    let server = common::serve_router(config).await;
     Fixture {
         server,
         _backend: backend,
         upstream,
-        client: http_client(),
+        client: common::http_client(),
     }
 }
 
@@ -401,7 +398,7 @@ async fn cached_templates_follow_http_and_websocket_versions() {
         false,
     );
     let url = format!("{address}/responses");
-    let response = http_client()
+    let response = common::http_client()
         .post(&url)
         .header("originator", "codex_cli_rs")
         .header("version", "0.179.0")
@@ -415,12 +412,12 @@ async fn cached_templates_follow_http_and_websocket_versions() {
     let headers = handshake.headers_mut();
     headers.insert("originator", "codex_cli_rs".parse().unwrap());
     headers.insert("version", "0.180.0".parse().unwrap());
-    let (mut socket, _) = connect_async(handshake).await.unwrap();
+    let (mut socket, _) = tokio_tungstenite::connect_async(handshake).await.unwrap();
     socket
         .send(tungstenite::Message::Text(body.to_string().into()))
         .await
         .unwrap();
-    let message = timeout(Duration::from_secs(2), socket.next())
+    let message = time::timeout(Duration::from_secs(2), socket.next())
         .await
         .unwrap()
         .unwrap()
@@ -444,7 +441,7 @@ async fn cached_templates_follow_http_and_websocket_versions() {
 async fn compressed_summary_errors_are_decoded_and_keep_retry_advice() {
     for status in [StatusCode::BAD_REQUEST, StatusCode::SERVICE_UNAVAILABLE] {
         let f = fixture(Mode::GzipError(status), Compatibility::Custom).await;
-        let response = raw_client()
+        let response = common::raw_client()
             .post(format!("{}/responses", f.server.url))
             .header("originator", "codex_cli_rs")
             .json(&request(
@@ -595,12 +592,12 @@ async fn filters_incompatible_replay_for_http_websocket_and_synthetic_compaction
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
-    let (mut socket, _) = connect_async(f.ws(None)).await.unwrap();
+    let (mut socket, _) = tokio_tungstenite::connect_async(f.ws(None)).await.unwrap();
     socket
         .send(tungstenite::Message::Text(body.to_string().into()))
         .await
         .unwrap();
-    timeout(Duration::from_secs(2), socket.next())
+    time::timeout(Duration::from_secs(2), socket.next())
         .await
         .unwrap()
         .unwrap()
@@ -688,7 +685,12 @@ async fn native_compaction_composes_multiagent_adaptation_over_http_and_websocke
     for websocket in [false, true] {
         let f = fixture(Mode::Ok, Compatibility::NativeTextAgent).await;
         let mut socket = if websocket {
-            Some(connect_async(f.ws(Some("gpt-test"))).await.unwrap().0)
+            Some(
+                tokio_tungstenite::connect_async(f.ws(Some("gpt-test")))
+                    .await
+                    .unwrap()
+                    .0,
+            )
         } else {
             None
         };
@@ -707,7 +709,7 @@ async fn native_compaction_composes_multiagent_adaptation_over_http_and_websocke
                     .await
                     .unwrap();
                 for expected in ["response.created", "response.completed"] {
-                    let reply = timeout(Duration::from_secs(2), socket.next())
+                    let reply = time::timeout(Duration::from_secs(2), socket.next())
                         .await
                         .unwrap()
                         .unwrap()
@@ -876,16 +878,16 @@ async fn dropping_sse_cancels_pending_summary_request() {
             .send()
             .await
     });
-    timeout(Duration::from_secs(2), f.upstream.entered.notified())
+    time::timeout(Duration::from_secs(2), f.upstream.entered.notified())
         .await
         .unwrap();
     let response = task.await.unwrap().unwrap();
     let mut stream = response.bytes_stream();
-    let _ = timeout(Duration::from_secs(2), stream.next())
+    let _ = time::timeout(Duration::from_secs(2), stream.next())
         .await
         .unwrap();
     drop(stream);
-    timeout(Duration::from_secs(2), async {
+    time::timeout(Duration::from_secs(2), async {
         while !f.upstream.cancelled.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -902,10 +904,13 @@ async fn websocket_summary_uses_handshake_model_unless_body_overrides_it() {
         handshake
             .headers_mut()
             .insert("idempotency-key", "websocket-operation".parse().unwrap());
-        let (mut socket, _) = timeout(Duration::from_secs(2), connect_async(handshake))
-            .await
-            .unwrap()
-            .unwrap();
+        let (mut socket, _) = time::timeout(
+            Duration::from_secs(2),
+            tokio_tungstenite::connect_async(handshake),
+        )
+        .await
+        .unwrap()
+        .unwrap();
         let mut body =
             json!({"input":[{"type":"message","role":"user","content":"history"},trigger()]});
         if let Some(model) = body_model {
@@ -916,7 +921,7 @@ async fn websocket_summary_uses_handshake_model_unless_body_overrides_it() {
             .await
             .unwrap();
         loop {
-            let message = timeout(Duration::from_secs(2), socket.next())
+            let message = time::timeout(Duration::from_secs(2), socket.next())
                 .await
                 .unwrap()
                 .unwrap()
@@ -935,7 +940,7 @@ async fn websocket_summary_uses_handshake_model_unless_body_overrides_it() {
             assert_eq!(body["model"], body_model.unwrap_or("handshake-model"));
             assert!(!capture.headers.contains_key("idempotency-key"));
         }
-        timeout(Duration::from_secs(2), socket.close(None))
+        time::timeout(Duration::from_secs(2), socket.close(None))
             .await
             .unwrap()
             .unwrap();
@@ -949,7 +954,7 @@ async fn websocket_trigger_uses_http_summary_and_native_messages_still_forward()
     handshake
         .headers_mut()
         .insert("authorization", "Bearer client".parse().unwrap());
-    let (mut socket, _) = connect_async(handshake).await.unwrap();
+    let (mut socket, _) = tokio_tungstenite::connect_async(handshake).await.unwrap();
     socket.send(tungstenite::Message::Text(json!({"model":"gpt-test","stream_id":"s-1","input":[{"type":"message","role":"user","content":"history"},trigger()]}).to_string().into())).await.unwrap();
     let event: Value =
         serde_json::from_slice(&socket.next().await.unwrap().unwrap().into_data()).unwrap();
@@ -1004,14 +1009,16 @@ async fn websocket_trigger_uses_http_summary_and_native_messages_still_forward()
 async fn closing_either_websocket_hop_cancels_pending_http_summary() {
     for upstream in [false, true] {
         let f = fixture(Mode::Delay, Compatibility::Custom).await;
-        let (mut socket, _) = connect_async(f.ws(Some("gpt-test"))).await.unwrap();
+        let (mut socket, _) = tokio_tungstenite::connect_async(f.ws(Some("gpt-test")))
+            .await
+            .unwrap();
         socket.send(tungstenite::Message::Text(json!({"model":"gpt-test","stream_id":"cancel-1","input":[{"type":"message","role":"user","content":"history"},trigger()]}).to_string().into())).await.unwrap();
-        timeout(Duration::from_secs(2), f.upstream.entered.notified())
+        time::timeout(Duration::from_secs(2), f.upstream.entered.notified())
             .await
             .unwrap();
         if upstream {
             f.upstream.close_websocket.notify_one();
-            let close = timeout(Duration::from_secs(2), socket.next())
+            let close = time::timeout(Duration::from_secs(2), socket.next())
                 .await
                 .expect("upstream closure was hidden by pending compaction")
                 .unwrap()
@@ -1020,7 +1027,7 @@ async fn closing_either_websocket_hop_cancels_pending_http_summary() {
         } else {
             socket.close(None).await.unwrap();
         }
-        timeout(Duration::from_secs(2), async {
+        time::timeout(Duration::from_secs(2), async {
             while !f.upstream.cancelled.load(Ordering::SeqCst) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -1055,7 +1062,7 @@ async fn lite_follows_the_resolved_model_over_http_and_a_reused_websocket() {
         handshake
             .headers_mut()
             .insert(HEADER, "true".parse().unwrap());
-        let (mut socket, _) = connect_async(handshake).await.unwrap();
+        let (mut socket, _) = tokio_tungstenite::connect_async(handshake).await.unwrap();
         for (model, lite) in [("default", provider_lite), ("exception", !provider_lite)] {
             let mut body = json!({"model":model,"input":[],"reasoning":{"context":"all_turns"}});
             let response = f
@@ -1073,7 +1080,7 @@ async fn lite_follows_the_resolved_model_over_http_and_a_reused_websocket() {
                 .await
                 .unwrap();
             for _ in 0..2 {
-                timeout(Duration::from_secs(2), socket.next())
+                time::timeout(Duration::from_secs(2), socket.next())
                     .await
                     .unwrap()
                     .unwrap()
@@ -1128,7 +1135,7 @@ async fn lite_tool_declarations_are_promoted_for_classic_responses() {
         "x-openai-internal-codex-responses-lite",
         "true".parse().unwrap(),
     );
-    let (mut socket, _) = connect_async(handshake).await.unwrap();
+    let (mut socket, _) = tokio_tungstenite::connect_async(handshake).await.unwrap();
 
     for declared_tools in [
         None,
@@ -1178,12 +1185,12 @@ async fn lite_tool_declarations_are_promoted_for_classic_responses() {
             .send(tungstenite::Message::Text(body.to_string().into()))
             .await
             .unwrap();
-        timeout(Duration::from_secs(2), socket.next())
+        time::timeout(Duration::from_secs(2), socket.next())
             .await
             .unwrap()
             .unwrap()
             .unwrap();
-        timeout(Duration::from_secs(2), socket.next())
+        time::timeout(Duration::from_secs(2), socket.next())
             .await
             .unwrap()
             .unwrap()
@@ -1215,7 +1222,7 @@ async fn lite_tool_declarations_are_promoted_for_classic_responses() {
         .await
         .unwrap();
     let error: Value = serde_json::from_slice(
-        &timeout(Duration::from_secs(2), socket.next())
+        &time::timeout(Duration::from_secs(2), socket.next())
             .await
             .unwrap()
             .unwrap()

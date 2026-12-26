@@ -4,11 +4,9 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use super::codex::metadata;
-use crate::{
-    capabilities::Capabilities,
-    error::{Error, Result},
-    protocol::{field, value},
-};
+use crate::capabilities::Capabilities;
+use crate::error::{Error, Result};
+use crate::protocol::{field, value};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

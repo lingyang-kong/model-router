@@ -1,17 +1,18 @@
+use std::collections::BTreeMap;
 use std::time::Duration;
 
-use axum::{
-    Json, Router,
-    body::to_bytes,
-    extract::{FromRequestParts, Request, WebSocketUpgrade, ws::Message},
-    response::{IntoResponse, Response},
-};
+use axum::extract::ws::Message;
+use axum::extract::{FromRequestParts, Request, WebSocketUpgrade};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router, body};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::time::timeout;
-use tokio_tungstenite::{connect_async, tungstenite};
+use tokio::time;
+use tokio_tungstenite::tungstenite;
 
-use crate::common::*;
+use crate::common;
+use crate::common::Server;
 
 async fn capture(name: &'static str, request: Request) -> Response {
     let (mut parts, body) = request.into_parts();
@@ -39,8 +40,8 @@ async fn capture(name: &'static str, request: Request) -> Response {
         .headers
         .iter()
         .filter_map(|(k, v)| v.to_str().ok().map(|v| (k.to_string(), v.to_string())))
-        .collect::<std::collections::BTreeMap<_, _>>();
-    let body = to_bytes(body, usize::MAX).await.unwrap();
+        .collect::<BTreeMap<_, _>>();
+    let body = body::to_bytes(body, usize::MAX).await.unwrap();
     Json(json!({"provider": name, "headers": headers, "body": String::from_utf8_lossy(&body)}))
         .into_response()
 }
@@ -59,9 +60,9 @@ async fn fixture() -> (Server, Server, Server) {
 }
 
 async fn fixture_with_overrides(overrides: Value) -> (Server, Server, Server) {
-    let old = serve(Router::new().fallback(|request| capture("old", request))).await;
-    let new = serve(Router::new().fallback(|request| capture("new", request))).await;
-    let gateway = serve_router(json!({
+    let old = common::serve(Router::new().fallback(|request| capture("old", request))).await;
+    let new = common::serve(Router::new().fallback(|request| capture("new", request))).await;
+    let gateway = common::serve_router(json!({
         "model_overrides": overrides,
         "providers": {
             "old": {"base_url": old.url, "auth": "none", "capabilities":{"websocket":true}, "models": {"gpt-5.6-luna": {}}},
@@ -79,7 +80,7 @@ async fn fixture_with_overrides(overrides: Value) -> (Server, Server, Server) {
 #[tokio::test]
 async fn http_overrides_follow_final_ownership_and_preserve_forward_requests() {
     let (gateway, _old, _new) = fixture().await;
-    let client = http_client();
+    let client = common::http_client();
     for (header, value) in [
         ("originator", "codex_cli_rs"),
         ("originator", "other"),
@@ -139,7 +140,7 @@ async fn http_overrides_follow_final_ownership_and_preserve_forward_requests() {
         assert_eq!(response["body"], input);
     }
     let input = br#"{"model":"gpt-5.6-luna","input":"compressed"}"#;
-    let compressed = gzip(input).await;
+    let compressed = common::gzip(input).await;
     for originator in ["codex_cli_rs", "other"] {
         let response: Value = client
             .post(gateway.url.clone() + "/responses")
@@ -166,14 +167,14 @@ async fn http_overrides_follow_final_ownership_and_preserve_forward_requests() {
 #[tokio::test]
 async fn websocket_override_rewrites_hint_and_frames_and_switches_provider() {
     let (gateway, _old, _new) = fixture().await;
-    let request = codex_ws_request(&gateway, Some("gpt-5.6-sol"));
-    let (mut socket, _) = connect_async(request).await.unwrap();
+    let request = common::codex_ws_request(&gateway, Some("gpt-5.6-sol"));
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
     let mut send = async |body: Value| {
         socket
             .send(tungstenite::Message::Text(body.to_string().into()))
             .await
             .unwrap();
-        let response = timeout(Duration::from_secs(5), socket.next())
+        let response = time::timeout(Duration::from_secs(5), socket.next())
             .await
             .unwrap()
             .unwrap()
@@ -244,7 +245,7 @@ async fn websocket_override_rewrites_hint_and_frames_and_switches_provider() {
 async fn conflicts_outside_startup_analysis_fail_before_http_and_websocket_inference() {
     for (rules, expected_error) in [(json!({"a[0-9]*":"one", "*[0-9]x":"two"}), "Conflicting")] {
         let (gateway, _old, _new) = fixture_with_overrides(rules).await;
-        let client = http_client();
+        let client = common::http_client();
         for originator in ["codex_cli_rs", "other"] {
             let response = client
                 .post(gateway.url.clone() + "/responses")
@@ -253,7 +254,7 @@ async fn conflicts_outside_startup_analysis_fail_before_http_and_websocket_infer
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST);
             assert!(response.text().await.unwrap().contains(expected_error));
         }
         let response = client
@@ -264,10 +265,12 @@ async fn conflicts_outside_startup_analysis_fail_before_http_and_websocket_infer
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
         assert!(response.text().await.unwrap().contains(expected_error));
-        let mut request = codex_ws_request(&gateway, None);
-        let (mut socket, _) = connect_async(request.clone()).await.unwrap();
+        let mut request = common::codex_ws_request(&gateway, None);
+        let (mut socket, _) = tokio_tungstenite::connect_async(request.clone())
+            .await
+            .unwrap();
         socket
             .send(tungstenite::Message::Text(
                 json!({"type":"response.create", "model":"a9x"})
@@ -276,7 +279,7 @@ async fn conflicts_outside_startup_analysis_fail_before_http_and_websocket_infer
             ))
             .await
             .unwrap();
-        let event = timeout(Duration::from_secs(5), socket.next())
+        let event = time::timeout(Duration::from_secs(5), socket.next())
             .await
             .unwrap()
             .unwrap()
@@ -299,7 +302,7 @@ async fn conflicts_outside_startup_analysis_fail_before_http_and_websocket_infer
             ))
             .await
             .unwrap();
-        let event = timeout(Duration::from_secs(5), socket.next())
+        let event = time::timeout(Duration::from_secs(5), socket.next())
             .await
             .unwrap()
             .unwrap()
@@ -311,10 +314,10 @@ async fn conflicts_outside_startup_analysis_fail_before_http_and_websocket_infer
         request
             .headers_mut()
             .insert("x-codex-routing-hint", "model=a9x".parse().unwrap());
-        let error = connect_async(request).await.unwrap_err();
+        let error = tokio_tungstenite::connect_async(request).await.unwrap_err();
         let tungstenite::Error::Http(response) = error else {
             panic!("expected an HTTP rejection")
         };
-        assert_eq!(response.status(), axum::http::StatusCode::BAD_REQUEST);
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 }

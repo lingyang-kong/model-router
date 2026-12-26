@@ -3,7 +3,8 @@ use std::io;
 use async_compression::tokio::bufread::{
     BrotliDecoder, GzipDecoder, GzipEncoder, ZlibDecoder, ZstdDecoder,
 };
-use axum::{body::Body, http::HeaderMap};
+use axum::body::Body;
+use axum::http::HeaderMap;
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 use tokio_util::io::ReaderStream;
 

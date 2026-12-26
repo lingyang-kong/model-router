@@ -1,4 +1,6 @@
-use model_router::{Config, router};
+//! Runs the loopback proxy or checks its configuration from the command line.
+
+use model_router::Config;
 use tokio::net::TcpListener;
 
 const PORT_ENV: &str = "MODEL_ROUTER_PORT";
@@ -37,7 +39,7 @@ async fn main() -> anyhow::Result<()> {
     let port = std::env::var(PORT_ENV)
         .unwrap_or_else(|_| DEFAULT_PORT.into())
         .parse::<u16>()?;
-    let app = router(config)?;
+    let app = model_router::router(config)?;
     #[cfg(unix)]
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let listener = TcpListener::bind(("localhost", port)).await?;

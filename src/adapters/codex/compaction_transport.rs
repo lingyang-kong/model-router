@@ -1,26 +1,24 @@
-use std::{future::Future, io, sync::Arc, time::Duration};
+use std::future::Future;
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
 
-use axum::{
-    Json,
-    body::{Body, Bytes},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, request::Parts},
-    response::{IntoResponse, Response},
-};
+use axum::Json;
+use axum::body::{Body, Bytes};
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
 use futures_util::Stream;
 use serde_json::Value;
 use tokio_util::io::StreamReader;
 
-use super::{
-    compaction::{self, SummaryRequest},
-    event, lite, replay, response,
-};
-use crate::{
-    compression,
-    config::Provider,
-    error::Error,
-    protocol::{field, header},
-    router::RouterState,
-};
+use super::compaction::{self, SummaryRequest};
+use super::{event, lite, replay, response};
+use crate::compression;
+use crate::config::Provider;
+use crate::error::Error;
+use crate::protocol::{field, header};
+use crate::router::RouterState;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 

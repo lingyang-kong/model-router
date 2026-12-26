@@ -1,16 +1,12 @@
-use std::{
-    collections::BTreeMap,
-    env, fs,
-    path::{Path, PathBuf},
-    sync::{Arc, LazyLock, Mutex},
-    time::{Duration, Instant},
-};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+use std::{env, fs};
 
 use anyhow::{Result, ensure};
-use axum::{
-    body::{self, Body},
-    http::{HeaderMap, StatusCode, Uri},
-};
+use axum::body::{self, Body};
+use axum::http::{HeaderMap, StatusCode, Uri};
 use semver::{BuildMetadata, Version};
 use serde::{Deserialize, Serialize};
 
@@ -234,7 +230,8 @@ impl PromptCache {
 mod tests {
     use super::*;
     use axum::Router;
-    use tokio::{net::TcpListener, time};
+    use tokio::net::TcpListener;
+    use tokio::time;
 
     #[test]
     fn client_version_prefers_the_full_release_over_the_catalog_query() {

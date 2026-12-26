@@ -1,17 +1,13 @@
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU16, Ordering},
-};
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
 
-use axum::{
-    Json, Router,
-    extract::{Request, State},
-    http::StatusCode,
-    response::{IntoResponse, Response},
-};
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
 use serde_json::{Value, json};
 
-use crate::common::*;
+use crate::common;
 
 #[tokio::test]
 async fn configured_discovery_refreshes_native_metadata_and_isolates_source_headers() {
@@ -35,10 +31,10 @@ async fn configured_discovery_refreshes_native_metadata_and_isolates_source_head
         }))
     }
 
-    let client = http_client();
+    let client = common::http_client();
     let seen = Arc::new(Mutex::new(Vec::new()));
-    let remote = serve(Router::new().fallback(source).with_state(seen.clone())).await;
-    let gateway = serve_router(json!({"clients":{"openai":{"provider":"anchor","format":"openai"}},"providers": {
+    let remote = common::serve(Router::new().fallback(source).with_state(seen.clone())).await;
+    let gateway = common::serve_router(json!({"clients":{"openai":{"provider":"anchor","format":"openai"}},"providers": {
             "anchor": {"base_url":remote.url,"auth":"none","catalog":{"path":"/models","format":"openai"}},
             "custom": {
                 "base_url":remote.url,"auth":"none",
@@ -143,7 +139,7 @@ async fn catalog_source(State(source): State<CatalogSource>, request: Request) -
 
 #[tokio::test]
 async fn openai_sources_project_to_codex_only_with_explicit_native_inheritance() {
-    let client = http_client();
+    let client = common::http_client();
     let source = CatalogSource {
         models: Arc::new(Mutex::new(vec![
             json!({"id":"vendor/one","display_name":"Vendor One","max_model_len":32000}),
@@ -152,13 +148,13 @@ async fn openai_sources_project_to_codex_only_with_explicit_native_inheritance()
         status: Arc::new(AtomicU16::new(200)),
         seen: Arc::new(Mutex::new(Vec::new())),
     };
-    let server = serve(
+    let server = common::serve(
         Router::new()
             .fallback(catalog_source)
             .with_state(source.clone()),
     )
     .await;
-    let gateway = serve_router(json!({"clients":{"openai":{"provider":"anchor","format":"codex"}},"providers":{
+    let gateway = common::serve_router(json!({"clients":{"openai":{"provider":"anchor","format":"codex"}},"providers":{
         "anchor":{"base_url":server.url,"auth":"none","catalog":{"path":"/models","format":"codex"}},
         "custom":{
             "base_url":server.url,"auth":"none",
@@ -327,15 +323,15 @@ async fn ownership_source(State(models): State<OwnershipSource>, request: Reques
 #[tokio::test]
 async fn ownership_conflict_rolls_back_entire_refresh_and_cross_provider_passthrough_is_anonymous()
 {
-    let client = http_client();
+    let client = common::http_client();
     let models = Arc::new(Mutex::new(vec![json!({"id":"custom-model"})]));
-    let server = serve(
+    let server = common::serve(
         Router::new()
             .fallback(ownership_source)
             .with_state(OwnershipSource(models.clone())),
     )
     .await;
-    let gateway = serve_router(json!({"clients":{"openai":{"format":"openai"}},"providers":{
+    let gateway = common::serve_router(json!({"clients":{"openai":{"format":"openai"}},"providers":{
         "anchor":{"base_url":server.url,"auth":"none","catalog":{"path":"/models","format":"openai"}},
         "custom":{"base_url":server.url,"auth":"none","catalog":{"path":"/custom/models","format":"openai"}}
     },"routes":[
@@ -370,7 +366,7 @@ async fn ownership_conflict_rolls_back_entire_refresh_and_cross_provider_passthr
     );
 
     *models.lock().unwrap() = vec![json!({"id":"custom-model"})];
-    let gateway = serve_router(json!({"clients":{"openai":{"format":"openai"}},"providers":{
+    let gateway = common::serve_router(json!({"clients":{"openai":{"format":"openai"}},"providers":{
         "anchor":{"base_url":server.url,"auth":"none","catalog":{"path":"/models","format":"openai"}},
         "custom":{"base_url":server.url,"auth":"passthrough","catalog":{"path":"/custom/models","format":"openai"}}
     },"routes":[
@@ -391,18 +387,18 @@ async fn ownership_conflict_rolls_back_entire_refresh_and_cross_provider_passthr
 
 #[tokio::test]
 async fn explicitly_qualified_inheritance_rejects_a_donor_owned_by_another_provider() {
-    let client = http_client();
+    let client = common::http_client();
     let models = Arc::new(Mutex::new(vec![
         json!({"id":"custom-model"}),
         json!({"id":"alias/model"}),
     ]));
-    let server = serve(
+    let server = common::serve(
         Router::new()
             .fallback(ownership_source)
             .with_state(OwnershipSource(models)),
     )
     .await;
-    let gateway = serve_router(json!({"clients":{"openai":{"format":"openai"}},"providers":{
+    let gateway = common::serve_router(json!({"clients":{"openai":{"format":"openai"}},"providers":{
         "anchor":{"base_url":server.url,"auth":"none","catalog":{"path":"/models","format":"openai"}},
         "custom":{"base_url":server.url,"auth":"none",
             "catalog":{"path":"/custom/models","format":"openai"},
@@ -458,7 +454,7 @@ async fn template_source(State(source): State<TemplateSource>, request: Request)
 
 #[tokio::test]
 async fn explicit_inheritance_tracks_remote_donor_updates_and_missing_donor_rolls_back() {
-    let client = http_client();
+    let client = common::http_client();
     let donor = Arc::new(Mutex::new(json!({
         "slug":"gpt-6-luna", "display_name":"GPT-6 Luna",
         "model_messages":{"instructions_template":"You are Codex, an agent based on GPT-6.0. Origin instructions."},
@@ -471,13 +467,13 @@ async fn explicit_inheritance_tracks_remote_donor_updates_and_missing_donor_roll
         ])),
         donor: donor.clone(),
     };
-    let server = serve(
+    let server = common::serve(
         Router::new()
             .fallback(template_source)
             .with_state(source.clone()),
     )
     .await;
-    let gateway = serve_router(json!({"clients":{"openai":{"provider":"anchor","format":"codex"}},"providers":{
+    let gateway = common::serve_router(json!({"clients":{"openai":{"provider":"anchor","format":"codex"}},"providers":{
         "anchor":{"base_url":server.url,"auth":"none","catalog":{"path":"/models","format":"codex"}},
         "remote":{"base_url":server.url,"auth":"none","catalog":{"path":"/openai/models","format":"openai"},
             "models":{"vendor/model":{"extends":{"provider":"anchor","model":"gpt-6-luna"}},
@@ -540,14 +536,14 @@ async fn explicit_inheritance_tracks_remote_donor_updates_and_missing_donor_roll
 
 #[tokio::test]
 async fn file_backed_catalog_origin_uses_startup_metadata_without_reading_file_or_network() {
-    let client = http_client();
+    let client = common::http_client();
     let root = tempfile::tempdir().unwrap();
     let file = root.path().join("origin.json");
     std::fs::write(
         &file,
         json!({"data":[{"id":"file-origin","name":"Cached model"}],"description":"discarded envelope"}).to_string(),
     ).unwrap();
-    let gateway = serve_router_in(json!({"clients":{"openai":{"provider":"origin","format":"openai"}},"providers":{
+    let gateway = common::serve_router_in(json!({"clients":{"openai":{"provider":"origin","format":"openai"}},"providers":{
         "origin":{"base_url":"http://127.0.0.1:1","auth":"none","catalog":{"file":"origin.json","format":"openai"}}
     },"routes":[
         {"method":"GET","path":"/models","action":"catalog"},
@@ -579,9 +575,9 @@ async fn file_donor_source(request: Request) -> Response {
 
 #[tokio::test]
 async fn file_donor_changes_are_visible_after_restart() {
-    let client = http_client();
+    let client = common::http_client();
     let root = tempfile::tempdir().unwrap();
-    let server = serve(Router::new().fallback(file_donor_source)).await;
+    let server = common::serve(Router::new().fallback(file_donor_source)).await;
     let donor_file = root.path().join("donor.json");
     let write_donor = |generation| {
         std::fs::write(
@@ -604,7 +600,7 @@ async fn file_donor_changes_are_visible_after_restart() {
         {"method":"GET","path":"/models","action":"catalog"},
         {"action":"model"}
     ]});
-    let start = || serve_router_in(document.clone(), root.path());
+    let start = || common::serve_router_in(document.clone(), root.path());
     let gateway = start().await;
     let get_catalog = |url: String| async {
         client
@@ -679,15 +675,15 @@ async fn rejected_origin_source(
 #[tokio::test]
 async fn rejected_catalog_origin_uses_successful_auxiliary_or_preserves_its_error() {
     for auxiliary_succeeds in [false, true] {
-        let client = http_client();
-        let server = serve(Router::new().fallback(rejected_origin_source).with_state(
+        let client = common::http_client();
+        let server = common::serve(Router::new().fallback(rejected_origin_source).with_state(
             RejectedOriginState {
                 auxiliary_started: Arc::new(tokio::sync::Notify::new()),
                 auxiliary_succeeds,
             },
         ))
         .await;
-        let gateway = serve_router(json!({"clients":{"openai":{"provider":"origin","format":"openai"}},"providers":{
+        let gateway = common::serve_router(json!({"clients":{"openai":{"provider":"origin","format":"openai"}},"providers":{
                 "origin":{"base_url":server.url,"auth":"none","catalog":{"path":"/models","format":"openai"}},
                 "auxiliary":{"base_url":server.url,"auth":"none","catalog":{"path":"/custom/models","format":"openai"}}
             },"routes":[
@@ -752,8 +748,8 @@ async fn failed_auxiliary_group_source(
 
 #[tokio::test]
 async fn failed_auxiliary_does_not_cancel_delayed_successful_sources() {
-    let client = http_client();
-    let server = serve(
+    let client = common::http_client();
+    let server = common::serve(
         Router::new()
             .fallback(failed_auxiliary_group_source)
             .with_state(FailedAuxiliaryGroupState {
@@ -761,7 +757,7 @@ async fn failed_auxiliary_does_not_cancel_delayed_successful_sources() {
             }),
     )
     .await;
-    let gateway = serve_router(json!({"clients":{"openai":{"provider":"origin","format":"openai"}},"providers":{
+    let gateway = common::serve_router(json!({"clients":{"openai":{"provider":"origin","format":"openai"}},"providers":{
             "origin":{"base_url":server.url,"auth":"none","catalog":{"path":"/models","format":"openai"}},
             "first":{"base_url":server.url,"auth":"none","catalog":{"path":"/first/models","format":"openai"}},
             "second":{"base_url":server.url,"auth":"none","catalog":{"path":"/second/models","format":"openai"}}
@@ -812,7 +808,7 @@ async fn invalid_nested_source(
 
 #[tokio::test]
 async fn metadata_override_survives_invalid_source_values_and_cached_file_removal() {
-    let client = http_client();
+    let client = common::http_client();
     let root = tempfile::tempdir().unwrap();
     let cached_file = root.path().join("cached.json");
     std::fs::write(
@@ -826,13 +822,13 @@ async fn metadata_override_survives_invalid_source_values_and_cached_file_remova
     )
     .unwrap();
     let source_model = Arc::new(Mutex::new(json!({"id":"remote-model","nested":null})));
-    let server = serve(
+    let server = common::serve(
         Router::new()
             .fallback(invalid_nested_source)
             .with_state(InvalidNestedSource(source_model.clone())),
     )
     .await;
-    let gateway = serve_router_in(json!({"clients":{"openai":{"provider":"origin","format":"openai"}},"providers":{
+    let gateway = common::serve_router_in(json!({"clients":{"openai":{"provider":"origin","format":"openai"}},"providers":{
             "origin":{"base_url":server.url,"auth":"none","catalog":{"path":"/models","format":"openai"}},
             "remote":{"base_url":server.url,"auth":"none","catalog":{"path":"/remote/models","format":"openai"},
                 "defaults":{"nested":{"a":1}},"models":{"remote-model":{"nested":{"b":2}}}},
@@ -876,7 +872,7 @@ async fn native_codex_source(State(source): State<NativeCodexSource>) -> Json<Va
 
 #[tokio::test]
 async fn native_codex_metadata_values_pass_through_unchanged() {
-    let client = http_client();
+    let client = common::http_client();
     let native_model = |context_window: Value, max_context_window: Value| {
         json!({
             "slug":"native-model","display_name":"Native model",
@@ -890,13 +886,13 @@ async fn native_codex_metadata_values_pass_through_unchanged() {
         })
     };
     let models = Arc::new(Mutex::new(vec![native_model(Value::Null, Value::Null)]));
-    let server = serve(
+    let server = common::serve(
         Router::new()
             .fallback(native_codex_source)
             .with_state(NativeCodexSource(models.clone())),
     )
     .await;
-    let gateway = serve_router(json!({"clients":{"openai":{"provider":"native","format":"codex"}},"providers":{
+    let gateway = common::serve_router(json!({"clients":{"openai":{"provider":"native","format":"codex"}},"providers":{
             "native":{"base_url":server.url,"auth":"none","catalog":{"path":"/models","format":"codex"}}
         },"routes":[
             {"method":"GET","path":"/models","action":"catalog"},
@@ -963,7 +959,7 @@ fn invalid_configured_catalog_sources_are_rejected() {
     ] {
         let config = json!({"providers":{"api":{"base_url":"http://localhost","auth":"none","catalog":source}},"routes":[{"action":"forward","provider":"api"}]});
         assert!(
-            parse_config(&config, root.path()).is_err(),
+            common::parse_config(&config, root.path()).is_err(),
             "accepted catalog source: {source}"
         );
     }

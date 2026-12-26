@@ -1,19 +1,16 @@
-use std::{
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use axum::{
-    Json, Router,
-    extract::{Request, State},
-    http::StatusCode,
-};
+use axum::extract::{Request, State};
+use axum::http::StatusCode;
+use axum::{Json, Router};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::time::timeout;
-use tokio_tungstenite::{connect_async, tungstenite::Message};
+use tokio::time;
+use tokio_tungstenite::tungstenite::Message;
 
-use crate::common::*;
+use crate::common;
+use crate::common::{Mock, Server};
 
 #[tokio::test]
 async fn configured_capabilities_override_provider_defaults_without_probes() {
@@ -41,8 +38,8 @@ async fn configured_capabilities_override_provider_defaults_without_probes() {
     )
     .unwrap();
     let requests = Arc::new(Mutex::new(Vec::new()));
-    let source = serve(Router::new().fallback(source).with_state(requests.clone())).await;
-    let gateway = serve_router_in(json!({
+    let source = common::serve(Router::new().fallback(source).with_state(requests.clone())).await;
+    let gateway = common::serve_router_in(json!({
         "clients":{"openai":{"provider":"custom","format":"codex"}},
         "providers":{
             "donor":{"base_url":source.url,"auth":"none","catalog":{"file":"donor.json","format":"codex"}},
@@ -54,7 +51,7 @@ async fn configured_capabilities_override_provider_defaults_without_probes() {
         },
         "routes":[{"method":"GET","path":"/models","action":"catalog"},{"action":"model"}]
     }), root.path()).await;
-    let response = http_client()
+    let response = common::http_client()
         .get(format!("{}/models", gateway.url))
         .send()
         .await
@@ -100,14 +97,14 @@ async fn assert_ws_request(
     mut body: Value,
     mut expected: Value,
 ) {
-    let request = codex_ws_request(gateway, Some(hint));
-    let (mut socket, _) = connect_async(request).await.unwrap();
+    let request = common::codex_ws_request(gateway, Some(hint));
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
     body["type"] = json!("response.create");
     socket
         .send(Message::Text(body.to_string().into()))
         .await
         .unwrap();
-    let message = timeout(Duration::from_secs(2), socket.next())
+    let message = time::timeout(Duration::from_secs(2), socket.next())
         .await
         .unwrap()
         .unwrap()
@@ -123,7 +120,7 @@ async fn assert_ws_request(
 async fn codex_filters_unsupported_search_in_fork_history() {
     let parent = Mock::new("parent", "search").serve().await;
     let worker = Mock::new("worker", "no-search").serve().await;
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "clients":{"codex":{"provider":"parent"},"openai":{"provider":"parent"}},
         "providers":{
             "parent":{"base_url":parent.url,"auth":"none","capabilities":{"websocket":true},
@@ -180,7 +177,7 @@ async fn codex_filters_unsupported_search_in_fork_history() {
         reasoning
     ]);
 
-    let client = http_client();
+    let client = common::http_client();
     let post = async |body: &Value, codex| forwarded_http(&client, &gateway, body, codex).await;
     assert_eq!(post(&body, true).await, filtered);
     assert_eq!(post(&body, false).await, body);
@@ -209,7 +206,7 @@ async fn codex_filters_unsupported_search_in_fork_history() {
 #[tokio::test]
 async fn codex_adapts_unsupported_replayed_items() {
     let local = Mock::new("local", "limited").serve().await;
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "clients":{"codex":{"provider":"local"},"openai":{"provider":"local"}},
         "providers":{"local":{"base_url":local.url,"auth":"none","capabilities":{"websocket":true},
             "models":{"limited":{"capabilities":{"standalone_tool_output":false,"tool_call_namespace":false,"image_generation":false}},"native":{}}}},
@@ -229,7 +226,7 @@ async fn codex_adapts_unsupported_replayed_items() {
             {"type":"custom_tool_call_output","name":"apply","namespace":"scope","call_id":"ct1","output":"done"}
         ]
     });
-    let client = http_client();
+    let client = common::http_client();
     let mut native = body.clone();
     native["model"] = json!("native");
     assert_eq!(

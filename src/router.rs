@@ -1,24 +1,21 @@
 use std::sync::Arc;
 
-use axum::{
-    Router,
-    body::Body,
-    extract::{Request, State},
-    http::{Method, request::Parts},
-    response::Response,
-};
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::Method;
+use axum::http::request::Parts;
+use axum::response::Response;
 use tokio::sync::RwLock;
 
-use crate::{
-    Config,
-    adapters::{CatalogFormat, ClientKind, codex, codex::PromptCache},
-    body::{self, BufferedRequest},
-    catalog::CatalogState,
-    config::{Provider, RouteAction},
-    error::{Error, Result},
-    protocol::header,
-    websocket,
-};
+use crate::adapters::codex::PromptCache;
+use crate::adapters::{CatalogFormat, ClientKind, codex};
+use crate::body::{self, BufferedRequest};
+use crate::catalog::CatalogState;
+use crate::config::{Provider, RouteAction};
+use crate::error::{Error, Result};
+use crate::protocol::header;
+use crate::{Config, websocket};
 
 pub(crate) struct RouterState {
     pub config: Config,
@@ -80,6 +77,10 @@ fn http_client_builder() -> reqwest::ClientBuilder {
         .no_zstd()
 }
 
+/// Loads local catalogs and builds an Axum router without binding a listener.
+///
+/// Serve it only to trusted clients. The router can use provider credentials
+/// from the environment and does not authenticate callers.
 pub fn router(mut config: Config) -> anyhow::Result<Router> {
     let catalog = CatalogState::load(&mut config)?;
     let client = http_client_builder().build()?;

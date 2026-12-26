@@ -1,26 +1,19 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use axum::{
-    Router,
-    extract::{FromRequestParts, Request, State, WebSocketUpgrade, ws::Message},
-    response::Response,
-};
+use axum::Router;
+use axum::extract::ws::Message;
+use axum::extract::{FromRequestParts, Request, State, WebSocketUpgrade};
+use axum::response::Response;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio::{sync::Notify, time::timeout};
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{
-        self,
-        protocol::frame::{
-            Frame,
-            coding::{Data, OpCode},
-        },
-    },
-};
+use tokio::sync::Notify;
+use tokio::time;
+use tokio_tungstenite::tungstenite::protocol::frame::Frame;
+use tokio_tungstenite::tungstenite::protocol::frame::coding::{Data, OpCode};
+use tokio_tungstenite::tungstenite::{self};
 
-use crate::common::*;
+use crate::common;
 
 type CloseRecord = Option<(u16, String)>;
 
@@ -68,13 +61,13 @@ async fn adapted_websocket_close_cancels_an_upstream_write_blocked_by_client_bac
         started: Arc::new(Notify::new()),
         finished: Arc::new(Notify::new()),
     };
-    let upstream_server = serve(
+    let upstream_server = common::serve(
         Router::new()
             .fallback(flooding_upstream)
             .with_state(state.clone()),
     )
     .await;
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "providers": {"parent": {
             "base_url": upstream_server.url, "auth": "none",
             "capabilities": {"websocket": true}, "models": {"publisher/model": {}}
@@ -82,13 +75,13 @@ async fn adapted_websocket_close_cancels_an_upstream_write_blocked_by_client_bac
         "routes": [{"action": "model"}]
     }))
     .await;
-    let request = codex_ws_request(&gateway, Some("publisher/model"));
-    let (mut socket, _) = connect_async(request).await.unwrap();
-    timeout(Duration::from_secs(2), state.started.notified())
+    let request = common::codex_ws_request(&gateway, Some("publisher/model"));
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    time::timeout(Duration::from_secs(2), state.started.notified())
         .await
         .unwrap();
     assert!(
-        timeout(Duration::from_millis(100), state.finished.notified())
+        time::timeout(Duration::from_millis(100), state.finished.notified())
             .await
             .is_err(),
         "upstream write completed without client backpressure"
@@ -102,7 +95,7 @@ async fn adapted_websocket_close_cancels_an_upstream_write_blocked_by_client_bac
         )))
         .await
         .unwrap();
-    timeout(Duration::from_secs(3), state.finished.notified())
+    time::timeout(Duration::from_secs(3), state.finished.notified())
         .await
         .expect("upstream WebSocket remained alive after client close");
 }
@@ -169,7 +162,7 @@ async fn upstream(State(capture): State<Capture>, request: Request) -> Response 
 #[tokio::test]
 async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
     let capture = Capture::default();
-    let upstream_server = serve(
+    let upstream_server = common::serve(
         Router::new()
             .route("/responses", axum::routing::get(upstream))
             .fallback(upstream)
@@ -177,8 +170,8 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
     )
     .await;
     let encrypted_upstream =
-        serve(Router::new().fallback(upstream).with_state(capture.clone())).await;
-    let gateway = serve_router(json!({
+        common::serve(Router::new().fallback(upstream).with_state(capture.clone())).await;
+    let gateway = common::serve_router(json!({
         "clients": {"codex": {"provider": "parent"}},
         "providers": {
             "parent": {
@@ -195,14 +188,14 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
         "routes": [{"action": "model"}]
     }))
     .await;
-    let mut request = codex_ws_request(&gateway, Some("alternate/model"));
+    let mut request = common::codex_ws_request(&gateway, Some("alternate/model"));
     request.headers_mut().insert(
         "sec-websocket-extensions",
         "permessage-deflate; client_max_window_bits"
             .parse()
             .unwrap(),
     );
-    let (mut socket, _) = connect_async(request).await.unwrap();
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
     let original = json!({"type":"response.create","model":"publisher/model","tools":[{"type":"namespace","name":"collaboration","tools":[
         {"type":"function","name":"spawn_agent","description":"Client models: example. Spawns an agent.","parameters":{"properties":{"message":{"type":"string","encrypted":true}}}}
     ]}],"input":[
@@ -235,7 +228,7 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
         .unwrap();
     let mut received = Vec::new();
     for _ in 0..3 {
-        let bytes = timeout(Duration::from_secs(2), socket.next())
+        let bytes = time::timeout(Duration::from_secs(2), socket.next())
             .await
             .unwrap()
             .unwrap()
@@ -286,7 +279,7 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
         .await
         .unwrap();
     assert_eq!(
-        timeout(Duration::from_secs(2), socket.next())
+        time::timeout(Duration::from_secs(2), socket.next())
             .await
             .unwrap()
             .unwrap()
@@ -302,7 +295,7 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
         .await
         .unwrap();
     for _ in 0..3 {
-        timeout(Duration::from_secs(2), socket.next())
+        time::timeout(Duration::from_secs(2), socket.next())
             .await
             .unwrap()
             .unwrap()
@@ -322,7 +315,7 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
         .unwrap();
     let mut encrypted_events = Vec::new();
     for _ in 0..3 {
-        let bytes = timeout(Duration::from_secs(2), socket.next())
+        let bytes = time::timeout(Duration::from_secs(2), socket.next())
             .await
             .unwrap()
             .unwrap()
@@ -352,7 +345,7 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
         .await
         .unwrap();
     assert_eq!(
-        timeout(Duration::from_secs(2), socket.next())
+        time::timeout(Duration::from_secs(2), socket.next())
             .await
             .unwrap()
             .unwrap()
@@ -365,7 +358,7 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
         .await
         .unwrap();
     assert_eq!(
-        timeout(Duration::from_secs(2), socket.next())
+        time::timeout(Duration::from_secs(2), socket.next())
             .await
             .unwrap()
             .unwrap()
@@ -383,7 +376,7 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
         .await
         .unwrap();
     for _ in 0..3 {
-        timeout(Duration::from_secs(5), socket.next())
+        time::timeout(Duration::from_secs(5), socket.next())
             .await
             .unwrap()
             .unwrap()
@@ -399,7 +392,7 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
         )))
         .await
         .unwrap();
-    let close = timeout(Duration::from_secs(2), socket.next())
+    let close = time::timeout(Duration::from_secs(2), socket.next())
         .await
         .unwrap()
         .unwrap()
@@ -411,7 +404,7 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
             reason: "finished".into(),
         }))
     );
-    timeout(Duration::from_secs(2), async {
+    time::timeout(Duration::from_secs(2), async {
         loop {
             if !capture.closes.lock().unwrap().is_empty() {
                 break;

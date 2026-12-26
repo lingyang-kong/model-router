@@ -1,18 +1,13 @@
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, value::RawValue};
-use std::{
-    sync::atomic::{AtomicU64, Ordering},
-    time::{SystemTime, UNIX_EPOCH},
-};
+use serde_json::Value;
+use serde_json::value::RawValue;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use super::{
-    prompts::Templates,
-    tools::{self, Object},
-};
-use crate::{
-    error::{Error, Result},
-    protocol::{field, item_type, value},
-};
+use super::prompts::Templates;
+use super::tools::{self, Object};
+use crate::error::{Error, Result};
+use crate::protocol::{field, item_type, value};
 
 const FULL_HISTORY_REQUIRED: &str = "Synthetic compaction requires the complete input history";
 const MARKER: &str = "model-router:compaction:v1:";
@@ -408,7 +403,8 @@ pub(super) fn is_context_overflow(status: u16, body: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{super::prompts::FALLBACK, *};
+    use super::super::prompts::FALLBACK;
+    use super::*;
 
     const TRIGGER: &str = r#"{"type":"compaction_trigger"}"#;
 

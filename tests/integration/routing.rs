@@ -1,25 +1,23 @@
-use std::{sync::Arc, time::Duration};
+use std::sync::Arc;
+use std::time::Duration;
 
-use axum::{
-    Json, Router,
-    body::{Bytes, to_bytes},
-    extract::{Request, State},
-    http::{Method, StatusCode},
-};
+use axum::body::{self, Bytes};
+use axum::extract::{Request, State};
+use axum::http::{Method, StatusCode};
+use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpStream,
-    sync::oneshot,
-    time::timeout,
-};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+use tokio::sync::oneshot;
+use tokio::time;
 
-use crate::common::*;
+use crate::common;
+use crate::common::{Fixture, Mock};
 
 async fn capture(request: Request) -> Json<Value> {
     let (parts, body) = request.into_parts();
-    let bytes = to_bytes(body, usize::MAX).await.unwrap();
+    let bytes = body::to_bytes(body, usize::MAX).await.unwrap();
     let header = |name: &str| parts.headers.get(name).map(|v| v.to_str().unwrap());
     Json(json!({
         "method": parts.method.as_str(), "path": parts.uri.path(),
@@ -31,8 +29,8 @@ async fn capture(request: Request) -> Json<Value> {
 
 #[tokio::test]
 async fn auxiliary_routes_use_each_clients_provider_without_model_inspection() {
-    let backend = serve(Router::new().fallback(capture)).await;
-    let gateway = serve_router(json!({
+    let backend = common::serve(Router::new().fallback(capture)).await;
+    let gateway = common::serve_router(json!({
         "providers": {
             "remote": {"base_url": format!("{}/remote", backend.url), "auth": "passthrough"},
             "local": {"base_url": format!("{}/v1", backend.url), "auth": "none",
@@ -46,7 +44,7 @@ async fn auxiliary_routes_use_each_clients_provider_without_model_inspection() {
         "routes": [{"path_prefix": "/responses", "action": "model"}, {"action": "forward"}]
     }))
     .await;
-    let client = http_client();
+    let client = common::http_client();
     let model_body = br#"{"model":"vendor/model"}"#;
     for (header, value, prefix, credentials) in [
         ("originator", "codex_cli_rs", "/remote", true),
@@ -140,8 +138,8 @@ async fn auxiliary_routes_use_each_clients_provider_without_model_inspection() {
 
 #[tokio::test]
 async fn forward_requires_a_route_or_selected_client_provider() {
-    let backend = serve(Router::new().fallback(|| async { StatusCode::NO_CONTENT })).await;
-    let gateway = serve_router(json!({
+    let backend = common::serve(Router::new().fallback(|| async { StatusCode::NO_CONTENT })).await;
+    let gateway = common::serve_router(json!({
         "providers":{"api":{"base_url":backend.url,"auth":"none"}},
         "clients":{"codex":{"provider":"api"},"anthropic":{"format":"anthropic"}},
         "routes":[
@@ -150,7 +148,7 @@ async fn forward_requires_a_route_or_selected_client_provider() {
         ]
     }))
     .await;
-    let client = http_client();
+    let client = common::http_client();
     for (header, value) in [
         ("originator", "router_test_host"),
         ("anthropic-version", "2023-06-01"),
@@ -187,7 +185,7 @@ async fn forward_requires_a_route_or_selected_client_provider() {
 async fn path_normalization_cannot_escape_route_or_provider_prefix() {
     let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
     let captured = seen.clone();
-    let backend = serve(Router::new().fallback(move |request: Request| {
+    let backend = common::serve(Router::new().fallback(move |request: Request| {
         let captured = captured.clone();
         async move {
             captured.lock().unwrap().push(request.uri().to_string());
@@ -195,7 +193,7 @@ async fn path_normalization_cannot_escape_route_or_provider_prefix() {
         }
     }))
     .await;
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "providers": {"api": {
             "base_url": format!("{}/v1", backend.url), "auth": "none",
             "http_headers": {"authorization": "Bearer test-key"}
@@ -225,7 +223,7 @@ async fn path_normalization_cannot_escape_route_or_provider_prefix() {
             .await
             .unwrap();
         let mut response = String::new();
-        timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
+        time::timeout(Duration::from_secs(2), stream.read_to_string(&mut response))
             .await
             .unwrap()
             .unwrap();
@@ -244,19 +242,19 @@ async fn path_normalization_cannot_escape_route_or_provider_prefix() {
 async fn empty_model_requests_use_only_the_client_profile_fallback() {
     async fn capture(request: Request) -> Json<Value> {
         let (parts, body) = request.into_parts();
-        let bytes = to_bytes(body, usize::MAX).await.unwrap();
+        let bytes = body::to_bytes(body, usize::MAX).await.unwrap();
         Json(
             json!({"method":parts.method.as_str(),"path":parts.uri.path(),"body":String::from_utf8_lossy(&bytes)}),
         )
     }
-    let backend = serve(Router::new().fallback(capture)).await;
-    let gateway = serve_router(json!({
+    let backend = common::serve(Router::new().fallback(capture)).await;
+    let gateway = common::serve_router(json!({
         "clients": {"openai": {"provider": "api"}},
         "providers": {"api": {"base_url": backend.url, "auth": "none"}},
         "routes": [{"action": "model"}]
     }))
     .await;
-    let client = http_client();
+    let client = common::http_client();
     for (method, path) in [
         (Method::GET, "/responses/id"),
         (Method::DELETE, "/responses/id"),
@@ -317,7 +315,7 @@ async fn other_originators_preserve_payloads_that_resemble_codex_requests() {
 #[tokio::test]
 async fn providers_sharing_an_endpoint_keep_distinct_credential_scopes() {
     let fixture = Fixture::new().await;
-    let gateway = serve_router_in(
+    let gateway = common::serve_router_in(
         json!({
             "clients": {"openai": {"provider": "first"}},
             "providers": {
@@ -415,7 +413,7 @@ async fn one_messages_client_can_route_main_and_workers_without_headers() {
         json!({"data":[{"id":"vendor/native"}]}).to_string(),
     )
     .unwrap();
-    let gateway = serve_router_in(
+    let gateway = common::serve_router_in(
         json!({
             "clients": {"openai": {"provider": "messages"}},
             "providers": {
@@ -430,7 +428,7 @@ async fn one_messages_client_can_route_main_and_workers_without_headers() {
         root.path(),
     )
     .await;
-    let client = http_client();
+    let client = common::http_client();
     for (model, owner) in [
         ("claude-native", "messages"),
         ("vendor/native", "inference"),
@@ -461,14 +459,14 @@ async fn one_messages_client_can_route_main_and_workers_without_headers() {
 #[tokio::test]
 async fn compressed_model_requests_route_without_reencoding_the_body() {
     let original = br#"{ "model" : "native", "input" : "preserved" }"#;
-    let encoded = gzip(original).await;
-    let backend = serve(Router::new().fallback(capture)).await;
-    let gateway = serve_router(json!({
+    let encoded = common::gzip(original).await;
+    let backend = common::serve(Router::new().fallback(capture)).await;
+    let gateway = common::serve_router(json!({
         "providers": {"api": {"base_url": backend.url, "auth": "none", "models": {"native": {}}}},
         "routes": [{"action": "model"}]
     }))
     .await;
-    let response: Value = http_client()
+    let response: Value = common::http_client()
         .post(gateway.url.clone() + "/responses")
         .header("content-encoding", "gzip")
         .body(encoded.clone())
@@ -488,11 +486,13 @@ async fn model_routing_waits_for_the_complete_body_without_rewriting_it() {
     let arrived = Arc::new(Notify::new());
     async fn receive(State(arrived): State<Arc<Notify>>, request: Request) -> Json<Value> {
         arrived.notify_one();
-        let bytes = to_bytes(request.into_body(), usize::MAX).await.unwrap();
+        let bytes = body::to_bytes(request.into_body(), usize::MAX)
+            .await
+            .unwrap();
         Json(json!({"body":String::from_utf8_lossy(&bytes)}))
     }
-    let backend = serve(Router::new().fallback(receive).with_state(arrived.clone())).await;
-    let gateway = serve_router(json!({
+    let backend = common::serve(Router::new().fallback(receive).with_state(arrived.clone())).await;
+    let gateway = common::serve_router(json!({
         "clients": {"openai": {"provider": "api"}},
         "providers": {"api": {"base_url": backend.url, "auth": "none"}},
         "routes": [{"action": "model"}]
@@ -509,7 +509,7 @@ async fn model_routing_waits_for_the_complete_body_without_rewriting_it() {
         Ok::<_, std::io::Error>(Bytes::from_static(b"unchanged\" }\n"))
     }));
     let task = tokio::spawn(async move {
-        http_client()
+        common::http_client()
             .post(gateway.url.clone() + "/responses")
             .body(reqwest::Body::wrap_stream(stream))
             .send()
@@ -521,12 +521,12 @@ async fn model_routing_waits_for_the_complete_body_without_rewriting_it() {
     });
     started_rx.await.unwrap();
     assert!(
-        timeout(Duration::from_millis(50), arrived.notified())
+        time::timeout(Duration::from_millis(50), arrived.notified())
             .await
             .is_err()
     );
     release_tx.send(()).unwrap();
-    let response = timeout(Duration::from_secs(2), task)
+    let response = time::timeout(Duration::from_secs(2), task)
         .await
         .unwrap()
         .unwrap();
@@ -583,8 +583,8 @@ async fn headers_select_provider_without_inspecting_model_values() {
 #[tokio::test]
 async fn bearer_keys_are_provider_scoped_and_missing_keys_return_503() {
     let upstream = Mock::new("keyed", "publisher/model").serve().await;
-    let client = http_client();
-    let gateway = serve_router(json!({
+    let client = common::http_client();
+    let gateway = common::serve_router(json!({
         "providers": {
             "keyed": {"base_url": upstream.url, "auth": "bearer", "env_key": "USER"},
             "missing": {"base_url": upstream.url, "auth": "bearer", "env_key": "MODEL_ROUTER_TEST_UNCONFIGURED_SECRET"}
@@ -643,9 +643,9 @@ async fn metadata_routes_forward_non_model_requests_and_protect_other_credential
 
 #[tokio::test]
 async fn forwarding_rules_support_arbitrary_paths_methods_and_binary_bodies() {
-    let backend = serve(Router::new().fallback(capture)).await;
+    let backend = common::serve(Router::new().fallback(capture)).await;
     let root = tempfile::tempdir().unwrap();
-    let gateway = serve_router_in(
+    let gateway = common::serve_router_in(
         json!({
             "providers": {"service": {
                 "base_url": format!("{}/root/", backend.url), "auth": "none",
@@ -656,7 +656,7 @@ async fn forwarding_rules_support_arbitrary_paths_methods_and_binary_bodies() {
         root.path(),
     )
     .await;
-    let client = http_client();
+    let client = common::http_client();
     let response: Value = client
         .get(format!("{}/health?detail=1", gateway.url))
         .send()
@@ -693,16 +693,16 @@ async fn forwarding_rules_support_arbitrary_paths_methods_and_binary_bodies() {
 
 #[tokio::test]
 async fn ordered_rules_match_methods_paths_headers_and_queries() {
-    let server = serve(Router::new().fallback(capture)).await;
+    let server = common::serve(Router::new().fallback(capture)).await;
     let root = tempfile::tempdir().unwrap();
-    let gateway = serve_router(json!({"providers":{
+    let gateway = common::serve_router(json!({"providers":{
         "first":{"base_url":format!("{}/first",server.url),"auth":"none"},
         "second":{"base_url":format!("{}/second",server.url),"auth":"none"}
     },"routes":[
         {"method":"GET","path":"/control","headers":{"x-client":"one"},"query":{"kind":"catalog"},"action":"forward","provider":"first"},
         {"method":"GET","path_prefix":"/control","action":"forward","provider":"second"}
     ]})).await;
-    let client = http_client();
+    let client = common::http_client();
     let matched: Value = client
         .get(gateway.url.clone() + "/control?kind=catalog")
         .header("X-Client", "one")
@@ -743,5 +743,5 @@ async fn ordered_rules_match_methods_paths_headers_and_queries() {
         StatusCode::NOT_FOUND
     );
     let invalid = json!({"providers":{"known":{"base_url":server.url,"auth":"none"}},"routes":[{"action":"forward","provider":"unknown"}]});
-    assert!(parse_config(&invalid, root.path()).is_err());
+    assert!(common::parse_config(&invalid, root.path()).is_err());
 }

@@ -1,12 +1,11 @@
 use axum::http::StatusCode;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{Message, client::IntoClientRequest},
-};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
-use crate::common::*;
+use crate::common;
+use crate::common::Mock;
 
 #[tokio::test]
 async fn concurrent_credentials_select_provider_without_catalog_ownership() {
@@ -16,7 +15,7 @@ async fn concurrent_credentials_select_provider_without_catalog_ownership() {
     let chat_server = chat.serve().await;
     let api_server = api.serve().await;
     let local_server = local.serve().await;
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "providers": {
             "chatgpt": {"base_url": chat_server.url, "auth":"passthrough", "capabilities":{"websocket":true}, "catalog":{"path":"/models","format":"codex"}},
             "openai": {"base_url": api_server.url, "auth":"passthrough", "capabilities":{"websocket":true}, "catalog":{"path":"/models","format":"codex"}},
@@ -25,7 +24,7 @@ async fn concurrent_credentials_select_provider_without_catalog_ownership() {
         "clients":{"codex":{"provider":{"subscription":"chatgpt","api_key":"openai"}}},
         "routes":[{"method":"GET","path":"/models","action":"catalog"},{"path":"/responses","action":"model"},{"action":"forward"}]
     })).await;
-    let client = http_client();
+    let client = common::http_client();
     let a = client
         .post(gateway.url.clone() + "/responses")
         .header("originator", "codex_cli_rs")
@@ -120,7 +119,7 @@ async fn concurrent_credentials_select_provider_without_catalog_ownership() {
             .await
             .unwrap();
         assert_eq!(response["provider"], expected);
-        let mut request = codex_ws_request(&gateway, None);
+        let mut request = common::codex_ws_request(&gateway, None);
         request
             .headers_mut()
             .insert("authorization", format!("Bearer {key}").parse().unwrap());
@@ -129,7 +128,7 @@ async fn concurrent_credentials_select_provider_without_catalog_ownership() {
                 .headers_mut()
                 .insert("chatgpt-account-id", account.parse().unwrap());
         }
-        let (mut socket, _) = connect_async(request).await.unwrap();
+        let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
         for (model, provider, auth) in [
             ("shared-native", expected, Some(format!("Bearer {key}"))),
             ("local-model", "local", None),
@@ -171,7 +170,7 @@ async fn ambiguous_authentication_is_rejected_without_contacting_upstreams() {
     let api = Mock::new("api", "m");
     let chat_server = chat.serve().await;
     let api_server = api.serve().await;
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
             "providers":{
                 "chatgpt":{"base_url":chat_server.url,"auth":"passthrough","catalog":{"path":"/models","format":"codex"}},
                 "openai":{"base_url":api_server.url,"auth":"passthrough"}
@@ -179,7 +178,7 @@ async fn ambiguous_authentication_is_rejected_without_contacting_upstreams() {
             "clients":{"codex":{"provider":{"subscription":"chatgpt","api_key":"openai"}}},
             "routes":[{"path":"/models","action":"catalog"},{"path":"/other","action":"forward","provider":"openai"},{"action":"forward"}]
         })).await;
-    let client = http_client();
+    let client = common::http_client();
     for headers in [
         vec![],
         vec![("authorization", "Bearer unknown")],
@@ -244,7 +243,7 @@ async fn ambiguous_authentication_is_rejected_without_contacting_upstreams() {
             catalog.send().await.unwrap().status(),
             StatusCode::BAD_REQUEST
         );
-        match connect_async(socket).await {
+        match tokio_tungstenite::connect_async(socket).await {
             Err(tokio_tungstenite::tungstenite::Error::Http(response)) => {
                 assert_eq!(response.status(), StatusCode::BAD_REQUEST)
             }
@@ -273,7 +272,7 @@ async fn rejected_catalog_credentials_are_not_retried_against_another_provider()
     chat.status.store(401, Ordering::SeqCst);
     let chat_server = chat.serve().await;
     let api_server = api.serve().await;
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "providers":{
             "chatgpt":{"base_url":chat_server.url,"auth":"passthrough","catalog":{"path":"/models","format":"codex"}},
             "openai":{"base_url":api_server.url,"auth":"passthrough","catalog":{"path":"/models","format":"codex"}}
@@ -281,7 +280,7 @@ async fn rejected_catalog_credentials_are_not_retried_against_another_provider()
         "clients":{"codex":{"provider":{"subscription":"chatgpt","api_key":"openai"}}},
         "routes":[{"action":"catalog"}]
     })).await;
-    let client = http_client();
+    let client = common::http_client();
     let response = client
         .get(gateway.url.clone() + "/models")
         .header("originator", "codex_cli_rs")
@@ -299,7 +298,7 @@ async fn rejected_catalog_credentials_are_not_retried_against_another_provider()
 async fn partial_authentication_mappings_reject_unmapped_credentials() {
     let upstream = Mock::new("selected", "m");
     let backend = upstream.serve().await;
-    let client = http_client();
+    let client = common::http_client();
     for (mapping, allowed, rejected) in [
         (
             json!({"subscription":"selected"}),
@@ -312,7 +311,7 @@ async fn partial_authentication_mappings_reject_unmapped_credentials() {
             ("chat-token", Some("account")),
         ),
     ] {
-        let gateway = serve_router(json!({
+        let gateway = common::serve_router(json!({
             "providers":{"selected":{"base_url":backend.url,"auth":"passthrough"}},
             "clients":{"codex":{"provider":mapping}},
             "routes":[{"path":"/direct","action":"forward","provider":"selected"},{"action":"model"}]
@@ -341,7 +340,7 @@ async fn partial_authentication_mappings_reject_unmapped_credentials() {
         }
         assert_eq!(upstream.seen.lock().unwrap().len(), count);
     }
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "providers":{"selected":{"base_url":backend.url,"auth":"passthrough"}},
         "clients":{"codex":{"provider":{}}},
         "routes":[{"action":"forward","provider":"selected"}]
@@ -374,6 +373,6 @@ fn authentication_mapping_validates_kinds_and_provider_names() {
             "clients":{"codex":{"provider":mapping}},
             "routes":[{"action":"forward"}]
         });
-        assert!(parse_config(&config, root.path()).is_err());
+        assert!(common::parse_config(&config, root.path()).is_err());
     }
 }

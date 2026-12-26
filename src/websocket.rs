@@ -1,21 +1,19 @@
 use std::sync::Arc;
 
-use axum::{
-    body::Body,
-    extract::Request,
-    http::{HeaderMap, HeaderValue, StatusCode, Version, request::Parts},
-    response::{IntoResponse, Response},
-};
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Version};
+use axum::response::{IntoResponse, Response};
 use hyper_util::rt::TokioIo;
 
-use crate::{
-    adapters::{ClientKind, codex, websocket::WebSocketContext},
-    body,
-    config::{Provider, RouteAction},
-    error::{Error, Result},
-    protocol::header,
-    router::{self, RouterState},
-};
+use crate::adapters::websocket::WebSocketContext;
+use crate::adapters::{ClientKind, codex};
+use crate::body;
+use crate::config::{Provider, RouteAction};
+use crate::error::{Error, Result};
+use crate::protocol::header;
+use crate::router::{self, RouterState};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Mode {

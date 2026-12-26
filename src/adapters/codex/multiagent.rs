@@ -3,11 +3,9 @@ use std::collections::BTreeMap;
 use serde_json::value::RawValue;
 
 use super::event;
-use crate::{
-    body,
-    capabilities::Capabilities,
-    protocol::{field, item_type, value},
-};
+use crate::body;
+use crate::capabilities::Capabilities;
+use crate::protocol::{field, item_type, value};
 
 struct NamespacePair {
     client: &'static str,

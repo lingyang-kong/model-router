@@ -1,8 +1,6 @@
 //! Select a credential owner without validating credentials or trying an upstream.
-use crate::{
-    error::{Error, Result},
-    protocol::header,
-};
+use crate::error::{Error, Result};
+use crate::protocol::header;
 use axum::http::{HeaderMap, HeaderName};
 use serde::Deserialize;
 

@@ -1,14 +1,10 @@
 use serde_json::{Map, Value};
 
-use crate::{
-    adapters::{
-        CatalogFormat,
-        catalog_format::{self, CatalogLayout},
-    },
-    capabilities::Capabilities,
-    config::Provider,
-    protocol::{field, value},
-};
+use crate::adapters::CatalogFormat;
+use crate::adapters::catalog_format::{self, CatalogLayout};
+use crate::capabilities::Capabilities;
+use crate::config::Provider;
+use crate::protocol::{field, value};
 
 const GPT_IDENTITY_PREFIX: &str = "GPT-";
 const TOOL_MODE: &str = "tool_mode";

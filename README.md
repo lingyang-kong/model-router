@@ -172,8 +172,12 @@ SIGINT and SIGTERM initiate graceful HTTP shutdown.
 
 ## Development
 
+Follow the [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html)
+for application code. Use `cargo style` to format the project. This Cargo alias
+passes the import, hexadecimal literal and macro settings directly to rustfmt.
+
 ```sh
-cargo fmt --check
+cargo style --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```

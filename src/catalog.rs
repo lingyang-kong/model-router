@@ -1,32 +1,28 @@
-use std::{
-    borrow::Cow,
-    collections::{HashMap, HashSet},
-    io,
-    sync::Arc,
-    time::Duration,
-};
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::Context;
-use axum::{
-    body::Body,
-    extract::Request,
-    http::{HeaderMap, HeaderValue, Method, StatusCode, request::Parts},
-    response::{IntoResponse, Response},
-};
-use futures_util::{StreamExt, TryStreamExt, stream::FuturesOrdered};
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::request::Parts;
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
+use axum::response::{IntoResponse, Response};
+use futures_util::stream::FuturesOrdered;
+use futures_util::{StreamExt, TryStreamExt};
 use indexmap::IndexMap;
 use serde_json::{Map, Value};
 use tokio_util::io::StreamReader;
 
-use crate::{
-    Config,
-    adapters::{CatalogFormat, codex::metadata},
-    compression,
-    config::{CatalogSource, Provider, RouteAction},
-    error::{Error, Result},
-    protocol::{field, header},
-    router::{self, RouterState},
-};
+use crate::adapters::CatalogFormat;
+use crate::adapters::codex::metadata;
+use crate::config::{CatalogSource, Provider, RouteAction};
+use crate::error::{Error, Result};
+use crate::protocol::{field, header};
+use crate::router::{self, RouterState};
+use crate::{Config, compression};
 
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(3);
 const VARY_HEADERS: [&str; 3] = ["Accept-Encoding", "Originator", "Anthropic-Version"];

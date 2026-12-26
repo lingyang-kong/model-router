@@ -1,11 +1,14 @@
-use std::{io::Cursor, sync::atomic::Ordering};
+use std::io::Cursor;
+use std::sync::atomic::Ordering;
 
-use axum::{Json, Router, body::to_bytes, extract::Request, http::StatusCode};
-use model_router::router;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::{Json, Router, body};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, BufReader};
 
-use crate::common::*;
+use crate::common;
+use crate::common::{Fixture, Mock};
 
 #[tokio::test]
 async fn hidden_models_remain_routable_and_cannot_mask_ownership_conflicts() {
@@ -26,7 +29,7 @@ async fn hidden_models_remain_routable_and_cannot_mask_ownership_conflicts() {
             json!({array: [{id: "visible-manual"}, {id: "hidden-manual"}]}).to_string(),
         )
         .unwrap();
-        let gateway = serve_router_in(json!({"providers": {
+        let gateway = common::serve_router_in(json!({"providers": {
                 "live": {
                     "base_url": fixture.live_server.url, "auth": "none",
                     "catalog": {"path": "/models", "format": format}
@@ -152,7 +155,7 @@ async fn catalog_refresh_preserves_origin_credentials_and_strips_cache_condition
 #[tokio::test]
 async fn catalog_refresh_does_not_create_remote_routes_without_a_selected_provider() {
     let fixture = Fixture::new().await;
-    let gateway = serve_router_in(json!({"providers":{
+    let gateway = common::serve_router_in(json!({"providers":{
         "live":{"base_url":fixture.live_server.url,"auth":"passthrough","catalog":{"path":"/models","format":"codex"}},
         "manual":{"base_url":fixture.manual_server.url,"auth":"none","catalog":{"file":"models.json","format":"codex"}}
     },"clients":{"openai":{"format":"codex"},"codex":{"provider":"live","format":"codex"}},"routes":[
@@ -306,14 +309,14 @@ async fn catalog_refresh_does_not_create_remote_routes_without_a_selected_provid
 async fn forwards_compressed_catalog_errors_with_status_and_retry_headers() {
     let live = Mock::new("live", "unused");
     let upstream = live.serve().await;
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "providers": {"live": {"base_url": upstream.url, "auth": "none",
                                "catalog": {"path": "/models", "format": "codex"}}},
         "clients": {"openai": {"provider": "live", "format": "codex"}},
         "routes": [{"path": "/models", "action": "catalog"}]
     }))
     .await;
-    let raw_client = raw_client();
+    let raw_client = common::raw_client();
     for status in [401, 429] {
         live.status.store(status, Ordering::SeqCst);
         let response = raw_client
@@ -344,7 +347,8 @@ async fn merged_catalogs_decode_upstream_codings_and_negotiate_gzip_with_valid_h
         BrotliDecoder, BrotliEncoder, GzipDecoder, GzipEncoder, ZlibDecoder, ZlibEncoder,
         ZstdDecoder, ZstdEncoder,
     };
-    use axum::{body::Body, response::Response};
+    use axum::body::Body;
+    use axum::response::Response;
     use tokio::io::AsyncRead;
 
     async fn transcode(bytes: Vec<u8>, coding: &str, encode: bool) -> Vec<u8> {
@@ -366,7 +370,7 @@ async fn merged_catalogs_decode_upstream_codings_and_negotiate_gzip_with_valid_h
         output
     }
 
-    let client = raw_client();
+    let client = common::raw_client();
     for encoding_headers in [
         vec![],
         vec!["identity"],
@@ -390,7 +394,7 @@ async fn merged_catalogs_decode_upstream_codings_and_negotiate_gzip_with_valid_h
         }
         let upstream_length = encoded.len();
         let headers = encoding_headers.clone();
-        let upstream = serve(Router::new().fallback(move |request: Request| {
+        let upstream = common::serve(Router::new().fallback(move |request: Request| {
             let encoded = encoded.clone();
             let headers = headers.clone();
             async move {
@@ -430,7 +434,7 @@ async fn merged_catalogs_decode_upstream_codings_and_negotiate_gzip_with_valid_h
             json!({"models":[{"slug":"manual-model","description":"Manually managed catalog entry"}]}).to_string(),
         )
         .unwrap();
-        let gateway = serve_router_in(json!({"providers":{
+        let gateway = common::serve_router_in(json!({"providers":{
                 "remote":{"base_url":upstream.url,"auth":"none","catalog":{"path":"/models","format":"codex"}},
                 "manual":{"base_url":upstream.url,"auth":"none","catalog":{"file":"models.json","format":"codex"}}
             },"clients":{"openai":{"provider":"remote","format":"codex"}},"routes":[{"path":"/models","action":"catalog"}]}), root.path()).await;
@@ -506,7 +510,7 @@ async fn merged_catalog_encoding_respects_client_preferences_and_varies_caches()
     use axum::response::Response;
 
     async fn endpoint(request: Request) -> Response {
-        let mut response = json_response(
+        let mut response = common::json_response(
             StatusCode::OK,
             json!({"models":[{"slug":"remote-model"}]}),
             true,
@@ -517,18 +521,18 @@ async fn merged_catalog_encoding_respects_client_preferences_and_varies_caches()
         }
         response
     }
-    let upstream = serve(Router::new().fallback(endpoint)).await;
+    let upstream = common::serve(Router::new().fallback(endpoint)).await;
     let root = tempfile::tempdir().unwrap();
     std::fs::write(
         root.path().join("models.json"),
         json!({"models":[{"slug":"manual-model"}]}).to_string(),
     )
     .unwrap();
-    let gateway = serve_router_in(json!({"providers":{
+    let gateway = common::serve_router_in(json!({"providers":{
             "remote":{"base_url":upstream.url,"auth":"none","catalog":{"path":"/models","format":"codex"}},
             "manual":{"base_url":upstream.url,"auth":"none","catalog":{"file":"models.json","format":"codex"}}
         },"clients":{"openai":{"provider":"remote","format":"codex"}},"routes":[{"path":"/models","action":"catalog"}]}), root.path()).await;
-    let client = raw_client();
+    let client = common::raw_client();
     for (accept, expected_encoding) in [
         (None, Some("identity")),
         (Some(""), Some("identity")),
@@ -629,7 +633,7 @@ fn validates_providers_and_allows_independent_catalog_sources() {
     ];
     for document in cases {
         assert!(
-            parse_config(&document, root.path()).is_err(),
+            common::parse_config(&document, root.path()).is_err(),
             "accepted invalid configuration: {document}"
         );
     }
@@ -641,7 +645,7 @@ fn validates_providers_and_allows_independent_catalog_sources() {
         ]}),
         json!({"providers":{"api":{"base_url":"http://localhost","auth":"none","catalog":{"file":"models.json","format":"codex"}}},"clients":{"openai":{"provider":"api","format":"codex"}},"routes":[{"action":"catalog"}]}),
     ] {
-        assert!(parse_config(&document, root.path()).is_ok());
+        assert!(common::parse_config(&document, root.path()).is_ok());
     }
 }
 
@@ -668,7 +672,7 @@ fn authentication_settings_require_credentials_only_for_bearer() {
         provider["base_url"] = json!("http://localhost");
         let config = json!({"providers":{"api":provider},
             "routes":[{"action":"forward","provider":"api"}]});
-        let result = parse_config(&config, root.path());
+        let result = common::parse_config(&config, root.path());
         assert_eq!(
             result.is_ok(),
             valid,
@@ -682,7 +686,7 @@ fn authentication_settings_require_credentials_only_for_bearer() {
 async fn forwards_messages_and_token_counting_without_catalogs() {
     let backend = Mock::new("message-service", "claude-test").serve().await;
     let local = Mock::new("local-service", "publisher/model").serve().await;
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "providers": {
             "messages": {"base_url": backend.url, "auth": "passthrough"},
             "inference": {"base_url": local.url, "auth": "none"}
@@ -692,7 +696,7 @@ async fn forwards_messages_and_token_counting_without_catalogs() {
             {"action": "forward", "provider": "messages"}
         ]
     })).await;
-    let client = http_client();
+    let client = common::http_client();
     for (model, endpoint, provider_name) in [
         ("claude-new-model", "messages", "message-service"),
         ("publisher/model", "messages", "local-service"),
@@ -762,7 +766,7 @@ async fn catalog_identifiers_must_be_nonempty_and_use_the_source_format() {
         json!({"models":[{"id":"manual-id"}]}).to_string(),
     )
     .unwrap();
-    let config = parse_config(
+    let config = common::parse_config(
         &json!({"providers":{
         "manual":{"base_url":fixture.manual_server.url,"auth":"none",
             "catalog":{"file":"models.json","format":"codex"}}
@@ -770,27 +774,27 @@ async fn catalog_identifiers_must_be_nonempty_and_use_the_source_format() {
         fixture.root.path(),
     )
     .unwrap();
-    assert!(router(config).is_err());
+    assert!(model_router::router(config).is_err());
 }
 
 #[tokio::test]
 async fn catalog_requests_use_configured_path_and_incoming_query_with_get() {
     async fn endpoint(request: Request) -> Json<Value> {
         let (parts, body) = request.into_parts();
-        let body = to_bytes(body, usize::MAX).await.unwrap();
+        let body = body::to_bytes(body, usize::MAX).await.unwrap();
         Json(json!({"models":[{"slug":"rpc-model"}],"request":{
             "method":parts.method.as_str(),"path":parts.uri.path(),"query":parts.uri.query(),
             "body":String::from_utf8_lossy(&body)
         }}))
     }
-    let backend = serve(Router::new().fallback(endpoint)).await;
-    let gateway = serve_router(json!({"providers":{
+    let backend = common::serve(Router::new().fallback(endpoint)).await;
+    let gateway = common::serve_router(json!({"providers":{
             "api":{"base_url":format!("{}/gateway/",backend.url),"auth":"none","catalog":{"path":"/v1/models","format":"codex"}}
         },"clients":{"openai":{"provider":"api","format":"codex"}},"routes":[
             {"method":"POST","path":"/v1/models","action":"catalog"},
             {"action":"forward","provider":"api"}
         ]})).await;
-    let client = http_client();
+    let client = common::http_client();
     let query = "q=a%20b&tag=one&tag=two&bare&encoded=%2f";
     let body = "{ \"filter\" : \"all\" }\n";
     let response: Value = client
@@ -826,7 +830,7 @@ async fn native_catalog_envelopes_and_manual_fields_are_preserved() {
     // The entry's native fields are supplied by its author, not synthesized.
     std::fs::write(fixture.root.path().join("models.json"),
         json!({"data":[{"id":"publisher/model","display_name":"Native manual","extensions":{"opaque":[1,2]}}]}).to_string()).unwrap();
-    let gateway = serve_router_in(json!({"providers":{
+    let gateway = common::serve_router_in(json!({"providers":{
         "source":{"base_url":fixture.live_server.url,"auth":"none","catalog":{"path":"/models","format":"openai"}},
         "manual":{"base_url":fixture.manual_server.url,"auth":"none","catalog":{"file":"models.json","format":"openai"}}
     },"clients":{"openai":{"provider":"source"}},"routes":[{"path":"/models","action":"catalog"},{"action":"forward","provider":"source"}]}), fixture.root.path()).await;
@@ -896,7 +900,7 @@ async fn client_adapters_and_catalog_formats_are_isolated_on_the_same_endpoint()
         }
         providers[format] = provider;
     }
-    let gateway = serve_router_in(
+    let gateway = common::serve_router_in(
         json!({"providers":providers,"model_overrides":{"gpt-6-luna":""},"clients":{
             "codex":{"provider":"live"},
             "openai":{"provider":"live"},
@@ -1024,7 +1028,7 @@ fn rejects_missing_or_unknown_catalog_and_route_fields() {
     ] {
         let config = json!({"providers":{"api":{"base_url":"http://localhost","auth":"none"}},
             "routes":[route]});
-        assert!(parse_config(&config, root.path()).is_err());
+        assert!(common::parse_config(&config, root.path()).is_err());
     }
     for settings in [
         json!({"catalog":{"file":"models.json"}}),
@@ -1038,7 +1042,7 @@ fn rejects_missing_or_unknown_catalog_and_route_fields() {
             .unwrap()
             .extend(settings.as_object().unwrap().clone());
         let config = json!({"providers":{"api":provider},"routes":[{"action":"model"}]});
-        assert!(parse_config(&config, root.path()).is_err());
+        assert!(common::parse_config(&config, root.path()).is_err());
     }
 }
 
@@ -1048,7 +1052,7 @@ async fn local_id_shadows_remote_catalog_but_can_inherit_its_metadata() {
     *fixture.live.models.lock().unwrap() = vec![json!({
         "slug":"publisher/model", "base_instructions":"donor instructions", "context_window":12345
     })];
-    let gateway = serve_router_in(json!({"providers":{
+    let gateway = common::serve_router_in(json!({"providers":{
         "live":{"base_url":fixture.live_server.url,"auth":"passthrough","catalog":{"path":"/models","format":"codex"}},
         "manual":{"base_url":fixture.manual_server.url,"auth":"none","catalog":{"file":"models.json","format":"codex"},
             "models":{"publisher/model":{"extends":{"provider":"live","model":"publisher/model"}}}}

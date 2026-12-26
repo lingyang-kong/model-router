@@ -1,18 +1,22 @@
-use std::{collections::BTreeMap, io, time::Duration};
+use std::collections::BTreeMap;
+use std::io;
+use std::time::Duration;
 
-use axum::{
-    Router,
-    body::{Body, Bytes},
-    extract::{State, WebSocketUpgrade, ws::Message},
-    http::StatusCode,
-    response::Response,
-};
+use axum::Router;
+use axum::body::{Body, Bytes};
+use axum::extract::ws::Message;
+use axum::extract::{State, WebSocketUpgrade};
+use axum::http::StatusCode;
+use axum::response::Response;
 use futures_util::{SinkExt, StreamExt, stream};
-use serde_json::{Value, json, value::RawValue};
-use tokio::{sync::mpsc, time::timeout};
-use tokio_tungstenite::{connect_async, tungstenite};
+use serde_json::value::RawValue;
+use serde_json::{Value, json};
+use tokio::sync::mpsc;
+use tokio::time;
+use tokio_tungstenite::tungstenite;
 
-use crate::common::*;
+use crate::common;
+use crate::common::Server;
 
 fn deep_schema() -> String {
     let depth = 140;
@@ -24,7 +28,7 @@ fn deep_schema() -> String {
 }
 
 async fn gateway(upstream: &Server) -> Server {
-    serve_router(json!({
+    common::serve_router(json!({
         "clients": {"codex": {"provider":"api"}, "openai": {"provider":"api"}},
         "providers": {"api": {
             "base_url": upstream.url, "auth": "none", "capabilities": {"websocket": true},
@@ -36,9 +40,9 @@ async fn gateway(upstream: &Server) -> Server {
 }
 
 async fn forwarded_body(body: &str) -> String {
-    let upstream = serve(Router::new().fallback(|bytes: Bytes| async move { bytes })).await;
+    let upstream = common::serve(Router::new().fallback(|bytes: Bytes| async move { bytes })).await;
     let gateway = gateway(&upstream).await;
-    http_client()
+    common::http_client()
         .post(format!("{}/responses", gateway.url))
         .header("originator", "codex_cli_rs")
         .body(body.to_owned())
@@ -93,7 +97,7 @@ async fn marked_http_requests_adapt_collaboration_and_preserve_deep_ordinary_sch
 #[tokio::test]
 async fn marked_websocket_response_create_adapts_collaboration_beside_deep_schema() {
     let (sender, mut receiver) = mpsc::channel(1);
-    let upstream = serve(Router::new().fallback(move |ws: WebSocketUpgrade| {
+    let upstream = common::serve(Router::new().fallback(move |ws: WebSocketUpgrade| {
         let sender = sender.clone();
         async move {
             ws.on_upgrade(move |mut socket| async move {
@@ -106,8 +110,8 @@ async fn marked_websocket_response_create_adapts_collaboration_beside_deep_schem
     }))
     .await;
     let gateway = gateway(&upstream).await;
-    let request = codex_ws_request(&gateway, Some("publisher/model"));
-    let (mut socket, _) = connect_async(request).await.unwrap();
+    let request = common::codex_ws_request(&gateway, Some("publisher/model"));
+    let (mut socket, _) = tokio_tungstenite::connect_async(request).await.unwrap();
     let body = format!(
         r#"{{"type":"response.create","model":"publisher/model","tools":[{},{COLLABORATION}]}}"#,
         ordinary_tool()
@@ -116,7 +120,7 @@ async fn marked_websocket_response_create_adapts_collaboration_beside_deep_schem
         .send(tungstenite::Message::Text(body.into()))
         .await
         .unwrap();
-    let wire = timeout(Duration::from_secs(2), receiver.recv())
+    let wire = time::timeout(Duration::from_secs(2), receiver.recv())
         .await
         .unwrap()
         .unwrap();
@@ -133,7 +137,7 @@ async fn http_response_restoration_preserves_deep_opaque_output() {
         {{"type":"opaque","payload":{deep}}}
     ]}}"#
     );
-    let upstream = serve(
+    let upstream = common::serve(
         Router::new()
             .fallback(|State(body): State<String>| async move {
                 ([("content-type", "application/json")], body)
@@ -142,7 +146,7 @@ async fn http_response_restoration_preserves_deep_opaque_output() {
     )
     .await;
     let gateway = gateway(&upstream).await;
-    let response = http_client()
+    let response = common::http_client()
         .post(format!("{}/responses", gateway.url))
         .header("originator", "codex_cli_rs")
         .body(r#"{"model":"gpt-test","input":[]}"#)
@@ -162,7 +166,7 @@ async fn http_response_restoration_preserves_deep_opaque_output() {
 }
 
 async fn read_open_sse(first: &'static [u8], codex: bool, terminator: &[u8]) -> Vec<u8> {
-    let upstream = serve(Router::new().fallback(move || async move {
+    let upstream = common::serve(Router::new().fallback(move || async move {
         let prefix = stream::once(async move { Ok::<_, io::Error>(Bytes::from_static(first)) });
         Response::builder()
             .header("content-type", "text/event-stream")
@@ -171,13 +175,13 @@ async fn read_open_sse(first: &'static [u8], codex: bool, terminator: &[u8]) -> 
     }))
     .await;
     let gateway = gateway(&upstream).await;
-    let mut request = http_client()
+    let mut request = common::http_client()
         .post(format!("{}/responses", gateway.url))
         .body(r#"{"model":"gpt-test","input":[]}"#);
     if codex {
         request = request.header("originator", "codex_cli_rs");
     }
-    timeout(Duration::from_secs(2), async {
+    time::timeout(Duration::from_secs(2), async {
         let mut response = request.send().await.unwrap().error_for_status().unwrap();
         let mut arrived = Vec::new();
         while !arrived.ends_with(terminator) {

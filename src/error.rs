@@ -1,10 +1,8 @@
 use std::fmt::{self, Display, Formatter};
 
-use axum::{
-    Json,
-    http::StatusCode,
-    response::{IntoResponse, Response},
-};
+use axum::Json;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use serde_json::json;
 
 pub(crate) type Result<T> = std::result::Result<T, Error>;

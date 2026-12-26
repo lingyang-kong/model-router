@@ -1,14 +1,13 @@
 use std::sync::{Arc, Mutex};
 
-use axum::{
-    Json, Router,
-    extract::{Request, State},
-    http::{HeaderMap, StatusCode, Uri},
-    response::{IntoResponse, Response},
-};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
 use serde_json::{Value, json};
 
-use crate::common::*;
+use crate::common;
+use crate::common::Server;
 
 type Requests = Arc<Mutex<Vec<(Uri, HeaderMap)>>>;
 
@@ -55,7 +54,7 @@ async fn catalog_source(State(seen): State<Requests>, request: Request) -> Respo
 
 async fn catalog_server() -> (Server, Requests) {
     let seen = Requests::default();
-    let upstream = serve(
+    let upstream = common::serve(
         Router::new()
             .fallback(catalog_source)
             .with_state(seen.clone()),
@@ -88,7 +87,7 @@ async fn catalog_projection_and_credentials_follow_the_client_on_each_refresh() 
         }});
         source
     };
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "providers": {
             "remote": provider(&upstream, "/remote"),
             "local": local("/local", "vendor/model", "Worker"),
@@ -98,7 +97,7 @@ async fn catalog_projection_and_credentials_follow_the_client_on_each_refresh() 
         "routes": [{"path": "/models", "action": "catalog"}]
     }))
     .await;
-    let client = http_client();
+    let client = common::http_client();
     for (format, reject) in [
         ("codex", false),
         ("openai", false),
@@ -215,11 +214,11 @@ async fn catalog_projection_and_credentials_follow_the_client_on_each_refresh() 
 #[tokio::test]
 async fn catalog_without_a_primary_uses_client_format_and_does_not_forward_client_headers() {
     let (upstream, seen) = catalog_server().await;
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "providers": {"remote": provider(&upstream, "/remote"), "local": provider(&upstream, "/local")},
         "routes": [{"path": "/models", "action": "catalog"}]
     })).await;
-    let response = http_client()
+    let response = common::http_client()
         .get(gateway.url.clone() + "/models")
         .header("anthropic-version", "2023-06-01")
         .bearer_auth("private")
@@ -244,7 +243,7 @@ async fn catalog_without_a_primary_uses_client_format_and_does_not_forward_clien
 #[tokio::test]
 async fn client_provider_and_format_apply_independently_of_catalog_endpoint() {
     let (upstream, seen) = catalog_server().await;
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "providers": {"remote": provider(&upstream, "/remote"), "local": provider(&upstream, "/local")},
         "clients": {
             "openai": {"provider": "remote", "format": "openai"},
@@ -256,7 +255,7 @@ async fn client_provider_and_format_apply_independently_of_catalog_endpoint() {
             {"path": "/responses", "action": "model"}
         ]
     })).await;
-    let client = http_client();
+    let client = common::http_client();
     for path in ["/models", "/another-catalog"] {
         for anthropic in [false, true] {
             let mut request = client

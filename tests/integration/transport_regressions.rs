@@ -1,11 +1,16 @@
-use crate::common::*;
-use axum::{Json, Router, body::Body, extract::Request, http::StatusCode, response::Response};
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::response::Response;
+use axum::{Json, Router};
 use serde_json::{Value, json};
+
+use crate::common;
 
 #[tokio::test]
 async fn explicit_ownership_survives_discovery() {
-    let a = serve(Router::new().fallback(|| async { Json(json!({"provider":"a"})) })).await;
-    let b = serve(Router::new().fallback(|request: Request| async move {
+    let a = common::serve(Router::new().fallback(|| async { Json(json!({"provider":"a"})) })).await;
+    let b = common::serve(Router::new().fallback(|request: Request| async move {
         if request.uri().path() == "/models" {
             Json(json!({"data":[{"id":"worker"}]}))
         } else {
@@ -13,7 +18,7 @@ async fn explicit_ownership_survives_discovery() {
         }
     }))
     .await;
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "clients": {"openai": {"provider": "b"}},
         "providers": {
             "a": {"base_url": a.url, "auth": "none", "models": {"worker": {}}},
@@ -21,7 +26,7 @@ async fn explicit_ownership_survives_discovery() {
         },
         "routes": [{"path": "/models", "action": "catalog"}, {"action": "model"}]
     })).await;
-    let client = http_client();
+    let client = common::http_client();
     let assert_owner = async || {
         let response: Value = client
             .post(format!("{}/responses", gateway.url))
@@ -56,7 +61,7 @@ async fn sse_content_type_is_case_insensitive() {
         }
     });
     let body = format!("data: {event}\n\n");
-    let backend = serve(Router::new().fallback(move || {
+    let backend = common::serve(Router::new().fallback(move || {
         let body = body.clone();
         async move {
             Response::builder()
@@ -66,13 +71,13 @@ async fn sse_content_type_is_case_insensitive() {
         }
     }))
     .await;
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "clients": {"codex": {"provider": "a"}},
         "providers": {"a": {"base_url": backend.url, "auth": "none", "models": {"worker": {}}}},
         "routes": [{"action": "model"}]
     }))
     .await;
-    let response = http_client()
+    let response = common::http_client()
         .post(format!("{}/responses", gateway.url))
         .header("originator", "codex_cli_rs")
         .json(&json!({"model": "worker", "input": [], "stream": true}))

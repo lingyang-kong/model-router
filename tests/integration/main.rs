@@ -1,5 +1,4 @@
-#[path = "../common/mod.rs"]
-mod common;
+//! Exercises the CLI and proxy against local HTTP and WebSocket providers.
 
 mod adapter_regressions;
 mod authentication;
@@ -8,6 +7,7 @@ mod catalog;
 mod catalog_availability;
 mod catalog_clients;
 mod cli;
+mod common;
 mod compaction;
 mod discovery;
 mod http_forwarding;

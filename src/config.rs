@@ -1,26 +1,23 @@
-use std::{
-    borrow::Cow,
-    collections::BTreeMap,
-    env,
-    path::{Path, PathBuf},
-    sync::Arc,
-};
+use std::borrow::Cow;
+use std::collections::BTreeMap;
+use std::env;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use anyhow::{Context, bail};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, Uri};
-use serde::{Deserialize, Deserializer, de::Error as _};
+use serde::de::Error as _;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use url::{Host, Url};
 
-use crate::{
-    adapters::{CatalogFormat, ClientKind},
-    authentication::Authentication,
-    capabilities::Capabilities,
-    catalog::CatalogState,
-    error::{Error, Result},
-    model_overrides::ModelOverrides,
-    protocol::header,
-};
+use crate::adapters::{CatalogFormat, ClientKind};
+use crate::authentication::Authentication;
+use crate::capabilities::Capabilities;
+use crate::catalog::CatalogState;
+use crate::error::{Error, Result};
+use crate::model_overrides::ModelOverrides;
+use crate::protocol::header;
 
 const CONFIG_PATH_ENV: &str = "MODEL_ROUTER_CONFIG";
 const CONFIG_TOML_ENV: &str = "MODEL_ROUTER_CONFIG_TOML";
@@ -232,6 +229,10 @@ impl Route {
     }
 }
 
+/// Provider, client and routing rules for a single router.
+///
+/// Parsing validates the rules. [`Config::check_config`] and [`crate::router()`]
+/// also load the local catalogs needed by those rules.
 pub struct Config {
     pub(crate) providers: BTreeMap<String, Arc<Provider>>,
     pub(crate) model_overrides: ModelOverrides,
@@ -247,6 +248,7 @@ impl Config {
     }
 
     /// Returns the concrete rewrites known so far. Wildcards can match other IDs at runtime.
+    #[must_use]
     pub fn resolved_model_overrides(&self) -> &BTreeMap<String, String> {
         self.model_overrides.resolved()
     }
@@ -255,6 +257,9 @@ impl Config {
         model.map(|id| self.model_overrides.resolve(id)).transpose()
     }
 
+    /// Reads the file named by `MODEL_ROUTER_CONFIG`, falling back to inline
+    /// `MODEL_ROUTER_CONFIG_TOML` only when the file variable is unset.
+    /// Relative catalog paths use the file's directory or the current directory for inline TOML.
     pub fn from_env() -> anyhow::Result<Self> {
         let (text, root) = match env::var_os(CONFIG_PATH_ENV) {
             Some(path) => {
@@ -275,6 +280,8 @@ impl Config {
         Self::from_toml(&text, &root)
     }
 
+    /// Parses TOML using `root` as the base for relative catalog paths.
+    /// Paths beginning with `~/` use the `HOME` environment variable.
     pub fn from_toml(text: &str, root: &Path) -> anyhow::Result<Self> {
         let ConfigDocument {
             mut providers,

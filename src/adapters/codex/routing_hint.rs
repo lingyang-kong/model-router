@@ -1,9 +1,7 @@
 use axum::http::{HeaderMap, HeaderName, HeaderValue};
 
-use crate::{
-    error::{Error, Result},
-    model_overrides::ModelOverrides,
-};
+use crate::error::{Error, Result};
+use crate::model_overrides::ModelOverrides;
 
 pub(super) const ROUTING_HINT_HEADER: HeaderName = HeaderName::from_static("x-codex-routing-hint");
 

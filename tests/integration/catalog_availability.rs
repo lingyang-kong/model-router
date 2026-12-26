@@ -1,16 +1,17 @@
-use std::{io, sync::atomic::Ordering, time::Duration};
+use std::io;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
 
-use axum::{
-    Json, Router,
-    body::{Body, Bytes},
-    extract::Request,
-    http::StatusCode,
-    response::{IntoResponse, Response},
-};
-use futures_util::{StreamExt, future::join_all, stream};
+use axum::body::{Body, Bytes};
+use axum::extract::Request;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use futures_util::{StreamExt, future, stream};
 use serde_json::{Value, json};
 
-use crate::common::*;
+use crate::common;
+use crate::common::{Fixture, Mock};
 
 async fn interrupted_catalog_source(request: Request) -> Response {
     let path = request.uri().path();
@@ -46,8 +47,8 @@ async fn interrupted_catalog_source(request: Request) -> Response {
 }
 
 async fn assert_interrupted_catalog(failure_path: &str, origin: &str, healthy: bool) {
-    let source = serve(Router::new().fallback(interrupted_catalog_source)).await;
-    let gateway = serve_router(json!({"providers":{
+    let source = common::serve(Router::new().fallback(interrupted_catalog_source)).await;
+    let gateway = common::serve_router(json!({"providers":{
             "healthy":{
                 "base_url":source.url,"auth":"none",
                 "catalog":{"path":if healthy { "/healthy" } else { "/hang-body" },"format":"openai"}
@@ -57,7 +58,7 @@ async fn assert_interrupted_catalog(failure_path: &str, origin: &str, healthy: b
                 "catalog":{"path":failure_path,"format":"openai"}
             }
         },"clients":{"openai":{"provider":origin}},"routes":[{"path":"/models","action":"catalog"}]})).await;
-    let client = http_client();
+    let client = common::http_client();
     tokio::time::timeout(Duration::from_secs(5), async {
         let response = client
             .get(gateway.url.clone() + "/models")
@@ -94,15 +95,15 @@ async fn assert_interrupted_catalog(failure_path: &str, origin: &str, healthy: b
 #[tokio::test]
 async fn catalog_body_connection_failures_leave_healthy_sources_available() {
     // Confirm this fixture fails after HTTP 200, exercising body-read handling.
-    let source = serve(Router::new().fallback(interrupted_catalog_source)).await;
-    let response = http_client()
+    let source = common::serve(Router::new().fallback(interrupted_catalog_source)).await;
+    let response = common::http_client()
         .get(source.url.clone() + "/reset-body")
         .send()
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert!(response.bytes().await.is_err());
-    join_all(
+    future::join_all(
         ["healthy", "interrupted"]
             .map(|origin| assert_interrupted_catalog("/reset-body", origin, true)),
     )
@@ -114,7 +115,8 @@ async fn catalog_deadline_covers_waiting_for_headers_and_body() {
     let cases = ["/hang-headers", "/hang-body"]
         .into_iter()
         .flat_map(|path| ["healthy", "interrupted"].map(move |origin| (path, origin)));
-    join_all(cases.map(|(path, origin)| assert_interrupted_catalog(path, origin, true))).await;
+    future::join_all(cases.map(|(path, origin)| assert_interrupted_catalog(path, origin, true)))
+        .await;
 }
 
 #[tokio::test]
@@ -139,7 +141,7 @@ async fn catalog_connection_failures_leave_healthy_and_empty_sources_available()
     let (_socket, offline_url) = offline_endpoint();
     let healthy = Mock::new("healthy", "healthy-model");
     let upstream = healthy.serve().await;
-    let client = http_client();
+    let client = common::http_client();
     for format in ["codex", "openai", "anthropic"] {
         let (array, id) = match format {
             "codex" => ("models", "slug"),
@@ -153,7 +155,7 @@ async fn catalog_connection_failures_leave_healthy_and_empty_sources_available()
                     vec![json!({id:"healthy-model"})]
                 };
                 *healthy.models.lock().unwrap() = models.clone();
-                let gateway = serve_router(json!({"providers":{
+                let gateway = common::serve_router(json!({"providers":{
                         "healthy":{
                             "base_url":upstream.url,"auth":"none",
                             "catalog":{"path":"/models","format":format},
@@ -215,12 +217,12 @@ async fn catalog_connection_failures_leave_healthy_and_empty_sources_available()
 #[tokio::test]
 async fn catalog_errors_when_all_connections_fail() {
     let (_socket, offline_url) = offline_endpoint();
-    let gateway = serve_router(json!({"providers":{
+    let gateway = common::serve_router(json!({"providers":{
             "origin":{"base_url":offline_url,"auth":"none","catalog":{"path":"/models","format":"codex"}},
             "auxiliary":{"base_url":offline_url,"auth":"none","catalog":{"path":"/models","format":"codex"}}
         },"clients":{"openai":{"provider":"origin","format":"codex"}},"routes":[{"path":"/models","action":"catalog"}]})).await;
     assert_eq!(
-        http_client()
+        common::http_client()
             .get(gateway.url.clone() + "/models")
             .send()
             .await
@@ -239,7 +241,7 @@ async fn unavailable_donor_omits_dependent_rows_until_recovery() {
         json!({"models":[{"slug":"dependent"},{"slug":"independent"}]}).to_string(),
     )
     .unwrap();
-    let gateway = serve_router_in(json!({"providers":{
+    let gateway = common::serve_router_in(json!({"providers":{
             "donor":{"base_url":fixture.live_server.url,"auth":"none","catalog":{"path":"/models","format":"codex"}},
             "local":{
                 "base_url":fixture.manual_server.url,"auth":"none",

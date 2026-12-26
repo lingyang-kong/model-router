@@ -1,18 +1,12 @@
-use std::{
-    pin::Pin,
-    task::{Context, Poll},
-};
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
-use crate::{
-    compression,
-    error::{Error, Result as RouterResult},
-    model_overrides::ModelOverrides,
-    protocol::header,
-};
-use axum::{
-    body::{Body, Bytes},
-    http::HeaderMap,
-};
+use crate::compression;
+use crate::error::{Error, Result as RouterResult};
+use crate::model_overrides::ModelOverrides;
+use crate::protocol::header;
+use axum::body::{Body, Bytes};
+use axum::http::HeaderMap;
 use http_body::{Body as HttpBody, Frame, SizeHint};
 use http_body_util::{BodyExt, StreamBody};
 use serde::Deserialize;

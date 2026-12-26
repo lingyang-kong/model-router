@@ -6,11 +6,9 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 
 use super::tools::{self, Object, ToolKind};
-use crate::{
-    capabilities::Capabilities,
-    error::{Error, Result},
-    protocol::{field, header, item_type, value},
-};
+use crate::capabilities::Capabilities;
+use crate::error::{Error, Result};
+use crate::protocol::{field, header, item_type, value};
 
 pub(super) const WS_MARKER: &str = "ws_request_header_x_openai_internal_codex_responses_lite";
 const DEFAULT_NAMESPACE: &str = "functions";

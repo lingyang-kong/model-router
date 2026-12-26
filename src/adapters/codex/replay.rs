@@ -1,18 +1,15 @@
 use std::borrow::Cow;
 
 use serde::Serialize;
-use serde_json::{json, value::RawValue};
+use serde_json::json;
+use serde_json::value::RawValue;
 
-use super::{
-    multiagent,
-    tools::{self, Object, ToolKind},
-};
-use crate::{
-    body,
-    capabilities::Capabilities,
-    error::{Error, Result},
-    protocol::{field, item_type, value},
-};
+use super::multiagent;
+use super::tools::{self, Object, ToolKind};
+use crate::body;
+use crate::capabilities::Capabilities;
+use crate::error::{Error, Result};
+use crate::protocol::{field, item_type, value};
 
 pub(super) fn prepare(bytes: &[u8], capabilities: &Capabilities) -> Result<Option<Vec<u8>>> {
     // Rewriting a dotted collaboration name can introduce a namespace field.

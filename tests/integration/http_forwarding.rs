@@ -1,31 +1,26 @@
-use std::{
-    io::{self, Cursor},
-    sync::Arc,
-    time::Duration,
-};
+use std::io::{self, Cursor};
+use std::sync::Arc;
+use std::time::Duration;
 
 use async_compression::tokio::bufread::ZstdEncoder;
-use axum::{
-    Json, Router,
-    body::{Body, Bytes, to_bytes},
-    extract::{Request, State},
-    http::{HeaderMap, StatusCode},
-    response::Response,
-};
+use axum::body::{self, Body, Bytes};
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::{Json, Router};
 use futures_util::{StreamExt, stream};
 use http_body::Frame;
 use http_body_util::{BodyExt, StreamBody};
 use serde_json::{Value, json};
-use tokio::{
-    io::{AsyncReadExt, BufReader},
-    sync::oneshot,
-    time::timeout,
-};
+use tokio::io::{AsyncReadExt, BufReader};
+use tokio::sync::oneshot;
+use tokio::time;
 
-use crate::common::*;
+use crate::common;
+use crate::common::Server;
 
 async fn gateway(upstream: &Server, routes: Value) -> Server {
-    serve_router(json!({
+    common::serve_router(json!({
         "clients": {
             "codex": {"provider": "api"},
             "openai": {"provider": "api", "format": "codex"}
@@ -41,15 +36,15 @@ async fn gateway(upstream: &Server, routes: Value) -> Server {
 
 #[tokio::test]
 async fn unchanged_head_responses_preserve_representation_length() {
-    let backend = serve(Router::new().fallback(|| async {
+    let backend = common::serve(Router::new().fallback(|| async {
         Response::builder()
             .header("content-length", "12345")
             .body(Body::empty())
             .unwrap()
     }))
     .await;
-    let gateway = forward_to(&backend.url).await;
-    let response = http_client()
+    let gateway = common::forward_to(&backend.url).await;
+    let response = common::http_client()
         .head(gateway.url.clone() + "/file")
         .send()
         .await
@@ -79,11 +74,11 @@ async fn head_response_headers_survive_generic_and_codex_forwarding_for_json_and
             .body(Body::empty())
             .unwrap()
     }
-    let upstream = serve(Router::new().fallback(endpoint)).await;
+    let upstream = common::serve(Router::new().fallback(endpoint)).await;
     let generic_gateway =
         gateway(&upstream, json!([{"action": "forward", "provider": "api"}])).await;
     let codex_gateway = gateway(&upstream, json!([{"action": "model"}])).await;
-    let client = raw_client();
+    let client = common::raw_client();
 
     for path in ["json", "sse"] {
         for codex in [false, true] {
@@ -142,7 +137,7 @@ async fn head_response_headers_survive_generic_and_codex_forwarding_for_json_and
 async fn bodyless_success_responses_preserve_representation_headers() {
     for status in [StatusCode::NO_CONTENT, StatusCode::RESET_CONTENT] {
         for content_type in ["application/json", "text/event-stream"] {
-            let upstream = serve(Router::new().fallback(move || async move {
+            let upstream = common::serve(Router::new().fallback(move || async move {
                 Response::builder()
                     .status(status)
                     .header("content-type", content_type)
@@ -153,7 +148,7 @@ async fn bodyless_success_responses_preserve_representation_headers() {
             }))
             .await;
             let gateway = gateway(&upstream, json!([{"action": "model"}])).await;
-            let response = raw_client()
+            let response = common::raw_client()
                 .get(format!("{}/responses", gateway.url))
                 .header("originator", "codex_cli_rs")
                 .send()
@@ -171,7 +166,7 @@ async fn bodyless_success_responses_preserve_representation_headers() {
 async fn streaming_response() -> (Server, Server, reqwest::Response, oneshot::Sender<()>) {
     let (release, wait) = oneshot::channel();
     let wait = Arc::new(std::sync::Mutex::new(Some(wait)));
-    let upstream = serve(Router::new().fallback(move || {
+    let upstream = common::serve(Router::new().fallback(move || {
         let wait = wait.lock().unwrap().take().unwrap();
         async move {
             let first = stream::once(async { Ok::<_, io::Error>("data: first\n\n") });
@@ -186,9 +181,9 @@ async fn streaming_response() -> (Server, Server, reqwest::Response, oneshot::Se
         }
     }))
     .await;
-    let gateway = forward_to(&upstream.url).await;
-    let response = timeout(Duration::from_secs(2), async {
-        let mut response = http_client()
+    let gateway = common::forward_to(&upstream.url).await;
+    let response = time::timeout(Duration::from_secs(2), async {
+        let mut response = common::http_client()
             .post(format!("{}/responses", gateway.url))
             .json(&json!({"model":"gpt-test","stream":true}))
             .send()
@@ -213,14 +208,14 @@ async fn streams_responses_without_waiting_for_completion() {
 async fn dropping_a_streaming_response_cancels_the_upstream_body() {
     let (_upstream, _gateway, response, mut release) = streaming_response().await;
     drop(response);
-    timeout(Duration::from_secs(2), release.closed())
+    time::timeout(Duration::from_secs(2), release.closed())
         .await
         .expect("upstream body remained open");
 }
 
 #[tokio::test]
 async fn ordinary_compressed_responses_are_forwarded_byte_for_byte() {
-    let encoded = gzip(b"data: first\n\ndata: last\n\n").await;
+    let encoded = common::gzip(b"data: first\n\ndata: last\n\n").await;
     async fn endpoint(State(encoded): State<Vec<u8>>) -> Response {
         let mut response = Response::new(Body::from(encoded));
         response
@@ -231,9 +226,9 @@ async fn ordinary_compressed_responses_are_forwarded_byte_for_byte() {
             .insert("content-type", "text/event-stream".parse().unwrap());
         response
     }
-    let backend = serve(Router::new().fallback(endpoint).with_state(encoded.clone())).await;
-    let gateway = forward_to(&backend.url).await;
-    let response = raw_client()
+    let backend = common::serve(Router::new().fallback(endpoint).with_state(encoded.clone())).await;
+    let gateway = common::forward_to(&backend.url).await;
+    let response = common::raw_client()
         .get(gateway.url.clone() + "/events")
         .send()
         .await
@@ -249,11 +244,13 @@ async fn opaque_requests_forward_before_the_rest_of_the_body_arrives() {
     let arrived = Arc::new(Notify::new());
     async fn receive(State(arrived): State<Arc<Notify>>, request: Request) -> Json<Value> {
         arrived.notify_one();
-        let bytes = to_bytes(request.into_body(), usize::MAX).await.unwrap();
+        let bytes = body::to_bytes(request.into_body(), usize::MAX)
+            .await
+            .unwrap();
         Json(json!({"body":String::from_utf8_lossy(&bytes)}))
     }
-    let backend = serve(Router::new().fallback(receive).with_state(arrived.clone())).await;
-    let gateway = serve_router(json!({
+    let backend = common::serve(Router::new().fallback(receive).with_state(arrived.clone())).await;
+    let gateway = common::serve_router(json!({
         "clients": {"codex": {"provider": "backend"}},
         "providers": {"backend": {"base_url": backend.url, "auth": "none"}},
         "routes": [
@@ -266,14 +263,14 @@ async fn opaque_requests_forward_before_the_rest_of_the_body_arrives() {
         let arrived = arrived.clone();
         let first = Bytes::from_static(b"opaque-prefix|");
         let remaining = futures_util::stream::once(async move {
-            timeout(Duration::from_secs(2), arrived.notified())
+            time::timeout(Duration::from_secs(2), arrived.notified())
                 .await
                 .expect("router waited for the request body before forwarding");
             Ok::<_, std::io::Error>(Bytes::from_static(b"opaque-suffix"))
         });
         let stream = futures_util::stream::once(async move { Ok::<_, std::io::Error>(first) })
             .chain(remaining);
-        let mut request = http_client()
+        let mut request = common::http_client()
             .post(gateway.url.clone() + "/anything")
             .header("originator", "codex_cli_rs");
         if explicit {
@@ -319,7 +316,7 @@ async fn request_bodies_and_checksums_survive_forward_and_model_routes() {
             "checksum": trailer,
         }))
     }
-    let upstream = serve(Router::new().fallback(inspect)).await;
+    let upstream = common::serve(Router::new().fallback(inspect)).await;
     let gateway = gateway(
         &upstream,
         json!([
@@ -362,8 +359,8 @@ async fn request_decompression_uses_the_destination_providers_capabilities() {
             "body": body.to_bytes().to_vec(),
         }))
     }
-    let upstream = serve(Router::new().fallback(inspect)).await;
-    let gateway = serve_router(json!({
+    let upstream = common::serve(Router::new().fallback(inspect)).await;
+    let gateway = common::serve_router(json!({
         "clients": {"codex": {"provider": "default"}, "openai": {"provider": "default"}},
         "providers": {
             "default": {"base_url": upstream.url, "auth": "none"},
@@ -380,7 +377,7 @@ async fn request_decompression_uses_the_destination_providers_capabilities() {
         ],
     }))
     .await;
-    let client = http_client();
+    let client = common::http_client();
 
     for (path, originator, model, decoded) in [
         ("/responses", "codex_cli_rs", "local", true),
@@ -445,7 +442,7 @@ async fn response_body_and_checksum_trailer_survive_forwarding() {
             .insert("trailer", "x-checksum".parse().unwrap());
         response
     }
-    let upstream = serve(Router::new().fallback(respond)).await;
+    let upstream = common::serve(Router::new().fallback(respond)).await;
     let gateway = gateway(&upstream, json!([{"action": "forward", "provider": "api"}])).await;
     let client = reqwest::Client::builder()
         .no_proxy()
@@ -499,9 +496,9 @@ async fn every_connection_field_removes_its_named_request_and_response_headers()
             .insert("x-end-to-end", "kept".parse().unwrap());
         response
     }
-    let upstream = serve(Router::new().fallback(inspect)).await;
+    let upstream = common::serve(Router::new().fallback(inspect)).await;
     let gateway = gateway(&upstream, json!([{"action": "forward", "provider": "api"}])).await;
-    let response = http_client()
+    let response = common::http_client()
         .get(&gateway.url)
         .header("connection", "x-hop-first")
         .header("connection", "x-hop-second")
@@ -541,9 +538,9 @@ async fn rewritten_catalog_drops_stale_integrity_and_trailer_declarations() {
         }
         response
     }
-    let upstream = serve(Router::new().fallback(catalog)).await;
+    let upstream = common::serve(Router::new().fallback(catalog)).await;
     let gateway = gateway(&upstream, json!([{"path": "/models", "action": "catalog"}])).await;
-    let response = http_client()
+    let response = common::http_client()
         .get(format!("{}/models", gateway.url))
         .send()
         .await

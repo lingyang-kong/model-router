@@ -1,28 +1,23 @@
 use std::sync::Arc;
 
-use axum::{
-    extract::Request,
-    http::{Method, Request as HttpRequest},
-    response::Response,
-};
+use axum::extract::Request;
+use axum::http::{Method, Request as HttpRequest};
+use axum::response::Response;
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 
+use super::compaction::{self, RequestPlan};
+use super::prompts::Templates;
 use super::{
-    compaction::{self, RequestPlan},
-    compaction_transport, event, history, lite, multiagent,
-    prompts::Templates,
-    replay, response, tools, websocket,
+    compaction_transport, event, history, lite, multiagent, replay, response, tools, websocket,
 };
-use crate::{
-    adapters::websocket::{WebSocketAction, WebSocketContext},
-    body::BufferedRequest,
-    capabilities::Capabilities,
-    config::Provider,
-    error::{Error, Result},
-    protocol::header,
-    router::RouterState,
-};
+use crate::adapters::websocket::{WebSocketAction, WebSocketContext};
+use crate::body::BufferedRequest;
+use crate::capabilities::Capabilities;
+use crate::config::Provider;
+use crate::error::{Error, Result};
+use crate::protocol::header;
+use crate::router::RouterState;
 
 pub(crate) async fn forward(
     state: &Arc<RouterState>,

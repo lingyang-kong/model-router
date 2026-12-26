@@ -1,32 +1,26 @@
-use std::{
-    collections::VecDeque,
-    pin::Pin,
-    sync::Arc,
-    task::{Context, Poll},
-    time::Duration,
-};
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 use axum::http::{HeaderMap, Method, Request, Uri};
-use futures_util::{
-    FutureExt, Sink, SinkExt, StreamExt,
-    future::{self, BoxFuture, OptionFuture},
-    stream::{FuturesUnordered, SplitSink},
-};
+use futures_util::future::{self, BoxFuture, OptionFuture};
+use futures_util::stream::{FuturesUnordered, SplitSink};
+use futures_util::{FutureExt, Sink, SinkExt, StreamExt};
 use hyper::upgrade::Upgraded as DownstreamUpgraded;
 use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite};
-use tokio_tungstenite::{
-    WebSocketStream,
-    tungstenite::{
-        Message,
-        protocol::{Role, WebSocketConfig},
-    },
-};
+use tokio_tungstenite::WebSocketStream;
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use super::codex;
-use crate::{
-    config::Provider, error::Error, protocol::header, router::RouterState, websocket::Mode,
-};
+use crate::config::Provider;
+use crate::error::Error;
+use crate::protocol::header;
+use crate::router::RouterState;
+use crate::websocket::Mode;
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 

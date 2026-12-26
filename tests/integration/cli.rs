@@ -290,16 +290,17 @@ fn inline_configuration_requires_toml() {
 #[cfg(unix)]
 #[tokio::test]
 async fn sigterm_stops_accepting_and_drains_an_inflight_request() {
-    use std::{sync::Arc, time::Duration};
-    use tokio::{
-        net::TcpStream,
-        sync::Notify,
-        time::{sleep, timeout},
-    };
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::net::TcpStream;
+    use tokio::sync::Notify;
+    use tokio::time;
+
+    use crate::common;
 
     let entered = Arc::new(Notify::new());
     let release = Arc::new(Notify::new());
-    let backend = crate::common::serve(axum::Router::new().fallback({
+    let backend = common::serve(axum::Router::new().fallback({
         let entered = entered.clone();
         let release = release.clone();
         move || {
@@ -321,7 +322,7 @@ async fn sigterm_stops_accepting_and_drains_an_inflight_request() {
     let (mut process, address) = start_router(&config, cache.path()).await;
     let port = url::Url::parse(&address).unwrap().port().unwrap();
     let pending = tokio::spawn(async move {
-        crate::common::http_client()
+        common::http_client()
             .get(address)
             .send()
             .await
@@ -330,7 +331,7 @@ async fn sigterm_stops_accepting_and_drains_an_inflight_request() {
             .await
             .unwrap()
     });
-    timeout(Duration::from_secs(5), entered.notified())
+    time::timeout(Duration::from_secs(5), entered.notified())
         .await
         .unwrap();
     assert!(
@@ -341,9 +342,9 @@ async fn sigterm_stops_accepting_and_drains_an_inflight_request() {
             .unwrap()
             .success()
     );
-    timeout(Duration::from_secs(5), async {
+    time::timeout(Duration::from_secs(5), async {
         while TcpStream::connect(("localhost", port)).await.is_ok() {
-            sleep(Duration::from_millis(10)).await;
+            time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
@@ -351,18 +352,18 @@ async fn sigterm_stops_accepting_and_drains_an_inflight_request() {
     assert!(process.0.try_wait().unwrap().is_none());
     release.notify_one();
     assert_eq!(
-        timeout(Duration::from_secs(5), pending)
+        time::timeout(Duration::from_secs(5), pending)
             .await
             .unwrap()
             .unwrap(),
         "completed"
     );
-    let status = timeout(Duration::from_secs(5), async {
+    let status = time::timeout(Duration::from_secs(5), async {
         loop {
             if let Some(status) = process.0.try_wait().unwrap() {
                 break status;
             }
-            sleep(Duration::from_millis(10)).await;
+            time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await

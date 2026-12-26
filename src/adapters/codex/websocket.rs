@@ -1,18 +1,17 @@
 use std::sync::Arc;
 
-use axum::{http::StatusCode, response::IntoResponse};
+use axum::http::StatusCode;
+use axum::response::IntoResponse;
 use futures_util::FutureExt;
 use serde::Deserialize;
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::{ROUTING_HINT_HEADER, compaction_transport, event, transport};
-use crate::{
-    adapters::websocket::{WebSocketAction, WebSocketContext, WebSocketSwitch},
-    body,
-    error::Error,
-    protocol::field,
-};
+use crate::adapters::websocket::{WebSocketAction, WebSocketContext, WebSocketSwitch};
+use crate::body;
+use crate::error::Error;
+use crate::protocol::field;
 
 #[derive(Deserialize)]
 struct Selector {

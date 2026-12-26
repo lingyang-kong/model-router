@@ -3,14 +3,12 @@ use std::collections::BTreeSet;
 use serde_json::value::RawValue;
 
 use super::tools::{self, Object};
-use crate::{
-    body,
-    capabilities::Capabilities,
-    config::Provider,
-    error::{Error, Result},
-    protocol::{field, item_type},
-    responses_input::Input,
-};
+use crate::body;
+use crate::capabilities::Capabilities;
+use crate::config::Provider;
+use crate::error::{Error, Result};
+use crate::protocol::{field, item_type};
+use crate::responses_input::Input;
 
 // Codex pins the original request effort and records changes in history.
 // https://github.com/openai/codex/blob/main/codex-rs/core/src/session/reasoning_effort.rs

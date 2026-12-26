@@ -1,25 +1,21 @@
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicUsize, Ordering},
-};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::common::{Server, codex_ws_request, http_client, serve, serve_router};
-use axum::{
-    Router,
-    body::to_bytes,
-    extract::{FromRequestParts, Request, State, WebSocketUpgrade, ws::Message},
-    http::StatusCode,
-    response::{IntoResponse, Response},
-};
+use axum::extract::ws::Message;
+use axum::extract::{FromRequestParts, Request, State, WebSocketUpgrade};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::{Router, body};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{Value, json};
 use tokio::io::AsyncReadExt;
-use tokio::time::timeout;
-use tokio_tungstenite::{
-    connect_async,
-    tungstenite::{self, client::IntoClientRequest},
-};
+use tokio::time;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::{self};
+
+use crate::common;
+use crate::common::Server;
 
 type Socket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
@@ -58,7 +54,7 @@ fn websocket_provider(server: &Server, model: &str) -> Value {
 }
 
 async fn connect(request: tungstenite::handshake::client::Request) -> Socket {
-    connect_async(request).await.unwrap().0
+    tokio_tungstenite::connect_async(request).await.unwrap().0
 }
 
 async fn send(socket: &mut Socket, message: tungstenite::Message) {
@@ -75,7 +71,7 @@ async fn recv_json(socket: &mut Socket) -> Value {
 
 async fn turn_body(socket: &mut Socket, body: Value) -> Vec<Value> {
     send_json(socket, body).await;
-    timeout(Duration::from_secs(3), async {
+    time::timeout(Duration::from_secs(3), async {
         let mut events = Vec::new();
         loop {
             let event = recv_json(socket).await;
@@ -99,7 +95,7 @@ async fn turn(socket: &mut Socket, model: &str) -> Vec<Value> {
 }
 
 async fn assert_closed(socket: &mut Socket) {
-    let close = timeout(Duration::from_secs(2), socket.next())
+    let close = time::timeout(Duration::from_secs(2), socket.next())
         .await
         .unwrap()
         .unwrap()
@@ -111,7 +107,7 @@ async fn assert_closed(socket: &mut Socket) {
 async fn upstream_close_racing_opaque_and_pong_frames_ends_session() {
     for eof in [false, true] {
         let close = Arc::new(tokio::sync::Notify::new());
-        let primary = serve(Router::new().fallback({
+        let primary = common::serve(Router::new().fallback({
             let close = Arc::clone(&close);
             move |ws: WebSocketUpgrade| {
                 let close = Arc::clone(&close);
@@ -132,14 +128,14 @@ async fn upstream_close_racing_opaque_and_pong_frames_ends_session() {
             }
         }))
         .await;
-        let gateway = serve_router(json!({
+        let gateway = common::serve_router(json!({
             "clients": {"codex": {"provider": "primary"}},
             "providers":{"primary": websocket_provider(&primary, "primary")},
             "routes":[{"action":"model"}]
         }))
         .await;
         for i in 0..80 {
-            let mut socket = connect(codex_ws_request(&gateway, Some("primary"))).await;
+            let mut socket = connect(common::codex_ws_request(&gateway, Some("primary"))).await;
             let frame = if i % 2 == 0 {
                 tungstenite::Message::Text("opaque frame".into())
             } else {
@@ -147,7 +143,7 @@ async fn upstream_close_racing_opaque_and_pong_frames_ends_session() {
             };
             send(&mut socket, frame).await;
             close.notify_one();
-            let received = timeout(Duration::from_secs(2), socket.next())
+            let received = time::timeout(Duration::from_secs(2), socket.next())
                 .await
                 .expect("session hung after upstream closed");
             if eof {
@@ -183,7 +179,7 @@ async fn active_original_response_loss_after_local_work_ends_session() {
 }
 
 async fn original_response_loss(eof: bool, started: bool, concurrent: bool, stream_ids: bool) {
-    let primary = serve(Router::new().fallback(move |ws: WebSocketUpgrade| async move {
+    let primary = common::serve(Router::new().fallback(move |ws: WebSocketUpgrade| async move {
         ws.on_upgrade(move |mut socket| async move {
             for i in 0..if concurrent { 2 } else { 1 } {
                 let request = socket.recv().await.unwrap().unwrap();
@@ -208,13 +204,13 @@ async fn original_response_loss(eof: bool, started: bool, concurrent: bool, stre
             }
         })
     })).await;
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "providers":{
             "primary": websocket_provider(&primary, "primary")
         },"routes":[{"action":"model"}]
     }))
     .await;
-    let mut socket = connect(codex_ws_request(&gateway, Some("primary"))).await;
+    let mut socket = connect(common::codex_ws_request(&gateway, Some("primary"))).await;
     assert_eq!(
         turn(&mut socket, "missing").await.last().unwrap()["type"],
         "error"
@@ -229,7 +225,7 @@ async fn original_response_loss(eof: bool, started: bool, concurrent: bool, stre
     let mut created = 0;
     let mut completed = 0;
     let mut unrelated_errors = 0;
-    timeout(Duration::from_secs(2), async {
+    time::timeout(Duration::from_secs(2), async {
         loop {
             match socket.next().await {
                 Some(Ok(tungstenite::Message::Text(text))) => {
@@ -273,7 +269,7 @@ async fn idle_upstream_loss_after_local_reply_ends_session() {
     for eof in [false, true] {
         for terminal in [None, Some("response.completed"), Some("error")] {
             let close = Arc::new(tokio::sync::Notify::new());
-            let primary = serve(Router::new().fallback({
+            let primary = common::serve(Router::new().fallback({
                 let close = close.clone();
                 move |ws: WebSocketUpgrade| {
                     let close = close.clone();
@@ -298,12 +294,12 @@ async fn idle_upstream_loss_after_local_reply_ends_session() {
                 }
             }))
             .await;
-            let gateway = serve_router(json!({
+            let gateway = common::serve_router(json!({
                 "providers":{"primary": websocket_provider(&primary, "primary")},
                 "routes":[{"action":"model"}]
             }))
             .await;
-            let mut socket = connect(codex_ws_request(&gateway, Some("primary"))).await;
+            let mut socket = connect(common::codex_ws_request(&gateway, Some("primary"))).await;
             if let Some(terminal) = terminal {
                 assert_eq!(
                     turn(&mut socket, "primary").await.last().unwrap()["type"],
@@ -315,7 +311,7 @@ async fn idle_upstream_loss_after_local_reply_ends_session() {
                 "error"
             );
             close.notify_one();
-            let received = timeout(Duration::from_secs(2), socket.next())
+            let received = time::timeout(Duration::from_secs(2), socket.next())
                 .await
                 .expect("idle upstream loss was hidden after a local reply");
             if eof {
@@ -345,7 +341,7 @@ async fn endpoint(State(state): State<Backend>, request: Request) -> Response {
         .map(|value| value.to_str().unwrap().to_owned());
     if request.headers().contains_key("upgrade") {
         let live = &state.live;
-        timeout(Duration::from_secs(2), async {
+        time::timeout(Duration::from_secs(2), async {
             loop {
                 let closed = live.closed.notified();
                 if live.count.load(Ordering::SeqCst) == 0 {
@@ -364,7 +360,7 @@ async fn endpoint(State(state): State<Backend>, request: Request) -> Response {
                 .map(|value| value.to_str().unwrap().to_owned()),
         );
         if state.handshake != StatusCode::SWITCHING_PROTOCOLS {
-            return crate::common::json_response(
+            return common::json_response(
                 state.handshake,
                 handshake_error(state.handshake),
                 state.handshake == StatusCode::UNAUTHORIZED,
@@ -409,7 +405,9 @@ async fn endpoint(State(state): State<Backend>, request: Request) -> Response {
                 }
             });
     }
-    let bytes = to_bytes(request.into_body(), usize::MAX).await.unwrap();
+    let bytes = body::to_bytes(request.into_body(), usize::MAX)
+        .await
+        .unwrap();
     let body: Value = serde_json::from_slice(&bytes).unwrap();
     state
         .requests
@@ -448,15 +446,15 @@ async fn fixture_with_handshakes(
         "b",
         worker_handshake.unwrap_or(StatusCode::SWITCHING_PROTOCOLS),
     );
-    let first = serve(Router::new().fallback(endpoint).with_state(a.clone())).await;
-    let second = serve(Router::new().fallback(endpoint).with_state(b.clone())).await;
+    let first = common::serve(Router::new().fallback(endpoint).with_state(a.clone())).await;
+    let second = common::serve(Router::new().fallback(endpoint).with_state(b.clone())).await;
     let mut worker = json!({
         "base_url": format!("{}/v1", second.url), "auth": "none", "models": {"worker": {}}
     });
     if worker_handshake.is_some() {
         worker["capabilities"] = json!({"websocket": true});
     }
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "clients": {"codex": {"provider": "primary"}},
         "providers": {
             "primary": {
@@ -480,7 +478,7 @@ async fn fixture_with_handshakes(
 }
 
 fn handshake(f: &Fixture, model: Option<&str>) -> tungstenite::handshake::client::Request {
-    let mut request = codex_ws_request(&f.gateway, model);
+    let mut request = common::codex_ws_request(&f.gateway, model);
     request
         .headers_mut()
         .insert("authorization", "Bearer primary-secret".parse().unwrap());
@@ -575,7 +573,9 @@ async fn raw_unsupported_websocket_preserves_upgrade_rejection() {
         let request = (f.gateway.url.replace("http:", "ws:") + "/raw")
             .into_client_request()
             .unwrap();
-        let tungstenite::Error::Http(response) = connect_async(request).await.unwrap_err() else {
+        let tungstenite::Error::Http(response) =
+            tokio_tungstenite::connect_async(request).await.unwrap_err()
+        else {
             panic!("Expected HTTP rejection for {status}");
         };
         let expected = if status.is_success() {
@@ -600,9 +600,10 @@ async fn initial_auth_and_transient_upgrade_failures_preserve_status() {
         StatusCode::SERVICE_UNAVAILABLE,
     ] {
         let f = fixture(status).await;
-        let tungstenite::Error::Http(response) = connect_async(handshake(&f, Some("worker")))
-            .await
-            .unwrap_err()
+        let tungstenite::Error::Http(response) =
+            tokio_tungstenite::connect_async(handshake(&f, Some("worker")))
+                .await
+                .unwrap_err()
         else {
             panic!("Expected HTTP rejection before upgrade for {status}");
         };
@@ -618,7 +619,9 @@ async fn no_hint_rejects_unsupported_route_fallback_before_upgrade() {
         Some(StatusCode::SWITCHING_PROTOCOLS),
     )
     .await;
-    let tungstenite::Error::Http(response) = connect_async(handshake(&f, None)).await.unwrap_err()
+    let tungstenite::Error::Http(response) = tokio_tungstenite::connect_async(handshake(&f, None))
+        .await
+        .unwrap_err()
     else {
         panic!("Expected HTTP rejection before upgrade");
     };
@@ -646,13 +649,15 @@ async fn client_can_explicitly_retry_http_after_websocket_upgrade_is_rejected() 
     let request = (f.gateway.url.replace("http:", "ws:") + "/raw")
         .into_client_request()
         .unwrap();
-    let tungstenite::Error::Http(response) = connect_async(request).await.unwrap_err() else {
+    let tungstenite::Error::Http(response) =
+        tokio_tungstenite::connect_async(request).await.unwrap_err()
+    else {
         panic!("Expected HTTP rejection before upgrade");
     };
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert!(f.b.requests.lock().unwrap().is_empty());
 
-    let response = http_client()
+    let response = common::http_client()
         .post(format!("{}/responses", f.gateway.url))
         .header("originator", "codex_cli_rs")
         .json(&json!({"model":"worker","input":[]}))
@@ -680,9 +685,10 @@ async fn opted_in_upgrade_failures_preserve_errors_on_fresh_and_reused_sockets()
         } else {
             status
         };
-        let tungstenite::Error::Http(response) = connect_async(handshake(&f, Some("worker")))
-            .await
-            .unwrap_err()
+        let tungstenite::Error::Http(response) =
+            tokio_tungstenite::connect_async(handshake(&f, Some("worker")))
+                .await
+                .unwrap_err()
         else {
             panic!("Expected HTTP rejection before upgrade for {status}");
         };
@@ -718,13 +724,15 @@ async fn http_default_closes_reused_socket_and_rejects_initial_upgrade() {
     assert_eq!(f.b.upgrades.load(Ordering::Relaxed), 0);
     assert!(f.b.requests.lock().unwrap().is_empty());
     let request = handshake(&f, Some("worker"));
-    let tungstenite::Error::Http(response) = connect_async(request).await.unwrap_err() else {
+    let tungstenite::Error::Http(response) =
+        tokio_tungstenite::connect_async(request).await.unwrap_err()
+    else {
         panic!("Expected HTTP rejection before upgrade");
     };
     assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
     assert_eq!(f.b.upgrades.load(Ordering::Relaxed), 0);
     assert!(f.b.requests.lock().unwrap().is_empty());
-    let response = http_client()
+    let response = common::http_client()
         .post(format!("{}/responses", f.gateway.url))
         .header("originator", "codex_cli_rs")
         .json(&json!({"model":"worker","input":[]}))
@@ -774,7 +782,7 @@ async fn pipelined_local_error_survives_following_provider_switch() {
     ] {
         send_json(&mut socket, body).await;
     }
-    let (error, completed) = timeout(Duration::from_secs(3), async {
+    let (error, completed) = time::timeout(Duration::from_secs(3), async {
         let mut error = None;
         let mut completed = None;
         while error.is_none() || completed.is_none() {
@@ -802,7 +810,7 @@ async fn local_summary_finishes_during_switched_handshake() {
     let summary_release = Arc::new(tokio::sync::Notify::new());
     let switch_started = Arc::new(tokio::sync::Notify::new());
     let switch_release = Arc::new(tokio::sync::Notify::new());
-    let primary = serve(Router::new().fallback({
+    let primary = common::serve(Router::new().fallback({
         let summary_started = Arc::clone(&summary_started);
         let summary_release = Arc::clone(&summary_release);
         move |request: Request| {
@@ -826,7 +834,7 @@ async fn local_summary_finishes_during_switched_handshake() {
             }
         }
     })).await;
-    let worker = serve(Router::new().fallback({
+    let worker = common::serve(Router::new().fallback({
         let switch_started = Arc::clone(&switch_started);
         let switch_release = Arc::clone(&switch_release);
         move |ws: WebSocketUpgrade| {
@@ -849,7 +857,7 @@ async fn local_summary_finishes_during_switched_handshake() {
         }
     }))
     .await;
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "clients": {"codex": {"provider": "primary"}},
         "providers":{
             "primary":{"base_url":primary.url,"auth":"none","models":{"primary":{}},"capabilities":{"websocket":true,"compaction_trigger":false}},
@@ -858,7 +866,7 @@ async fn local_summary_finishes_during_switched_handshake() {
         "routes":[{"action":"model"}]
     }))
     .await;
-    let mut socket = connect(codex_ws_request(&gateway, Some("primary"))).await;
+    let mut socket = connect(common::codex_ws_request(&gateway, Some("primary"))).await;
     send_json(
         &mut socket,
         json!({
@@ -870,7 +878,7 @@ async fn local_summary_finishes_during_switched_handshake() {
         }),
     )
     .await;
-    timeout(Duration::from_secs(2), summary_started.notified())
+    time::timeout(Duration::from_secs(2), summary_started.notified())
         .await
         .expect("summary did not start");
     send_json(
@@ -878,11 +886,11 @@ async fn local_summary_finishes_during_switched_handshake() {
         json!({"type":"response.create","model":"worker","stream_id":"switched","input":[]}),
     )
     .await;
-    timeout(Duration::from_secs(2), switch_started.notified())
+    time::timeout(Duration::from_secs(2), switch_started.notified())
         .await
         .expect("switched handshake did not start");
     summary_release.notify_one();
-    timeout(Duration::from_secs(2), async {
+    time::timeout(Duration::from_secs(2), async {
         loop {
             let event = recv_json(&mut socket).await;
             assert_ne!(event["type"], "error", "{event}");
@@ -895,7 +903,7 @@ async fn local_summary_finishes_during_switched_handshake() {
     .await
     .expect("summary was lost or blocked during switched handshake");
     switch_release.notify_one();
-    let event = timeout(Duration::from_secs(2), recv_json(&mut socket))
+    let event = time::timeout(Duration::from_secs(2), recv_json(&mut socket))
         .await
         .unwrap();
     assert_eq!(event["type"], "response.completed");
@@ -908,7 +916,7 @@ async fn requests_buffered_during_switch_are_delivered_once_in_order() {
     let release = Arc::new(tokio::sync::Notify::new());
     let upgrades = Arc::new(AtomicUsize::new(0));
     let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
-    let primary = serve(Router::new().fallback(|ws: WebSocketUpgrade| async move {
+    let primary = common::serve(Router::new().fallback(|ws: WebSocketUpgrade| async move {
         ws.on_upgrade(|mut socket| async move {
             while let Some(Ok(message)) = socket.recv().await {
                 if let Message::Close(frame) = message {
@@ -919,7 +927,7 @@ async fn requests_buffered_during_switch_are_delivered_once_in_order() {
         })
     }))
     .await;
-    let worker = serve(Router::new().fallback({
+    let worker = common::serve(Router::new().fallback({
         let started = Arc::clone(&started);
         let release = Arc::clone(&release);
         let upgrades = Arc::clone(&upgrades);
@@ -952,7 +960,7 @@ async fn requests_buffered_during_switch_are_delivered_once_in_order() {
         }
     }))
     .await;
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "clients": {"codex": {"provider": "primary"}},
         "providers":{
             "primary": websocket_provider(&primary, "primary"),
@@ -961,13 +969,13 @@ async fn requests_buffered_during_switch_are_delivered_once_in_order() {
         "routes":[{"action":"model"}]
     }))
     .await;
-    let mut socket = connect(codex_ws_request(&gateway, Some("primary"))).await;
+    let mut socket = connect(common::codex_ws_request(&gateway, Some("primary"))).await;
     send_json(
         &mut socket,
         json!({"type":"response.create","model":"worker","stream_id":"first","input":[]}),
     )
     .await;
-    timeout(Duration::from_secs(2), started.notified())
+    time::timeout(Duration::from_secs(2), started.notified())
         .await
         .expect("switched handshake did not start");
     for id in ["second", "third"] {
@@ -978,7 +986,7 @@ async fn requests_buffered_during_switch_are_delivered_once_in_order() {
         .await;
     }
     release.notify_one();
-    let received = timeout(Duration::from_secs(2), async {
+    let received = time::timeout(Duration::from_secs(2), async {
         let mut ids = Vec::new();
         while ids.len() < 3 {
             let event = recv_json(&mut socket).await;
@@ -1009,7 +1017,7 @@ async fn requests_buffered_during_switch_are_delivered_once_in_order() {
 async fn partly_written_response_survives_provider_switch() {
     let send_response = Arc::new(tokio::sync::Notify::new());
     let switched = Arc::new(tokio::sync::Notify::new());
-    let primary = serve(Router::new().fallback({
+    let primary = common::serve(Router::new().fallback({
         let send_response = Arc::clone(&send_response);
         move |ws: WebSocketUpgrade| {
             let send_response = Arc::clone(&send_response);
@@ -1025,7 +1033,7 @@ async fn partly_written_response_survives_provider_switch() {
         }
     }))
     .await;
-    let worker = serve(Router::new().fallback({
+    let worker = common::serve(Router::new().fallback({
         let switched = Arc::clone(&switched);
         move |ws: WebSocketUpgrade| {
             let switched = Arc::clone(&switched);
@@ -1043,7 +1051,7 @@ async fn partly_written_response_survives_provider_switch() {
         }
     }))
     .await;
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "providers":{
             "primary": websocket_provider(&primary, "primary"),
             "worker": websocket_provider(&worker, "worker")
@@ -1051,9 +1059,9 @@ async fn partly_written_response_survives_provider_switch() {
         "routes":[{"action":"model"}]
     }))
     .await;
-    let mut socket = connect(codex_ws_request(&gateway, Some("primary"))).await;
+    let mut socket = connect(common::codex_ws_request(&gateway, Some("primary"))).await;
     send_response.notify_one();
-    timeout(Duration::from_secs(10), async {
+    time::timeout(Duration::from_secs(10), async {
         let mut header = [0; 10];
         socket.get_mut().read_exact(&mut header).await.unwrap();
         assert_eq!(&header[..2], &[0x82, 127]);
@@ -1084,7 +1092,7 @@ async fn blocked_upstream_write_allows_local_reply_and_preserves_request_order()
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let (received, mut frames) = tokio::sync::mpsc::unbounded_channel();
-    let primary = serve(Router::new().fallback({
+    let primary = common::serve(Router::new().fallback({
         let started = Arc::clone(&started);
         let release = Arc::clone(&release);
         move |ws: WebSocketUpgrade| {
@@ -1107,17 +1115,17 @@ async fn blocked_upstream_write_allows_local_reply_and_preserves_request_order()
         }
     }))
     .await;
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "providers":{"primary": websocket_provider(&primary, "primary")},
         "routes":[{"action":"model"}]
     }))
     .await;
-    let mut socket = connect(codex_ws_request(&gateway, Some("primary"))).await;
-    timeout(Duration::from_secs(2), started.notified())
+    let mut socket = connect(common::codex_ws_request(&gateway, Some("primary"))).await;
+    time::timeout(Duration::from_secs(2), started.notified())
         .await
         .unwrap();
     let size = 16 * 1024 * 1024;
-    timeout(Duration::from_secs(10), async {
+    time::timeout(Duration::from_secs(10), async {
         for byte in [1, 2] {
             send(
                 &mut socket,
@@ -1149,7 +1157,7 @@ async fn provider_switch_cancels_blocked_old_writes_and_preserves_later_requests
     let worker_started = Arc::new(tokio::sync::Notify::new());
     let release_worker = Arc::new(tokio::sync::Notify::new());
     let requests = Arc::new(Mutex::new(Vec::new()));
-    let primary = serve(Router::new().fallback({
+    let primary = common::serve(Router::new().fallback({
         let old_started = Arc::clone(&old_started);
         let release_old = Arc::clone(&release_old);
         move |ws: WebSocketUpgrade| {
@@ -1167,7 +1175,7 @@ async fn provider_switch_cancels_blocked_old_writes_and_preserves_later_requests
         }
     }))
     .await;
-    let worker = serve(Router::new().fallback({
+    let worker = common::serve(Router::new().fallback({
         let worker_started = Arc::clone(&worker_started);
         let release_worker = Arc::clone(&release_worker);
         let requests = Arc::clone(&requests);
@@ -1197,7 +1205,7 @@ async fn provider_switch_cancels_blocked_old_writes_and_preserves_later_requests
         }
     }))
     .await;
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "providers":{
             "primary": websocket_provider(&primary, "primary"),
             "worker": websocket_provider(&worker, "worker")
@@ -1205,13 +1213,13 @@ async fn provider_switch_cancels_blocked_old_writes_and_preserves_later_requests
         "routes":[{"action":"model"}]
     }))
     .await;
-    let mut socket = connect(codex_ws_request(&gateway, Some("primary"))).await;
-    timeout(Duration::from_secs(2), old_started.notified())
+    let mut socket = connect(common::codex_ws_request(&gateway, Some("primary"))).await;
+    time::timeout(Duration::from_secs(2), old_started.notified())
         .await
         .unwrap();
 
     let size = 16 * 1024 * 1024;
-    timeout(Duration::from_secs(10), async {
+    time::timeout(Duration::from_secs(10), async {
         for byte in [1, 2] {
             send(
                 &mut socket,
@@ -1224,7 +1232,7 @@ async fn provider_switch_cancels_blocked_old_writes_and_preserves_later_requests
             json!({"type":"response.create","model":"worker","stream_id":"first","input":[]}),
         )
         .await;
-        timeout(Duration::from_secs(3), worker_started.notified())
+        time::timeout(Duration::from_secs(3), worker_started.notified())
             .await
             .expect("provider switch waited for the old upstream to read");
 
@@ -1256,7 +1264,7 @@ async fn downstream_close_cancels_blocked_initial_and_switched_upstream_writes()
     for switched in [false, true] {
         let started = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        let primary = serve(Router::new().fallback(|ws: WebSocketUpgrade| async move {
+        let primary = common::serve(Router::new().fallback(|ws: WebSocketUpgrade| async move {
             ws.on_upgrade(|mut socket| async move {
                 while let Some(Ok(message)) = socket.recv().await {
                     if message == Message::Close(None) {
@@ -1266,7 +1274,7 @@ async fn downstream_close_cancels_blocked_initial_and_switched_upstream_writes()
             })
         }))
         .await;
-        let worker = serve(Router::new().fallback({
+        let worker = common::serve(Router::new().fallback({
             let started = Arc::clone(&started);
             let release = Arc::clone(&release);
             move |ws: WebSocketUpgrade| {
@@ -1282,7 +1290,7 @@ async fn downstream_close_cancels_blocked_initial_and_switched_upstream_writes()
             }
         }))
         .await;
-        let gateway = serve_router(json!({
+        let gateway = common::serve_router(json!({
             "clients":{"codex":{"provider":"primary"}},
             "providers":{
                 "primary": websocket_provider(&primary, "primary"),
@@ -1291,7 +1299,7 @@ async fn downstream_close_cancels_blocked_initial_and_switched_upstream_writes()
             "routes":[{"action":"model"}]
         }))
         .await;
-        let mut socket = connect(codex_ws_request(
+        let mut socket = connect(common::codex_ws_request(
             &gateway,
             if switched {
                 Some("primary")
@@ -1300,14 +1308,14 @@ async fn downstream_close_cancels_blocked_initial_and_switched_upstream_writes()
             },
         ))
         .await;
-        timeout(Duration::from_secs(3), send_json(&mut socket, json!({"type":"response.create","model":"worker","input":[],"padding":"x".repeat(16 * 1024 * 1024)})))
+        time::timeout(Duration::from_secs(3), send_json(&mut socket, json!({"type":"response.create","model":"worker","input":[],"padding":"x".repeat(16 * 1024 * 1024)})))
             .await
             .unwrap();
-        timeout(Duration::from_secs(2), started.notified())
+        time::timeout(Duration::from_secs(2), started.notified())
             .await
             .unwrap();
         send(&mut socket, tungstenite::Message::Close(None)).await;
-        let closed = timeout(Duration::from_secs(2), socket.next())
+        let closed = time::timeout(Duration::from_secs(2), socket.next())
             .await
             .expect("client Close was blocked by upstream write");
         assert!(matches!(closed, Some(Ok(tungstenite::Message::Close(_)))));
@@ -1320,7 +1328,7 @@ async fn downstream_close_cancels_pending_switched_handshake() {
     let started = Arc::new(tokio::sync::Notify::new());
     let release = Arc::new(tokio::sync::Notify::new());
     let requests = Arc::new(AtomicUsize::new(0));
-    let primary = serve(Router::new().fallback(|ws: WebSocketUpgrade| async move {
+    let primary = common::serve(Router::new().fallback(|ws: WebSocketUpgrade| async move {
         ws.on_upgrade(|mut socket| async move {
             while let Some(Ok(message)) = socket.recv().await {
                 if matches!(message, Message::Close(_)) {
@@ -1330,7 +1338,7 @@ async fn downstream_close_cancels_pending_switched_handshake() {
         })
     }))
     .await;
-    let worker = serve(Router::new().fallback({
+    let worker = common::serve(Router::new().fallback({
         let started = Arc::clone(&started);
         let release = Arc::clone(&release);
         let requests = Arc::clone(&requests);
@@ -1350,7 +1358,7 @@ async fn downstream_close_cancels_pending_switched_handshake() {
         }
     }))
     .await;
-    let gateway = serve_router(json!({
+    let gateway = common::serve_router(json!({
         "clients": {"codex": {"provider": "primary"}},
         "providers":{
             "primary": websocket_provider(&primary, "primary"),
@@ -1359,17 +1367,17 @@ async fn downstream_close_cancels_pending_switched_handshake() {
         "routes":[{"action":"model"}]
     }))
     .await;
-    let mut socket = connect(codex_ws_request(&gateway, Some("primary"))).await;
+    let mut socket = connect(common::codex_ws_request(&gateway, Some("primary"))).await;
     send_json(
         &mut socket,
         json!({"type":"response.create","model":"worker","input":[]}),
     )
     .await;
-    timeout(Duration::from_secs(2), started.notified())
+    time::timeout(Duration::from_secs(2), started.notified())
         .await
         .expect("switched handshake did not start");
     send(&mut socket, tungstenite::Message::Close(None)).await;
-    let closed = timeout(Duration::from_secs(2), socket.next())
+    let closed = time::timeout(Duration::from_secs(2), socket.next())
         .await
         .expect("downstream close was blocked by handshake");
     assert!(

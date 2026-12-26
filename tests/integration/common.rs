@@ -1,27 +1,24 @@
-use std::{
-    path::Path,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicU16, Ordering},
-    },
-};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::{Arc, Mutex};
 
 use async_compression::tokio::bufread::GzipEncoder;
-use axum::{
-    Json, Router,
-    body::{Body, Bytes, to_bytes},
-    extract::{
-        FromRequestParts, Request, State, WebSocketUpgrade,
-        ws::{Message, WebSocket},
-    },
-    http::{StatusCode, header},
-    response::{IntoResponse, Response},
-};
-use model_router::{Config, router};
+use axum::body::{self, Body, Bytes};
+use axum::extract::ws::{Message, WebSocket};
+use axum::extract::{FromRequestParts, Request, State, WebSocketUpgrade};
+use axum::http::{HeaderMap, StatusCode, header};
+use axum::response::{IntoResponse, Response};
+use axum::{Json, Router};
+use model_router::Config;
+use reqwest::{Client, Response as HttpClientResponse};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-use tokio::{io::AsyncReadExt, net::TcpListener, task::JoinHandle};
-use tokio_tungstenite::tungstenite::{self, client::IntoClientRequest};
+use tokio::io::AsyncReadExt;
+use tokio::net::TcpListener;
+use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::tungstenite::handshake::client::Request as WebSocketRequest;
 
 pub(crate) struct Server {
     pub(crate) url: String,
@@ -45,12 +42,12 @@ pub(crate) async fn serve(state: Router) -> Server {
     }
 }
 
-pub(crate) fn http_client() -> reqwest::Client {
-    reqwest::Client::builder().no_proxy().build().unwrap()
+pub(crate) fn http_client() -> Client {
+    Client::builder().no_proxy().build().unwrap()
 }
 
-pub(crate) fn raw_client() -> reqwest::Client {
-    reqwest::Client::builder()
+pub(crate) fn raw_client() -> Client {
+    Client::builder()
         .no_proxy()
         .no_gzip()
         .no_deflate()
@@ -66,7 +63,7 @@ pub(crate) fn parse_config(document: &Value, root: &Path) -> anyhow::Result<Conf
 
 pub(crate) async fn serve_router_in(document: Value, root: &Path) -> Server {
     let config = parse_config(&document, root).unwrap();
-    serve(router(config).unwrap()).await
+    serve(model_router::router(config).unwrap()).await
 }
 
 pub(crate) async fn serve_router(document: Value) -> Server {
@@ -81,10 +78,7 @@ pub(crate) async fn forward_to(url: &str) -> Server {
     .await
 }
 
-pub(crate) fn codex_ws_request(
-    server: &Server,
-    model: Option<&str>,
-) -> tungstenite::handshake::client::Request {
+pub(crate) fn codex_ws_request(server: &Server, model: Option<&str>) -> WebSocketRequest {
     let mut request = (server.url.replace("http:", "ws:") + "/responses")
         .into_client_request()
         .unwrap();
@@ -175,12 +169,12 @@ async fn mock(State(state): State<Mock>, request: Request) -> Response {
         let headers = parts.headers;
         return upgrade.on_upgrade(move |socket| echo(socket, state, headers));
     }
-    let bytes = to_bytes(body, usize::MAX).await.unwrap();
+    let bytes = body::to_bytes(body, usize::MAX).await.unwrap();
     let headers = parts
         .headers
         .iter()
         .filter_map(|(name, value)| Some((name.as_str(), value.to_str().ok()?)))
-        .collect::<std::collections::BTreeMap<_, _>>();
+        .collect::<BTreeMap<_, _>>();
     let seen = json!({
         "provider": state.name, "path": parts.uri.path(), "query": parts.uri.query(),
         "body": String::from_utf8_lossy(&bytes), "headers": headers
@@ -210,7 +204,7 @@ async fn mock(State(state): State<Mock>, request: Request) -> Response {
     Json(seen).into_response()
 }
 
-async fn echo(mut socket: WebSocket, state: Mock, headers: axum::http::HeaderMap) {
+async fn echo(mut socket: WebSocket, state: Mock, headers: HeaderMap) {
     while let Some(Ok(message)) = socket.recv().await {
         let bytes = match message {
             Message::Text(text) => Bytes::from(text),
@@ -240,10 +234,10 @@ pub(crate) struct Fixture {
     pub(crate) routed: Server,
     pub(crate) live_server: Server,
     pub(crate) manual_server: Server,
-    pub(crate) client: reqwest::Client,
+    pub(crate) client: Client,
 }
 
-pub(crate) fn ws_request(url: String, provider: &str) -> tungstenite::handshake::client::Request {
+pub(crate) fn ws_request(url: String, provider: &str) -> WebSocketRequest {
     let mut request = url.into_client_request().unwrap();
     request
         .headers_mut()
@@ -293,7 +287,7 @@ impl Fixture {
         }
     }
 
-    pub(crate) async fn post(&self, provider: &str, model: &str) -> reqwest::Response {
+    pub(crate) async fn post(&self, provider: &str, model: &str) -> HttpClientResponse {
         self.client
             .post(format!("{}/v1/responses", self.routed.url))
             .header("x-route-provider", provider)
