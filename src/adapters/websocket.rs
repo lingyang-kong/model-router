@@ -7,9 +7,9 @@ use std::{
 };
 
 use axum::http::{HeaderMap, Method, Request, Uri};
-use futures_util::{FutureExt, Sink, SinkExt, StreamExt, future::poll_fn};
 use futures_util::{
-    future::BoxFuture,
+    FutureExt, Sink, SinkExt, StreamExt,
+    future::{self, BoxFuture, OptionFuture},
     stream::{FuturesUnordered, SplitSink},
 };
 use hyper::upgrade::Upgraded as DownstreamUpgraded;
@@ -24,8 +24,9 @@ use tokio_tungstenite::{
 };
 
 use super::codex;
-use crate::protocol::header;
-use crate::{config::Provider, error::Error, router::RouterState};
+use crate::{
+    config::Provider, error::Error, protocol::header, router::RouterState, websocket::Mode,
+};
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -54,7 +55,7 @@ impl WebSocketContext {
             header::SEC_WEBSOCKET_KEY,
             tokio_tungstenite::tungstenite::handshake::client::generate_key()
                 .parse()
-                .unwrap(),
+                .expect("generated WebSocket key is a valid header value"),
         );
         crate::websocket::connect(
             &self.state,
@@ -62,7 +63,7 @@ impl WebSocketContext {
             self.origin.as_ref(),
             &parts,
             reqwest::Body::from(Vec::new()),
-            true,
+            Mode::Adapted,
         )
         .await
     }
@@ -135,7 +136,7 @@ pub(crate) async fn relay(
                     message => pending.push_back(message),
                 }
             }
-            action = async { preparation.as_mut().unwrap().await }, if preparation.is_some() => {
+            Some(action) = OptionFuture::from(preparation.as_mut()) => {
                 preparation = None;
                 match action {
                     WebSocketAction::Forward(message) => outbound.push_back(message),
@@ -143,33 +144,49 @@ pub(crate) async fn relay(
                     WebSocketAction::Switch(change) => {
                         outbound.clear();
                         upstream_writing = false;
-                        drop(upstream_sink.take().unwrap());
-                        drop(upstream_stream.take().unwrap());
+                        upstream_sink = None;
+                        upstream_stream = None;
                         replacing = Some(*change);
                     }
                 }
             }
-            result = poll_fn(|cx| poll_write(upstream_sink.as_mut().unwrap(), &mut outbound, &mut upstream_writing, cx)),
+            result = future::poll_fn(|cx| poll_write(
+                upstream_sink
+                    .as_mut()
+                    .expect("upstream sink exists while its write branch is enabled"),
+                &mut outbound,
+                &mut upstream_writing,
+                cx,
+            )),
                 if upstream_sink.is_some() && (upstream_writing || !outbound.is_empty()) => {
                 if result.is_err() { return; }
             }
-            incoming = async { upstream_stream.as_mut().unwrap().next().await },
-                if upstream_stream.is_some() && outgoing.is_empty() && !downstream_writing => {
+            Some(incoming) = OptionFuture::from(upstream_stream.as_mut().map(StreamExt::next)),
+                if outgoing.is_empty() && !downstream_writing => {
                 match incoming {
                     Some(Ok(close @ Message::Close(_))) => {
-                        finish_close(upstream_sink.as_mut().unwrap(), &mut downstream_sink, close).await;
+                        finish_close(
+                            upstream_sink
+                                .as_mut()
+                                .expect("upstream sink exists while its stream is readable"),
+                            &mut downstream_sink,
+                            close,
+                        )
+                        .await;
                         return;
                     }
                     Some(Ok(Message::Ping(_))) => {}
                     Some(Ok(message)) => {
-                        let encrypted = context.provider.capabilities.encrypted_agent_message == Some(true);
+                        let encrypted = context.provider.capabilities.supports_encrypted_agent_messages();
                         outgoing.push_back(codex::adapt_websocket_response(message, encrypted));
                     }
                     _ => return,
                 }
             }
-            result = async { replacing.as_mut().unwrap().opening.as_mut().await }, if replacing.is_some() => {
-                let change = replacing.take().unwrap();
+            Some(result) = OptionFuture::from(replacing.as_mut().map(|change| &mut change.opening)) => {
+                let change = replacing
+                    .take()
+                    .expect("only a pending switch can complete its handshake");
                 match result {
                     Ok(connection) => {
                         let socket = WebSocketStream::from_raw_socket(connection, Role::Client, Some(config)).await;
@@ -186,7 +203,12 @@ pub(crate) async fn relay(
                 }
             }
             Some(messages) = jobs.next(), if !jobs.is_empty() && !ending && outgoing.is_empty() && !downstream_writing => outgoing.extend(messages),
-            result = poll_fn(|cx| poll_write(&mut downstream_sink, &mut outgoing, &mut downstream_writing, cx)),
+            result = future::poll_fn(|cx| poll_write(
+                &mut downstream_sink,
+                &mut outgoing,
+                &mut downstream_writing,
+                cx,
+            )),
                 if downstream_writing || !outgoing.is_empty() => {
                 if result.is_err() { return; }
             }
@@ -205,7 +227,9 @@ fn poll_write<S: Sink<Message> + Unpin>(
     if !*started {
         match Pin::new(&mut *sink).poll_ready(cx) {
             Poll::Ready(Ok(())) => {
-                let message = messages.pop_front().unwrap();
+                let message = messages.pop_front().expect(
+                    "write branch is enabled only while a message is queued or a write is active",
+                );
                 Pin::new(&mut *sink).start_send(message)?;
                 *started = true;
             }
@@ -242,6 +266,7 @@ async fn finish_close<S, D>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures_util::future;
 
     #[tokio::test]
     async fn queued_writes_resume_after_cancellation_without_duplicates() {
@@ -262,7 +287,7 @@ mod tests {
         let mut outgoing = VecDeque::from(expected.clone());
         let mut started = false;
         assert!(
-            futures_util::poll!(poll_fn(|cx| poll_write(
+            futures_util::poll!(future::poll_fn(|cx| poll_write(
                 &mut sink,
                 &mut outgoing,
                 &mut started,
@@ -276,9 +301,11 @@ mod tests {
             tokio::join!(
                 async {
                     while started || !outgoing.is_empty() {
-                        poll_fn(|cx| poll_write(&mut sink, &mut outgoing, &mut started, cx))
-                            .await
-                            .unwrap();
+                        future::poll_fn(|cx| {
+                            poll_write(&mut sink, &mut outgoing, &mut started, cx)
+                        })
+                        .await
+                        .unwrap();
                     }
                 },
                 async {

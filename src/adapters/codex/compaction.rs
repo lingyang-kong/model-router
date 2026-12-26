@@ -6,17 +6,26 @@ use std::{
 };
 
 use super::{
-    RequestPlan, Templates, error_code, event,
-    tools::{Object, array, encode, text},
+    prompts::Templates,
+    tools::{self, Object},
 };
-use crate::error::{Error, Result};
-use crate::protocol::{field, item_type, pointer, role, value};
+use crate::{
+    error::{Error, Result},
+    protocol::{field, item_type, value},
+};
 
+const FULL_HISTORY_REQUIRED: &str = "Synthetic compaction requires the complete input history";
 const MARKER: &str = "model-router:compaction:v1:";
 const SYNTHETIC_RESPONSE_PREFIX: &str = "resp_model_router_";
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Copy, Clone, PartialEq)]
+pub(super) enum RequestPlan {
+    Forward(Option<Vec<u8>>),
+    Summary(SummaryRequest),
+    Replay(&'static str),
+}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
 pub(super) enum Mode {
     Native,
     Text,
@@ -50,16 +59,16 @@ pub(super) struct SummaryRequest {
 }
 
 #[derive(Serialize)]
-struct SummaryBody<'a> {
+struct SummaryBody<'history> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    model: Option<&'a str>,
+    model: Option<&'history str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    instructions: Option<&'a RawValue>,
+    instructions: Option<&'history RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning: Option<&'a RawValue>,
+    reasoning: Option<&'history RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    max_output_tokens: Option<&'a RawValue>,
-    input: Vec<&'a RawValue>,
+    max_output_tokens: Option<&'history RawValue>,
+    input: Vec<&'history RawValue>,
     stream: bool,
     store: bool,
     tools: Vec<Value>,
@@ -67,9 +76,9 @@ struct SummaryBody<'a> {
 }
 
 fn user_message(text: &str) -> Result<Box<RawValue>> {
-    encode(&serde_json::json!({
+    tools::encode(&serde_json::json!({
         "type": item_type::MESSAGE,
-        "role": role::USER,
+        "role": value::ROLE_USER,
         "content": [{"type": item_type::INPUT_TEXT, "text": text}]
     }))
 }
@@ -96,12 +105,12 @@ impl SummaryRequest {
         let last_user = self
             .history
             .iter()
-            .rposition(|item| item.meta.role.as_deref() == Some(role::USER))
+            .rposition(|item| item.meta.role.as_deref() == Some(value::ROLE_USER))
             .unwrap_or_else(|| self.history.len().saturating_sub(1));
         let Some(candidate) = self.history[..last_user].iter().position(|item| {
             !matches!(
                 item.meta.role.as_deref(),
-                Some(role::SYSTEM | role::DEVELOPER)
+                Some(value::ROLE_SYSTEM | value::ROLE_DEVELOPER)
             ) && item.meta.kind.as_deref() != Some(item_type::INSTRUCTIONS)
         }) else {
             return false;
@@ -140,7 +149,7 @@ impl SummaryRequest {
                 continue;
             }
             if item.get(field::TYPE).and_then(Value::as_str) != Some(item_type::MESSAGE)
-                || item.get(field::ROLE).and_then(Value::as_str) != Some(role::ASSISTANT)
+                || item.get(field::ROLE).and_then(Value::as_str) != Some(value::ROLE_ASSISTANT)
             {
                 return Err(Error::bad_gateway(
                     "Compaction response attempted a tool call",
@@ -192,7 +201,7 @@ impl SummaryRequest {
         let mut compacted = serde_json::json!({
             "id": format!("{SYNTHETIC_RESPONSE_PREFIX}{suffix}"),
             "created_at": now.as_secs(),
-            "object":"response", "status":"completed",
+            "object":value::RESPONSE, "status":value::COMPLETED,
             "output":[{"type":item_type::COMPACTION,"id":id,"encrypted_content":format!("{MARKER}{text}")}],
             "usage":response.get(field::USAGE).cloned().unwrap_or(Value::Null)
         });
@@ -213,7 +222,7 @@ fn may_contain(bytes: &[u8], token: &[u8]) -> bool {
 
 pub(super) fn checkpoint(content: Option<&RawValue>) -> Option<String> {
     content
-        .and_then(text)?
+        .and_then(tools::text)?
         .strip_prefix(MARKER)
         .map(str::to_owned)
 }
@@ -240,7 +249,7 @@ fn readable_reasoning(fields: &Object<'_>) -> bool {
 
 fn item_meta(raw: &RawValue) -> serde_json::Result<ItemMeta> {
     let fields: Object<'_> = serde_json::from_str(raw.get())?;
-    let string = |name: &str| fields.get(name).copied().and_then(text);
+    let string = |name: &str| fields.get(name).copied().and_then(tools::text);
     let kind = string(field::TYPE);
     let encrypted = fields.get(field::ENCRYPTED_CONTENT).copied();
     let checkpoint = match kind.as_deref() {
@@ -271,9 +280,9 @@ pub(super) fn prepare(
     }
     let mut fields: Object<'_> = serde_json::from_slice(bytes).map_err(Error::bad_request)?;
     let previous = fields.get(field::PREVIOUS_RESPONSE_ID).copied();
-    let previous_id = previous.and_then(text);
+    let previous_id = previous.and_then(tools::text);
     let input = if has_compaction {
-        array(fields.get(field::INPUT).copied())?.unwrap_or_default()
+        tools::array(fields.get(field::INPUT).copied())?.unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -302,7 +311,7 @@ pub(super) fn prepare(
         ));
     }
     if replay {
-        return Ok(RequestPlan::Replay(super::FULL_HISTORY_REQUIRED));
+        return Ok(RequestPlan::Replay(FULL_HISTORY_REQUIRED));
     }
     if !summarize && !hydrate {
         return Ok(RequestPlan::Forward(None));
@@ -314,7 +323,7 @@ pub(super) fn prepare(
             history.push(HistoryItem {
                 raw: user_message(&format!("{}\n{summary}", prompts.summary_prefix))?,
                 meta: ItemMeta {
-                    role: Some(role::USER.into()),
+                    role: Some(value::ROLE_USER.into()),
                     ..Default::default()
                 },
             });
@@ -342,7 +351,7 @@ pub(super) fn prepare(
         });
     }
     if !summarize {
-        let input = encode(&history)?;
+        let input = tools::encode(&history)?;
         fields.insert(field::INPUT.into(), &input);
         fields.remove(field::PREVIOUS_RESPONSE_ID);
         return serde_json::to_vec(&fields)
@@ -350,14 +359,14 @@ pub(super) fn prepare(
             .map_err(Error::bad_request);
     }
     if previous.is_some_and(|v| v.get() != value::NULL) && !hydrate {
-        return Err(Error::bad_request(super::FULL_HISTORY_REQUIRED));
+        return Err(Error::bad_request(FULL_HISTORY_REQUIRED));
     }
     let owned = |key: &str| fields.get(key).map(|raw| (*raw).to_owned());
     Ok(RequestPlan::Summary(SummaryRequest {
         model: fields
             .get(field::MODEL)
             .copied()
-            .and_then(text)
+            .and_then(tools::text)
             .or_else(|| effective_model.map(str::to_owned)),
         instructions: owned(field::INSTRUCTIONS),
         reasoning: owned(field::REASONING),
@@ -374,18 +383,21 @@ pub(super) fn is_context_overflow(status: u16, body: &[u8]) -> bool {
     if status != axum::http::StatusCode::BAD_REQUEST.as_u16() {
         return false;
     }
-    let Ok(error) = serde_json::from_slice::<Value>(body) else {
+    let Ok(response) = serde_json::from_slice::<Value>(body) else {
+        return false;
+    };
+    let Some(error) = response.get(field::ERROR) else {
         return false;
     };
     if matches!(
-        error.pointer(pointer::ERROR_CODE).and_then(Value::as_str),
-        Some(error_code::CONTEXT_LENGTH_EXCEEDED | error_code::MAX_CONTEXT_LENGTH_EXCEEDED)
+        error.get(field::CODE).and_then(Value::as_str),
+        Some("context_length_exceeded" | "max_context_length_exceeded")
     ) {
         return true;
     }
     // Some Responses servers expose a numeric error code with these explicit diagnostics.
     error
-        .pointer(pointer::ERROR_MESSAGE)
+        .get(field::MESSAGE)
         .and_then(Value::as_str)
         .is_some_and(|message| {
             message.starts_with("Requested token count exceeds the model's maximum context length ")
@@ -394,53 +406,9 @@ pub(super) fn is_context_overflow(status: u16, body: &[u8]) -> bool {
         })
 }
 
-pub(super) fn events(response: &Value, stream_id: Option<&Value>) -> Vec<Value> {
-    let id = response.get(field::ID).cloned().unwrap_or(Value::Null);
-    let output = response
-        .get(field::OUTPUT)
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let mut events = Vec::new();
-    let mut seq = 0u64;
-    let mut push = |kind: &str, mut data: Value| {
-        if let Some(object) = data.as_object_mut() {
-            object.insert(field::TYPE.into(), Value::String(kind.into()));
-            object.insert(field::SEQUENCE_NUMBER.into(), Value::from(seq));
-            if let Some(stream_id) = stream_id {
-                object.insert(field::STREAM_ID.into(), stream_id.clone());
-            }
-        }
-        seq += 1;
-        events.push(data);
-    };
-    let mut created = response.clone();
-    if let Some(obj) = created.as_object_mut() {
-        obj.insert(
-            field::STATUS.into(),
-            Value::String(value::IN_PROGRESS.into()),
-        );
-        obj.insert(field::OUTPUT.into(), Value::Array(Vec::new()));
-    }
-    push(event::CREATED, serde_json::json!({"response":created}));
-    for (index, item) in output.iter().enumerate() {
-        push(
-            event::OUTPUT_ITEM_ADDED,
-            serde_json::json!({"output_index":index,"item":item,"response_id":id}),
-        );
-        push(
-            event::OUTPUT_ITEM_DONE,
-            serde_json::json!({"output_index":index,"item":item,"response_id":id}),
-        );
-    }
-    push(event::COMPLETED, serde_json::json!({"response":response}));
-    events
-}
-
 #[cfg(test)]
 mod tests {
-    use super::super::prompts::FALLBACK;
-    use super::*;
+    use super::{super::prompts::FALLBACK, *};
 
     const TRIGGER: &str = r#"{"type":"compaction_trigger"}"#;
 

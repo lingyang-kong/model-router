@@ -8,14 +8,20 @@ use axum::{
 };
 use hyper_util::rt::TokioIo;
 
-use crate::protocol::{header, token};
 use crate::{
     adapters::{ClientKind, codex, websocket::WebSocketContext},
-    body::stream_body,
-    config::{Provider, RouteAction, header_has_token, sanitize_headers},
+    body,
+    config::{Provider, RouteAction},
     error::{Error, Result},
-    router::{RouterState, stream_response},
+    protocol::header,
+    router::{self, RouterState},
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Mode {
+    Tunnel,
+    Adapted,
+}
 
 pub(crate) async fn forward(
     state: &Arc<RouterState>,
@@ -24,10 +30,10 @@ pub(crate) async fn forward(
     origin: Option<&Arc<Provider>>,
     client: ClientKind,
 ) -> Result<Response> {
-    let (hint, adapted) = match action {
-        RouteAction::Forward { .. } => (None, false),
+    let (hint, mode) = match action {
+        RouteAction::Forward { .. } => (None, Mode::Tunnel),
         RouteAction::Model { .. } if client == ClientKind::Codex => {
-            (codex::model_hint(request.headers())?, true)
+            (codex::model_hint(request.headers())?, Mode::Adapted)
         }
         RouteAction::Model { .. } => {
             return Err(Error::bad_request(
@@ -45,24 +51,31 @@ pub(crate) async fn forward(
         } => Arc::clone(state.config.provider(name)?),
         _ => state.resolve_provider(model.as_deref(), origin).await?,
     };
-    if adapted && !provider.capabilities.supports_websocket() {
+    if mode == Mode::Adapted && !provider.capabilities.supports_websocket() {
         provider.validate_credential_scope(origin)?;
         return Ok(StatusCode::UPGRADE_REQUIRED.into_response());
     }
     let original_model = hint.map(str::to_owned);
     let mut downstream = hyper::upgrade::on(&mut request);
     let (mut parts, body) = request.into_parts();
-    if adapted {
+    if mode == Mode::Adapted {
         codex::override_model_hint(&mut parts.headers, &state.config.model_overrides)?;
     }
-    let opening = connect(state, &provider, origin, &parts, stream_body(body), adapted);
+    let opening = connect(
+        state,
+        &provider,
+        origin,
+        &parts,
+        body::stream_body(body),
+        mode,
+    );
     let response = tokio::select! {
         response = opening => response?,
         _ = &mut downstream => return Err(Error::bad_request("Client disconnected during WebSocket handshake")),
     };
     if response.status() != StatusCode::SWITCHING_PROTOCOLS {
         let status = rejection_status(response.status());
-        let mut response = stream_response(response);
+        let mut response = router::stream_response(response);
         if response.status() != status {
             response.headers_mut().remove(header::CONTENT_LENGTH);
         }
@@ -70,10 +83,10 @@ pub(crate) async fn forward(
         return Ok(response);
     }
     let mut headers = response.headers().clone();
-    sanitize_headers(&mut headers);
+    header::sanitize(&mut headers);
     restore_upgrade_headers(response.headers(), &mut headers);
     let upstream = response.upgrade().await.map_err(Error::bad_gateway)?;
-    let adaptation = adapted.then(|| WebSocketContext {
+    let adaptation = (mode == Mode::Adapted).then(|| WebSocketContext {
         state: Arc::clone(state),
         provider: Arc::clone(&provider),
         headers: parts.headers,
@@ -105,11 +118,11 @@ pub(crate) async fn connect(
     origin: Option<&Arc<Provider>>,
     parts: &Parts,
     body: reqwest::Body,
-    adapted: bool,
+    mode: Mode,
 ) -> Result<reqwest::Response> {
     let (client, mut request) = state.prepare_request(provider, origin, parts, body)?;
     restore_upgrade_headers(&parts.headers, request.headers_mut());
-    if adapted {
+    if mode == Mode::Adapted {
         request
             .headers_mut()
             .remove(header::SEC_WEBSOCKET_EXTENSIONS);
@@ -119,13 +132,13 @@ pub(crate) async fn connect(
     }
     *request.version_mut() = Version::HTTP_11;
     let response = client.execute(request).await.map_err(Error::bad_gateway)?;
-    if adapted && response.status().is_success() {
+    if mode == Mode::Adapted && response.status().is_success() {
         return Err(Error::bad_gateway(format!(
             "Upstream returned HTTP {} without upgrading to WebSocket",
             response.status().as_u16()
         )));
     }
-    if adapted
+    if mode == Mode::Adapted
         && response.status() == StatusCode::SWITCHING_PROTOCOLS
         && response
             .headers()
@@ -148,8 +161,9 @@ fn rejection_status(status: StatusCode) -> StatusCode {
 
 /// Re-establish the upgrade on each HTTP hop; negotiation headers pass through.
 fn restore_upgrade_headers(original: &HeaderMap, headers: &mut HeaderMap) {
-    if header_has_token(original, header::CONNECTION, token::UPGRADE) {
-        headers.append(header::CONNECTION, HeaderValue::from_static(token::UPGRADE));
+    const UPGRADE: &str = "upgrade";
+    if header::has_token(original, header::CONNECTION, UPGRADE) {
+        headers.append(header::CONNECTION, HeaderValue::from_static(UPGRADE));
     }
     headers.remove(header::UPGRADE);
     for value in original.get_all(header::UPGRADE) {

@@ -4,26 +4,26 @@ use axum::{
     Router,
     body::Body,
     extract::{Request, State},
-    http::request::Parts,
+    http::{Method, request::Parts},
     response::Response,
 };
 use tokio::sync::RwLock;
 
-use crate::protocol::{header, token};
 use crate::{
     Config,
-    adapters::{CatalogFormat, ClientKind, codex},
-    body::{BufferedRequest, stream_body},
+    adapters::{CatalogFormat, ClientKind, codex, codex::PromptCache},
+    body::{self, BufferedRequest},
     catalog::CatalogState,
-    config::{Provider, RouteAction, header_has_token, sanitize_headers},
+    config::{Provider, RouteAction},
     error::{Error, Result},
+    protocol::header,
     websocket,
 };
 
 pub(crate) struct RouterState {
     pub config: Config,
     pub catalog: RwLock<CatalogState>,
-    pub prompts: Arc<codex::PromptCache>,
+    pub prompts: Arc<PromptCache>,
     client: reqwest::Client,
     loopback_client: reqwest::Client,
 }
@@ -71,32 +71,28 @@ impl RouterState {
     }
 }
 
-pub fn router(mut config: Config) -> anyhow::Result<Router> {
-    let catalog = CatalogState::load(&mut config)?;
-    let client = build_http_client(false)?;
-    let state = RouterState {
-        config,
-        catalog: RwLock::new(catalog),
-        prompts: codex::PromptCache::new(client.clone()),
-        client,
-        loopback_client: build_http_client(true)?,
-    };
-    Ok(Router::new()
-        .fallback(handle_request)
-        .with_state(Arc::new(state)))
-}
-
-fn build_http_client(local: bool) -> reqwest::Result<reqwest::Client> {
-    let mut builder = reqwest::Client::builder()
+fn http_client_builder() -> reqwest::ClientBuilder {
+    reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .no_gzip()
         .no_deflate()
         .no_brotli()
-        .no_zstd();
-    if local {
-        builder = builder.no_proxy();
-    }
-    builder.build()
+        .no_zstd()
+}
+
+pub fn router(mut config: Config) -> anyhow::Result<Router> {
+    let catalog = CatalogState::load(&mut config)?;
+    let client = http_client_builder().build()?;
+    let state = RouterState {
+        config,
+        catalog: RwLock::new(catalog),
+        prompts: PromptCache::new(client.clone()),
+        client,
+        loopback_client: http_client_builder().no_proxy().build()?,
+    };
+    Ok(Router::new()
+        .fallback(handle_request)
+        .with_state(Arc::new(state)))
 }
 
 async fn handle_request(
@@ -125,7 +121,7 @@ async fn handle_request(
             "Forward routes require a provider in the route or selected client profile",
         ));
     }
-    let upgrade = header_has_token(request.headers(), header::UPGRADE, token::WEBSOCKET);
+    let upgrade = header::has_token(request.headers(), header::UPGRADE, "websocket");
     if client == ClientKind::Codex {
         let prompts = state.prompts.for_request(request.headers(), request.uri());
         if !upgrade && matches!(action, RouteAction::Model { .. }) {
@@ -157,15 +153,14 @@ async fn forward_http(
                 .transpose()?
                 .or(origin)
                 .expect("forward route has a provider");
-            let body = if provider.capabilities.requires_uncompressed_requests()
-                && parts.headers.contains_key(header::CONTENT_ENCODING)
-            {
+            let decompress = provider.capabilities.requires_uncompressed_requests();
+            let body = if decompress && parts.headers.contains_key(header::CONTENT_ENCODING) {
                 provider.validate_credential_scope(origin)?;
                 BufferedRequest::collect(body, &parts.headers)
                     .await?
-                    .into_forward_body(None, true, &mut parts.headers)
+                    .into_forward_body(None, decompress, &mut parts.headers)
             } else {
-                stream_body(body)
+                body::stream_body(body)
             };
             (Arc::clone(provider), body)
         }
@@ -174,9 +169,8 @@ async fn forward_http(
             let (model, rewritten) = buffered.resolve_model(&state.config.model_overrides)?;
             let provider = state.resolve_provider(model.as_deref(), origin).await?;
             let path = parts.uri.path();
-            let rewritten = if parts.method == axum::http::Method::POST
-                && (path.ends_with(crate::protocol::endpoint::RESPONSES)
-                    || path.ends_with("/responses/compact"))
+            let rewritten = if parts.method == Method::POST
+                && (path.ends_with("/responses") || path.ends_with("/responses/compact"))
             {
                 let bytes = rewritten.as_deref().unwrap_or_else(|| buffered.decoded());
                 crate::responses_input::filter_configured(bytes, &provider.drop_input_item_types)?
@@ -199,6 +193,6 @@ async fn forward_http(
 
 pub(crate) fn stream_response(response: reqwest::Response) -> Response {
     let mut response: axum::http::Response<reqwest::Body> = response.into();
-    sanitize_headers(response.headers_mut());
+    header::sanitize(response.headers_mut());
     response.map(Body::new)
 }

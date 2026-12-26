@@ -12,14 +12,14 @@ use serde::{Deserialize, Deserializer, de::Error as _};
 use serde_json::{Map, Value};
 use url::{Host, Url};
 
-use crate::model_overrides::ModelOverrides;
-use crate::protocol::{header, token};
 use crate::{
     adapters::{CatalogFormat, ClientKind},
     authentication::Authentication,
     capabilities::Capabilities,
     catalog::CatalogState,
     error::{Error, Result},
+    model_overrides::ModelOverrides,
+    protocol::header,
 };
 
 const CONFIG_PATH_ENV: &str = "MODEL_ROUTER_CONFIG";
@@ -246,7 +246,7 @@ impl Config {
         Ok(self.model_overrides.into_resolved())
     }
 
-    /// Concrete override chains resolved at startup; wildcard domains may contain more IDs.
+    /// Returns the concrete rewrites known so far. Wildcards can match other IDs at runtime.
     pub fn resolved_model_overrides(&self) -> &BTreeMap<String, String> {
         self.model_overrides.resolved()
     }
@@ -261,7 +261,10 @@ impl Config {
                 let path = env::current_dir()?.join(path);
                 let text =
                     std::fs::read_to_string(&path).context("Cannot read MODEL_ROUTER_CONFIG")?;
-                (text, path.parent().unwrap().to_owned())
+                let root = path
+                    .parent()
+                    .context("Configuration file has no parent directory")?;
+                (text, root.to_owned())
             }
             None => (
                 env::var(CONFIG_TOML_ENV)
@@ -375,10 +378,10 @@ impl Config {
             if route.path.is_some() && route.path_prefix.is_some() {
                 bail!("A route must use either path or path_prefix");
             }
-            for path in route.path.iter().chain(route.path_prefix.iter()) {
-                if !path.starts_with('/') {
-                    bail!("Route paths must start with /");
-                }
+            if let Some(path) = route.path.as_ref().or(route.path_prefix.as_ref())
+                && !path.starts_with('/')
+            {
+                bail!("Route paths must start with /");
             }
         }
         Ok(Self {
@@ -448,11 +451,12 @@ impl Provider {
 
     pub(crate) fn request_headers(&self, incoming: &HeaderMap) -> Result<HeaderMap> {
         let mut headers = incoming.clone();
-        sanitize_headers(&mut headers);
+        header::sanitize(&mut headers);
         // Request bodies choose their framing, including when trailers are present.
         headers.remove(header::CONTENT_LENGTH);
-        if header_has_token(incoming, header::TE, token::TRAILERS) {
-            headers.insert(header::TE, HeaderValue::from_static(token::TRAILERS));
+        const TRAILERS: &str = "trailers";
+        if header::has_token(incoming, header::TE, TRAILERS) {
+            headers.insert(header::TE, HeaderValue::from_static(TRAILERS));
             headers.insert(header::CONNECTION, HeaderValue::from_static("TE"));
         }
         if !matches!(self.auth, AuthMode::Passthrough {}) {
@@ -508,49 +512,6 @@ pub(crate) fn is_loopback_url(url: &Url) -> bool {
         Some(Host::Ipv4(ip)) => ip.is_loopback(),
         Some(Host::Ipv6(ip)) => ip.is_loopback(),
         _ => false,
-    }
-}
-
-/// Remove encoding, integrity, and trailer metadata; callers handle body framing.
-pub(crate) fn remove_body_headers(headers: &mut HeaderMap) {
-    for name in [header::CONTENT_ENCODING]
-        .into_iter()
-        .chain(header::BODY_INTEGRITY)
-    {
-        headers.remove(name);
-    }
-}
-
-pub(crate) fn remove_websocket_headers(headers: &mut HeaderMap) {
-    for name in header::WEBSOCKET_HANDSHAKE {
-        headers.remove(name);
-    }
-}
-
-pub(crate) fn header_has_token(headers: &HeaderMap, name: HeaderName, token: &str) -> bool {
-    headers
-        .get_all(name)
-        .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(','))
-        .any(|value| value.trim().eq_ignore_ascii_case(token))
-}
-
-pub(crate) fn sanitize_headers(headers: &mut HeaderMap) {
-    let connections: Vec<_> = headers
-        .get_all(header::CONNECTION)
-        .iter()
-        .cloned()
-        .collect();
-    for connection in connections.iter().filter_map(|value| value.to_str().ok()) {
-        for name in connection.split(',').map(str::trim) {
-            if let Ok(name) = HeaderName::try_from(name) {
-                headers.remove(name);
-            }
-        }
-    }
-    for name in header::HOP_BY_HOP {
-        headers.remove(name);
     }
 }
 

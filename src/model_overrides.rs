@@ -1,20 +1,26 @@
 use std::{
     borrow::Cow,
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashSet, VecDeque},
 };
 
-use globset::{GlobSet, GlobSetBuilder};
+use anyhow::Context;
+use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use regex_automata::meta::Regex;
 use serde::{Deserialize, Deserializer, de::Error as _};
 
-use crate::{
-    error::{Error, Result},
-    model_pattern::compile_glob,
-};
-
-mod analysis;
+use crate::error::{Error, Result};
 
 const MAX_OVERRIDE_TRANSITIONS: usize = 64;
+
+// Reverse substitutions can generate infinitely many predecessors. Keep startup
+// work bounded; request-time resolution still checks every actual model ID.
+const MAX_CANDIDATES: usize = 1024;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WildcardSyntax {
+    Source,
+    Target,
+}
 
 #[derive(Default)]
 pub(crate) struct ModelOverrides {
@@ -47,8 +53,12 @@ impl ModelOverrides {
                 !pattern.trim().is_empty(),
                 "Model override patterns must be nonempty"
             );
-            builder.add(compile_glob(&pattern)?);
-            let target = split_wildcards(&replacement, false)?;
+            let glob = GlobBuilder::new(&pattern)
+                .backslash_escape(true)
+                .empty_alternates(true)
+                .build()?;
+            builder.add(glob);
+            let target = split_wildcard_chunks(&replacement, WildcardSyntax::Target)?;
             for chunk in &target {
                 anyhow::ensure!(
                     !chunk.contains(';') && !chunk.bytes().any(|b| b.is_ascii_control()),
@@ -59,7 +69,7 @@ impl ModelOverrides {
                 replacement.is_empty() || target.len() > 1 || !target[0].trim().is_empty(),
                 "Model override targets must not be whitespace only"
             );
-            let source = split_wildcards(&pattern, true).ok();
+            let source = split_wildcard_chunks(&pattern, WildcardSyntax::Source).ok();
             let (captures, inverse) = if target.len() > 1 {
                 let source = source.as_ref().ok_or_else(|| {
                     anyhow::anyhow!(
@@ -70,10 +80,7 @@ impl ModelOverrides {
                     source.len() == target.len(),
                     "Model override wildcard counts must match: {pattern}"
                 );
-                (
-                    Some(template_regex(source)?),
-                    Some(template_regex(&target)?),
-                )
+                (Some(capture_regex(source)?), Some(capture_regex(&target)?))
             } else {
                 (None, None)
             };
@@ -90,8 +97,65 @@ impl ModelOverrides {
             rules,
             resolved: BTreeMap::new(),
         };
-        overrides.resolved = analysis::analyze(&overrides)?;
+        overrides.resolved = overrides.analyze()?;
         Ok(overrides)
+    }
+
+    fn analyze(&self) -> anyhow::Result<BTreeMap<String, String>> {
+        let mut seeds = BTreeSet::new();
+        let mut witnesses = BTreeSet::new();
+        for rule in &self.rules {
+            if let Some(source) = &rule.source {
+                if source.len() == 1 {
+                    seeds.insert(source[0].clone());
+                } else {
+                    witnesses.insert(source.join(""));
+                    witnesses.insert(source.join("x"));
+                }
+            }
+            if rule.captures.is_none() && !rule.target[0].is_empty() {
+                seeds.insert(rule.target[0].clone());
+            }
+        }
+
+        for witness in witnesses.difference(&seeds) {
+            if !witness.trim().is_empty() {
+                self.resolve_uncached(witness)
+                    .with_context(|| format!("Invalid model override for {witness:?}"))?;
+            }
+        }
+
+        let mut queue: VecDeque<_> = seeds.iter().cloned().map(|seed| (seed, true)).collect();
+        let mut seen = seeds;
+        let mut resolved = BTreeMap::new();
+        while let Some((model, configured)) = queue.pop_front() {
+            if model.trim().is_empty() {
+                continue;
+            }
+            let target = if configured {
+                self.resolve_uncached(&model).map(Some)
+            } else {
+                self.resolve_chain(&model)
+            }
+            .with_context(|| format!("Invalid model override for {model:?}"))?;
+            let Some(target) = target else { continue };
+            if let Cow::Owned(target) = target {
+                resolved.insert(model.clone(), target);
+            }
+            for (index, rule) in self.rules.iter().enumerate() {
+                if seen.len() >= MAX_CANDIDATES {
+                    break;
+                }
+                if let Some(previous) = rule.reverse_candidate(&model)
+                    && !previous.trim().is_empty()
+                    && self.patterns.matches(&previous).contains(&index)
+                    && seen.insert(previous.clone())
+                {
+                    queue.push_back((previous, false));
+                }
+            }
+        }
+        Ok(resolved)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -181,7 +245,7 @@ impl Rule {
         let Some(regex) = &self.captures else {
             return Ok(self.target[0].clone());
         };
-        let result = substitute(regex, &self.target, model)
+        let result = substitute_captures(regex, &self.target, model)
             .ok_or_else(|| Error::bad_request("Model override capture did not match"))?;
         if result.trim().is_empty()
             || result.contains(';')
@@ -194,14 +258,14 @@ impl Rule {
         Ok(result)
     }
 
-    fn predecessor(&self, target: &str) -> Option<String> {
-        let source = substitute(self.inverse.as_ref()?, self.source.as_ref()?, target)?;
+    fn reverse_candidate(&self, target: &str) -> Option<String> {
+        let source = substitute_captures(self.inverse.as_ref()?, self.source.as_ref()?, target)?;
         // Reverse captures can be ambiguous; accept only verified forward images.
         (self.expand(&source).ok()?.as_str() == target).then_some(source)
     }
 }
 
-fn template_regex(chunks: &[String]) -> anyhow::Result<Regex> {
+fn capture_regex(chunks: &[String]) -> anyhow::Result<Regex> {
     Ok(Regex::new(&format!(
         "(?s)^{}$",
         chunks
@@ -212,7 +276,7 @@ fn template_regex(chunks: &[String]) -> anyhow::Result<Regex> {
     ))?)
 }
 
-fn substitute(regex: &Regex, chunks: &[String], input: &str) -> Option<String> {
+fn substitute_captures(regex: &Regex, chunks: &[String], input: &str) -> Option<String> {
     let mut captures = regex.create_captures();
     regex.captures(input, &mut captures);
     let mut result = chunks[0].clone();
@@ -223,28 +287,32 @@ fn substitute(regex: &Regex, chunks: &[String], input: &str) -> Option<String> {
     Some(result)
 }
 
-fn split_wildcards(value: &str, source: bool) -> anyhow::Result<Vec<String>> {
-    let mut chunks = vec![String::new()];
+fn split_wildcard_chunks(value: &str, syntax: WildcardSyntax) -> anyhow::Result<Vec<String>> {
+    let mut chunks = Vec::new();
+    let mut current = String::new();
     let mut chars = value.chars();
     while let Some(ch) = chars.next() {
         match ch {
-            '\\' => chunks.last_mut().unwrap().push(
+            '\\' => current.push(
                 chars
                     .next()
                     .ok_or_else(|| anyhow::anyhow!("Trailing escape in model override"))?,
             ),
             '*' => {
-                if source && chunks.len() > 1 && chunks.last().unwrap().is_empty() {
+                if syntax == WildcardSyntax::Source && !chunks.is_empty() && current.is_empty() {
                     anyhow::bail!("Adjacent stars are not supported in substitution patterns");
                 }
-                chunks.push(String::new());
+                chunks.push(std::mem::take(&mut current));
             }
-            '?' | '[' | ']' | '{' | '}' if source => anyhow::bail!(
-                "Substitution patterns support literal characters and single stars only"
-            ),
-            _ => chunks.last_mut().unwrap().push(ch),
+            '?' | '[' | ']' | '{' | '}' if syntax == WildcardSyntax::Source => {
+                anyhow::bail!(
+                    "Substitution patterns support literal characters and single stars only"
+                );
+            }
+            _ => current.push(ch),
         }
     }
+    chunks.push(current);
     Ok(chunks)
 }
 
@@ -256,7 +324,7 @@ mod tests {
         ModelOverrides::compile(
             entries
                 .iter()
-                .map(|(a, b)| (a.to_string(), b.to_string()))
+                .map(|(source, target)| (source.to_string(), target.to_string()))
                 .collect(),
         )
     }
@@ -338,5 +406,44 @@ mod tests {
         }
         let overrides = rules(&[("a*", r"literal-\*")]).unwrap();
         assert_eq!(overrides.resolve("abc").unwrap(), "literal-*");
+    }
+
+    #[test]
+    fn derives_specific_inputs_through_several_wildcard_rules() {
+        let overrides = rules(&[
+            ("gpt-5.6-*", "gpt-6-*"),
+            ("gpt-6-sol", "gpt-6.1-sol"),
+            ("older-*", "gpt-5.6-*"),
+        ])
+        .unwrap();
+        let resolved = overrides.resolved();
+        assert_eq!(resolved.get("gpt-5.6-sol").unwrap(), "gpt-6.1-sol");
+        assert_eq!(resolved.get("older-sol").unwrap(), "gpt-6.1-sol");
+        assert_eq!(resolved.get("gpt-6-sol").unwrap(), "gpt-6.1-sol");
+    }
+
+    #[test]
+    fn detects_witnessed_cycles_and_growth() {
+        assert!(rules(&[("a*", "b*"), ("b*", "a*")]).is_err());
+        assert!(rules(&[("a*", "aa*")]).is_err());
+        assert!(rules(&[("a*", "one"), ("*x", "two")]).is_err());
+    }
+
+    #[test]
+    fn accepts_shrinking_rules_and_bounds_reverse_expansion() {
+        let overrides = rules(&[("aa*", "a*"), ("a", "")]).unwrap();
+        assert_eq!(overrides.resolve_uncached("aaaa").unwrap(), "a");
+        assert!(overrides.resolved().len() <= MAX_CANDIDATES);
+    }
+
+    #[test]
+    fn reverse_derivation_never_changes_greedy_capture_behavior() {
+        let overrides = rules(&[("a*b*c", "X*Y*Z"), ("XfooYbarbquxZ", "final")]).unwrap();
+        let candidate = "afoobbarbquxc";
+        assert!(!overrides.resolved.contains_key(candidate));
+        assert_eq!(overrides.resolve(candidate).unwrap(), "XfoobbarYquxZ");
+        for (model, target) in &overrides.resolved {
+            assert_eq!(overrides.resolve_uncached(model).unwrap().as_ref(), target);
+        }
     }
 }

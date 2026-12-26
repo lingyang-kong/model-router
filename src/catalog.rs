@@ -10,7 +10,7 @@ use anyhow::Context;
 use axum::{
     body::Body,
     extract::Request,
-    http::{HeaderMap, Method, StatusCode, request::Parts},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, request::Parts},
     response::{IntoResponse, Response},
 };
 use futures_util::{StreamExt, TryStreamExt, stream::FuturesOrdered};
@@ -18,14 +18,14 @@ use indexmap::IndexMap;
 use serde_json::{Map, Value};
 use tokio_util::io::StreamReader;
 
-use crate::protocol::{encoding, field, header, media_type};
 use crate::{
     Config,
-    adapters::{CatalogFormat, codex},
-    compression::{accepts_gzip, decode_body, encode_body},
-    config::{CatalogSource, Provider, RouteAction, header_has_token, remove_body_headers},
+    adapters::{CatalogFormat, codex::metadata},
+    compression,
+    config::{CatalogSource, Provider, RouteAction},
     error::{Error, Result},
-    router::{RouterState, stream_response},
+    protocol::{field, header},
+    router::{self, RouterState},
 };
 
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(3);
@@ -131,7 +131,7 @@ fn resolve_metadata(provider: &Provider, model: &Value, format: CatalogFormat) -
     }
     if format == CatalogFormat::Codex {
         // Native Codex rows may also be used as inheritance donors.
-        codex::apply_configured_tool_mode(&mut resolved, provider, id, format);
+        metadata::apply_configured_tool_mode(&mut resolved, provider, id, format);
     }
     Ok(resolved)
 }
@@ -175,9 +175,9 @@ fn load_manual_models(config: &mut Config) -> anyhow::Result<IndexMap<String, Fi
     Ok(registry)
 }
 
-struct CatalogSnapshot<'a> {
-    name: &'a str,
-    provider: &'a Arc<Provider>,
+struct CatalogSnapshot<'config> {
+    name: &'config str,
+    provider: &'config Arc<Provider>,
     format: CatalogFormat,
     models: Vec<Value>,
 }
@@ -227,7 +227,7 @@ impl RouterState {
         if let Some(incoming) = incoming {
             parts.headers = incoming.headers.clone();
         }
-        remove_body_headers(&mut parts.headers);
+        header::remove_body_headers(&mut parts.headers);
         parts.headers.remove(header::CONTENT_TYPE);
         parts.headers.remove(header::IF_NONE_MATCH);
         parts.headers.remove(header::IF_MODIFIED_SINCE);
@@ -249,7 +249,7 @@ impl RouterState {
         };
         if response.status() != StatusCode::OK {
             // Preserve the rejection even if other sources outlast this request's deadline.
-            let (parts, body) = stream_response(response).into_parts();
+            let (parts, body) = router::stream_response(response).into_parts();
             let body = match http_body_util::BodyExt::collect(body).await {
                 Ok(body) => Body::new(body),
                 Err(error) => {
@@ -260,12 +260,12 @@ impl RouterState {
             };
             return Ok(CatalogReply::Rejected(Response::from_parts(parts, body)));
         }
-        let (parts, body) = stream_response(response).into_parts();
+        let (parts, body) = router::stream_response(response).into_parts();
         let reader = StreamReader::new(
             body.into_data_stream()
                 .map_err(|error| io::Error::new(io::ErrorKind::ConnectionAborted, error)),
         );
-        let bytes = match decode_body(reader, &parts.headers).await {
+        let bytes = match compression::decode_body(reader, &parts.headers).await {
             Ok(bytes) => bytes,
             Err(error) if error.kind() == io::ErrorKind::ConnectionAborted => {
                 return Ok(CatalogReply::Rejected(
@@ -360,9 +360,9 @@ impl RouterState {
             };
             if output == CatalogFormat::Codex {
                 if source.format != output {
-                    codex::apply_configured_tool_mode(&mut row, provider, id, source.format);
+                    metadata::apply_configured_tool_mode(&mut row, provider, id, source.format);
                 }
-                codex::adapt_tool_instructions(&mut row);
+                metadata::adapt_tool_instructions(&mut row);
             }
             models.push(row);
         }
@@ -387,7 +387,7 @@ impl RouterState {
         origin: Option<&Arc<Provider>>,
         output: CatalogFormat,
     ) -> Result<Response> {
-        let gzip = accepts_gzip(&parts.headers)?;
+        let gzip = compression::accepts_gzip(&parts.headers)?;
         let mut unavailable = HashSet::new();
         let mut requests = FuturesOrdered::new();
         for (name, provider) in &self.config.providers {
@@ -453,24 +453,33 @@ impl RouterState {
             document[field::HAS_MORE] = Value::Bool(false);
         }
         *output.models(&mut document)? = models;
-        remove_body_headers(&mut headers);
+        header::remove_body_headers(&mut headers);
         for name in [header::CONTENT_LENGTH, header::ETAG, header::LAST_MODIFIED] {
             headers.remove(name);
         }
-        headers.insert(header::CONTENT_TYPE, media_type::JSON.parse().unwrap());
-        headers.insert(header::CACHE_CONTROL, "private, no-store".parse().unwrap());
+        headers.insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static(header::APPLICATION_JSON),
+        );
+        headers.insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
         if gzip {
-            headers.insert(header::CONTENT_ENCODING, encoding::GZIP.parse().unwrap());
+            headers.insert(
+                header::CONTENT_ENCODING,
+                HeaderValue::from_static(compression::GZIP),
+            );
         }
         for name in VARY_HEADERS {
-            if !header_has_token(&headers, header::VARY, name)
-                && !header_has_token(&headers, header::VARY, "*")
+            if !header::has_token(&headers, header::VARY, name)
+                && !header::has_token(&headers, header::VARY, "*")
             {
-                headers.append(header::VARY, name.parse().unwrap());
+                headers.append(header::VARY, HeaderValue::from_static(name));
             }
         }
         let bytes = serde_json::to_vec(&document).map_err(Error::bad_gateway)?;
-        let mut response = Response::new(encode_body(bytes, gzip));
+        let mut response = Response::new(compression::encode_body(bytes, gzip));
         *response.headers_mut() = headers;
         Ok(response)
     }

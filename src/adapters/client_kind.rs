@@ -1,7 +1,7 @@
 use axum::http::HeaderMap;
 use serde::Deserialize;
 
-use super::{catalog::CatalogFormat, codex};
+use super::CatalogFormat;
 use crate::protocol::header;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -17,7 +17,7 @@ impl ClientKind {
         let codex = headers
             .get(header::ORIGINATOR)
             .and_then(|value| value.to_str().ok())
-            .is_some_and(codex::matches_originator);
+            .is_some_and(|originator| originator.to_ascii_lowercase().contains("codex"));
         match (codex, headers.contains_key(header::ANTHROPIC_VERSION)) {
             (true, _) => Self::Codex,
             (false, true) => Self::Anthropic,

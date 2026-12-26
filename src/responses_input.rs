@@ -6,26 +6,26 @@ use serde_json::value::RawValue;
 use crate::error::{Error, Result};
 
 #[derive(Deserialize)]
-struct Item<'a> {
+struct Item<'json> {
     #[serde(rename = "type")]
     kind: Option<String>,
     #[serde(borrow)]
-    call_id: Option<&'a RawValue>,
+    call_id: Option<&'json RawValue>,
     #[serde(borrow)]
-    encrypted_content: Option<&'a RawValue>,
+    encrypted_content: Option<&'json RawValue>,
 }
 
-pub(crate) struct Input<'a> {
-    raw: &'a RawValue,
-    items: Vec<(&'a RawValue, Option<Item<'a>>)>,
+pub(crate) struct Input<'json> {
+    raw: &'json RawValue,
+    items: Vec<(&'json RawValue, Option<Item<'json>>)>,
 }
 
 fn string(raw: Option<&RawValue>) -> Option<String> {
     raw.and_then(|raw| serde_json::from_str(raw.get()).ok())
 }
 
-impl<'a> Input<'a> {
-    pub fn parse(raw: Option<&'a RawValue>) -> Result<Option<Self>> {
+impl<'json> Input<'json> {
+    pub fn parse(raw: Option<&'json RawValue>) -> Result<Option<Self>> {
         let Some(raw) = raw.filter(|raw| raw.get().starts_with('[')) else {
             return Ok(None);
         };
@@ -44,7 +44,7 @@ impl<'a> Input<'a> {
         Ok(Some(Input { raw, items }))
     }
 
-    pub fn items_of_type(&self, kind: &str) -> impl DoubleEndedIterator<Item = &'a RawValue> {
+    pub fn items_of_type(&self, kind: &str) -> impl DoubleEndedIterator<Item = &'json RawValue> {
         self.items.iter().filter_map(move |(raw, item)| {
             (item.as_ref()?.kind.as_deref() == Some(kind)).then_some(*raw)
         })
@@ -54,7 +54,7 @@ impl<'a> Input<'a> {
         &self,
         unsupported: &BTreeSet<&str>,
         preserve: impl Fn(Option<&str>, Option<&RawValue>) -> bool,
-    ) -> Option<Vec<&'a RawValue>> {
+    ) -> Option<Vec<&'json RawValue>> {
         let protected = |item: &Item<'_>| preserve(item.kind.as_deref(), item.encrypted_content);
         let unsupported_kind = |item: &Item<'_>| {
             item.kind
@@ -62,32 +62,32 @@ impl<'a> Input<'a> {
                 .is_some_and(|kind| unsupported.contains(kind))
         };
         let mut dropped = false;
-        let paired: BTreeSet<String> = self
-            .items
-            .iter()
-            .filter_map(|(_, item)| item.as_ref())
-            .filter(|item| unsupported_kind(item) && !protected(item))
-            .filter_map(|item| {
+        let mut paired = BTreeSet::new();
+        for (_, item) in &self.items {
+            let Some(item) = item else { continue };
+            if unsupported_kind(item) && !protected(item) {
                 dropped = true;
-                string(item.call_id).filter(|id| !id.is_empty())
-            })
-            .collect();
+                if let Some(id) = string(item.call_id).filter(|id| !id.is_empty()) {
+                    paired.insert(id);
+                }
+            }
+        }
         if !dropped {
             return None;
         }
-        let kept: Vec<&RawValue> = self
-            .items
-            .iter()
-            .filter_map(|(raw, item)| {
-                let remove = item.as_ref().is_some_and(|item| {
-                    (unsupported_kind(item)
-                        || (!paired.is_empty()
-                            && string(item.call_id).is_some_and(|id| paired.contains(&id))))
-                        && !protected(item)
-                });
-                (!remove).then_some(*raw)
-            })
-            .collect();
+        let paired_call = |item: &Item<'_>| {
+            !paired.is_empty() && string(item.call_id).is_some_and(|id| paired.contains(&id))
+        };
+        let mut kept = Vec::new();
+        for (raw, item) in &self.items {
+            if let Some(item) = item
+                && (unsupported_kind(item) || paired_call(item))
+                && !protected(item)
+            {
+                continue;
+            }
+            kept.push(*raw);
+        }
         Some(kept)
     }
 
@@ -107,9 +107,9 @@ pub(crate) fn filter_configured(bytes: &[u8], types: &[String]) -> Result<Option
         return Ok(None);
     }
     #[derive(Deserialize)]
-    struct Request<'a> {
+    struct Request<'json> {
         #[serde(borrow)]
-        input: Option<&'a RawValue>,
+        input: Option<&'json RawValue>,
     }
     let request: Request<'_> = serde_json::from_slice(bytes).map_err(Error::bad_request)?;
     let Some(input) = Input::parse(request.input)? else {

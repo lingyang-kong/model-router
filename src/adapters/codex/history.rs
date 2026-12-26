@@ -2,9 +2,9 @@ use std::collections::BTreeSet;
 
 use serde_json::value::RawValue;
 
-use super::tools::{Object, encode, object, text};
+use super::tools::{self, Object};
 use crate::{
-    body::has_json_unicode_escape,
+    body,
     capabilities::Capabilities,
     config::Provider,
     error::{Error, Result},
@@ -14,17 +14,29 @@ use crate::{
 
 // Codex pins the original request effort and records changes in history.
 // https://github.com/openai/codex/blob/main/codex-rs/core/src/session/reasoning_effort.rs
-fn latest_effort<'a>(input: &Input<'a>) -> Option<&'a RawValue> {
-    input
-        .items_of_type(item_type::CONFIGURATION_UPDATE)
-        .rev()
-        .find_map(|raw| {
-            let item: Object<'_> = serde_json::from_str(raw.get()).ok()?;
-            let reasoning: Object<'_> =
-                serde_json::from_str(item.get(field::REASONING)?.get()).ok()?;
-            let effort = *reasoning.get(field::EFFORT)?;
-            (!text(effort)?.is_empty()).then_some(effort)
-        })
+fn latest_effort<'json>(input: &Input<'json>) -> Option<&'json RawValue> {
+    let updates = input.items_of_type(item_type::CONFIGURATION_UPDATE).rev();
+    for raw in updates {
+        let Ok(item) = serde_json::from_str::<Object<'_>>(raw.get()) else {
+            continue;
+        };
+        let Some(reasoning_raw) = item.get(field::REASONING) else {
+            continue;
+        };
+        let Ok(reasoning) = serde_json::from_str::<Object<'_>>(reasoning_raw.get()) else {
+            continue;
+        };
+        let Some(effort) = reasoning.get(field::EFFORT) else {
+            continue;
+        };
+        let Some(text) = tools::text(effort) else {
+            continue;
+        };
+        if !text.is_empty() {
+            return Some(effort);
+        }
+    }
+    None
 }
 
 pub(super) fn prepare(
@@ -52,7 +64,7 @@ pub(super) fn prepare(
     }
     let mut candidates = unsupported.iter().copied();
     if provider.drop_input_item_types.is_empty()
-        && !has_json_unicode_escape(bytes)
+        && !body::has_json_unicode_escape(bytes)
         && !candidates.any(|kind| memchr::memmem::find(bytes, kind.as_bytes()).is_some())
     {
         return Ok(None);
@@ -71,10 +83,11 @@ pub(super) fn prepare(
     };
 
     if translate_effort && let Some(effort) = latest_effort(&input) {
-        let mut reasoning = object(request.get(field::REASONING).copied())?.unwrap_or_default();
+        let mut reasoning =
+            tools::object(request.get(field::REASONING).copied())?.unwrap_or_default();
         reasoning.insert(field::EFFORT.into(), effort);
-        let reasoning = encode(&reasoning)?;
-        let input = encode(&kept)?;
+        let reasoning = tools::encode(&reasoning)?;
+        let input = tools::encode(&kept)?;
         request.insert(field::REASONING.into(), &reasoning);
         request.insert(field::INPUT.into(), &input);
         return serde_json::to_vec(&request)

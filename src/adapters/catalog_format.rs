@@ -1,10 +1,14 @@
+use std::borrow::Cow;
+
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::codex;
-use crate::capabilities::Capabilities;
-use crate::error::{Error, Result};
-use crate::protocol::{field, value};
+use super::codex::metadata;
+use crate::{
+    capabilities::Capabilities,
+    error::{Error, Result},
+    protocol::{field, value},
+};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -44,7 +48,7 @@ impl CatalogFormat {
             rename_field(&mut fields, shared, wire);
         }
         if self == Self::Codex {
-            codex::postprocess_settings(&mut fields);
+            metadata::postprocess_settings(&mut fields);
         }
         fields
     }
@@ -61,7 +65,7 @@ impl CatalogFormat {
             })
             .collect();
         if self == Self::Codex {
-            codex::postprocess_shared_metadata(&mut fields);
+            metadata::postprocess_shared_metadata(&mut fields);
         }
         fields
     }
@@ -94,96 +98,83 @@ impl CatalogFormat {
             return Ok(None);
         }
 
-        if !model.is_object() || base.is_some_and(|(base, _)| !base.is_object()) {
-            return Err(Error::bad_gateway("Catalog models must be objects"));
-        }
+        let local = match (model, base) {
+            (Value::Object(local), None | Some((Value::Object(_), _))) => local,
+            _ => return Err(Error::bad_gateway("Catalog models must be objects")),
+        };
         let local_shared = source.shared_metadata(model);
+        let has_local_name = local_shared.contains_key(field::NAME);
+        let target_id = source.model_id(model)?;
 
-        let mut result = if source != self && base_format != Some(self) {
-            let mut shared = base
-                .map(|(model, format)| format.shared_metadata(model))
-                .unwrap_or_default();
-            shared.extend(local_shared.clone());
-            let mut result = Value::Object(self.settings(&shared));
-            match self {
-                Self::Openai => {
-                    result[field::OBJECT] = Value::String(value::MODEL.into());
-                    result[field::CREATED] = Value::from(0);
-                    result[field::OWNED_BY] = Value::String(provider.into());
-                }
-                Self::Anthropic => {
-                    result[field::TYPE] = Value::String(value::MODEL.into());
-                    result[field::CREATED_AT] = Value::String("1970-01-01T00:00:00Z".into());
-                    if !result
-                        .get(field::DISPLAY_NAME)
-                        .is_some_and(Value::is_string)
-                    {
-                        result[field::DISPLAY_NAME] = Value::String(source.model_id(model)?.into());
+        let mut result = match base {
+            Some((donor, format)) if format == self => {
+                let mut result = donor.clone();
+                if source == self {
+                    crate::catalog::overlay(&mut result, Cow::Borrowed(local));
+                } else {
+                    for (key, value) in self.settings(&local_shared) {
+                        result[key] = value;
                     }
                 }
-                Self::Codex => unreachable!(),
+                result
             }
-            result
-        } else {
-            match base {
-                Some((base_model, base_format)) if base_format == self => {
-                    let mut result = base_model.clone();
-                    if source == self {
-                        crate::catalog::overlay(
-                            &mut result,
-                            std::borrow::Cow::Borrowed(
-                                model.as_object().expect("validated model object"),
-                            ),
-                        );
-                    } else {
-                        for (key, value) in self.settings(&local_shared) {
-                            result[key] = value;
-                        }
+            _ if source == self => {
+                let mut result = local.clone();
+                if let Some((donor, format)) = base {
+                    for (key, value) in self.settings(&format.shared_metadata(donor)) {
+                        result.entry(key).or_insert(value);
                     }
-                    result
                 }
-                base => {
-                    let mut result = if source == self {
-                        model.clone()
-                    } else {
-                        Value::Object(Map::new())
-                    };
-                    if let Some((base_model, base_format)) = base {
-                        for (key, value) in self.settings(&base_format.shared_metadata(base_model))
+                Value::Object(result)
+            }
+            _ => {
+                let mut shared = base
+                    .map(|(model, format)| format.shared_metadata(model))
+                    .unwrap_or_default();
+                shared.extend(local_shared);
+                let mut result = Value::Object(self.settings(&shared));
+                match self {
+                    Self::Openai => {
+                        result[field::OBJECT] = Value::String(value::MODEL.into());
+                        result[field::CREATED] = Value::from(0);
+                        result[field::OWNED_BY] = Value::String(provider.into());
+                    }
+                    Self::Anthropic => {
+                        result[field::TYPE] = Value::String(value::MODEL.into());
+                        result[field::CREATED_AT] = Value::String("1970-01-01T00:00:00Z".into());
+                        if !result
+                            .get(field::DISPLAY_NAME)
+                            .is_some_and(Value::is_string)
                         {
-                            result.as_object_mut().unwrap().entry(key).or_insert(value);
+                            result[field::DISPLAY_NAME] = Value::String(target_id.into());
                         }
                     }
-                    result
+                    Self::Codex => unreachable!("Codex projections require a native row or donor"),
                 }
+                result
             }
         };
 
         if self == Self::Codex {
-            codex::apply_context_window(&mut result, source, model);
+            metadata::apply_context_window(&mut result, source, model);
+            metadata::apply_capabilities(&mut result, capabilities);
+            if base.is_some() && !has_local_name {
+                result[field::DISPLAY_NAME] = Value::String(target_id.into());
+            }
         }
-
-        let target_id = source.model_id(model)?.to_owned();
-        if self == Self::Codex {
-            codex::apply_capabilities(&mut result, capabilities);
-            codex::apply_projection_metadata(
-                &mut result,
-                base.is_some(),
-                &local_shared,
-                &target_id,
-            );
-        }
-        let layout_id = self.layout().id;
-        result[layout_id] = Value::String(target_id.clone());
+        result[self.layout().id] = Value::String(target_id.into());
         if self == Self::Codex && base_format == Some(Self::Codex) {
-            codex::rewrite_inherited_instructions(&mut result, (source == self).then_some(model));
+            metadata::rewrite_inherited_instructions(
+                &mut result,
+                (source == self).then_some(model),
+            );
         }
         Ok(Some(result))
     }
 
     fn layout(self) -> &'static CatalogLayout {
         match self {
-            Self::Codex => &codex::CATALOG,
+            Self::Codex => &metadata::CATALOG,
             Self::Openai | Self::Anthropic => &CatalogLayout {
                 models: field::DATA,
                 id: field::ID,

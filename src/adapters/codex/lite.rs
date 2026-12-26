@@ -5,11 +5,11 @@ use indexmap::IndexMap;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-use super::tools::{Object, ToolKind, array, encode, object, text};
+use super::tools::{self, Object, ToolKind};
 use crate::{
     capabilities::Capabilities,
     error::{Error, Result},
-    protocol::{field, header, item_type, role, value},
+    protocol::{field, header, item_type, value},
 };
 
 pub(super) const WS_MARKER: &str = "ws_request_header_x_openai_internal_codex_responses_lite";
@@ -30,7 +30,7 @@ pub(super) fn filter_http_header(headers: &mut HeaderMap, capabilities: &Capabil
 pub(super) fn ws_enabled(metadata: &Object<'_>) -> bool {
     metadata
         .get(WS_MARKER)
-        .is_some_and(|value| value.get() == "true" || text(value).as_deref() == Some("true"))
+        .is_some_and(|value| value.get() == "true" || tools::text(value).as_deref() == Some("true"))
 }
 
 // Codex uses id_by_content (UUIDv5) for the full tool list and next_item (UUIDv7) for history.
@@ -40,49 +40,54 @@ pub(super) fn current_prefix(item: &RawValue) -> bool {
     let Ok(item) = serde_json::from_str::<Object<'_>>(item.get()) else {
         return false;
     };
-    item.get(field::TYPE).and_then(|raw| text(raw)).as_deref() == Some(item_type::ADDITIONAL_TOOLS)
+    item.get(field::TYPE)
+        .and_then(|raw| tools::text(raw))
+        .as_deref()
+        == Some(item_type::ADDITIONAL_TOOLS)
         && item
             .get(field::ID)
-            .and_then(|raw| text(raw))
+            .and_then(|raw| tools::text(raw))
             .is_some_and(|id| {
                 id.strip_prefix("at_")
                     .is_some_and(|uuid| uuid.len() == 36 && uuid.as_bytes()[14] == b'5')
             })
 }
 
-pub(super) fn needs_full_history(bytes: &[u8], http_marker: bool) -> Result<bool> {
+pub(super) fn needs_full_history(bytes: &[u8], http_lite: bool) -> Result<bool> {
     if !crate::body::has_json_unicode_escape(bytes)
         && memchr::memmem::find(bytes, field::PREVIOUS_RESPONSE_ID.as_bytes()).is_none()
     {
         return Ok(false);
     }
     #[derive(Deserialize)]
-    struct Request<'a> {
+    struct Request<'json> {
         previous_response_id: Option<String>,
         #[serde(borrow)]
-        client_metadata: Option<&'a RawValue>,
+        client_metadata: Option<&'json RawValue>,
     }
     let request: Request<'_> = serde_json::from_slice(bytes).map_err(Error::bad_request)?;
     if request.previous_response_id.is_none() {
         return Ok(false);
     }
-    Ok(http_marker
-        || object(request.client_metadata)?.is_some_and(|metadata| ws_enabled(&metadata)))
+    Ok(http_lite
+        || tools::object(request.client_metadata)?.is_some_and(|metadata| ws_enabled(&metadata)))
 }
 
 #[derive(Default)]
-pub(super) struct Catalog<'a>(IndexMap<Cow<'a, str>, Declaration<'a>>);
+pub(super) struct Catalog<'json> {
+    declarations: IndexMap<Cow<'json, str>, Declaration<'json>>,
+}
 
-enum Declaration<'a> {
-    Tool(&'a RawValue),
+enum Declaration<'json> {
+    Tool(&'json RawValue),
     Namespace {
-        fields: Object<'a>,
-        members: IndexMap<Cow<'a, str>, &'a RawValue>,
+        fields: Object<'json>,
+        members: IndexMap<Cow<'json, str>, &'json RawValue>,
     },
 }
 
-impl<'a> Catalog<'a> {
-    pub(super) fn declare(&mut self, raw: &'a RawValue) -> Result<()> {
+impl<'json> Catalog<'json> {
+    pub(super) fn declare(&mut self, raw: &'json RawValue) -> Result<()> {
         let Some(tool) = ToolKind::parse(raw) else {
             return Ok(());
         };
@@ -90,7 +95,7 @@ impl<'a> Catalog<'a> {
             return Ok(());
         };
         if kind != item_type::NAMESPACE {
-            self.0
+            self.declarations
                 .insert(tool.name.unwrap_or(kind), Declaration::Tool(raw));
             return Ok(());
         }
@@ -98,12 +103,12 @@ impl<'a> Catalog<'a> {
         let Some(name) = tool.name else {
             return Ok(());
         };
-        let fields: Object<'a> = serde_json::from_str(raw.get()).map_err(Error::bad_request)?;
-        let Some(tools) = array(fields.get(field::TOOLS).copied())? else {
+        let fields: Object<'json> = serde_json::from_str(raw.get()).map_err(Error::bad_request)?;
+        let Some(tools) = tools::array(fields.get(field::TOOLS).copied())? else {
             return Ok(());
         };
         let entry = self
-            .0
+            .declarations
             .entry(name)
             .or_insert_with(|| Declaration::Namespace {
                 fields: Object::new(),
@@ -147,13 +152,13 @@ impl<'a> Catalog<'a> {
             text: Option<String>,
         }
 
-        if self.0.is_empty() {
+        if self.declarations.is_empty() {
             return;
         }
         let Ok(notice) = serde_json::from_str::<Notice>(raw.get()) else {
             return;
         };
-        if notice.role.as_deref() != Some(role::DEVELOPER) {
+        if notice.role.as_deref() != Some(value::ROLE_DEVELOPER) {
             return;
         }
         for part in notice.content.into_iter().flatten() {
@@ -168,24 +173,25 @@ impl<'a> Catalog<'a> {
                 let Some(NAMESPACES_HEADER | TOOLS_HEADER) = lines.next() else {
                     continue;
                 };
-                for name in lines.map_while(|line| line.strip_prefix("- ")) {
+                let names = lines.map_while(|line| line.strip_prefix("- "));
+                for name in names {
                     if let Some((namespace, member)) = name.split_once('.') {
                         if let Some(Declaration::Namespace { members, .. }) =
-                            self.0.get_mut(namespace)
+                            self.declarations.get_mut(namespace)
                         {
                             members.shift_remove(member);
                         }
                     } else {
-                        self.0.shift_remove(name);
+                        self.declarations.shift_remove(name);
                     }
                 }
             }
         }
     }
 
-    pub(super) fn finish(self) -> Result<Vec<Cow<'a, RawValue>>> {
+    pub(super) fn finish(self) -> Result<Vec<Cow<'json, RawValue>>> {
         let mut tools = Vec::new();
-        for (name, declaration) in self.0 {
+        for (name, declaration) in self.declarations {
             match declaration {
                 Declaration::Tool(tool) => tools.push(Cow::Borrowed(tool)),
                 Declaration::Namespace { members, .. } if name == DEFAULT_NAMESPACE => {
@@ -195,9 +201,9 @@ impl<'a> Catalog<'a> {
                     mut fields,
                     members,
                 } if !members.is_empty() => {
-                    let members = encode(&members.into_values().collect::<Vec<_>>())?;
+                    let members = tools::encode(&members.into_values().collect::<Vec<_>>())?;
                     fields.insert(field::TOOLS.into(), &members);
-                    tools.push(Cow::Owned(encode(&fields)?));
+                    tools.push(Cow::Owned(tools::encode(&fields)?));
                 }
                 Declaration::Namespace { .. } => {}
             }
@@ -209,19 +215,19 @@ impl<'a> Catalog<'a> {
 // Codex's build_reasoning requests AllTurns only for Lite.
 // https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs
 pub(super) fn classic_reasoning(raw: Option<&RawValue>) -> Result<Option<Box<RawValue>>> {
-    let Some(mut reasoning) = object(raw)? else {
+    let Some(mut reasoning) = tools::object(raw)? else {
         return Ok(None);
     };
     if reasoning
         .get("context")
-        .and_then(|raw| text(raw))
+        .and_then(|raw| tools::text(raw))
         .as_deref()
         != Some("all_turns")
     {
         return Ok(None);
     }
     reasoning.remove("context");
-    encode(&reasoning).map(Some)
+    tools::encode(&reasoning).map(Some)
 }
 
 pub(super) fn missing_tools(raw: Option<&RawValue>) -> bool {

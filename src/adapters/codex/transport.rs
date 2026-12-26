@@ -1,11 +1,21 @@
 use std::sync::Arc;
 
-use axum::{extract::Request, http::Method, response::Response};
-use futures_util::FutureExt;
+use axum::{
+    extract::Request,
+    http::{Method, Request as HttpRequest},
+    response::Response,
+};
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 
+use super::{
+    compaction::{self, RequestPlan},
+    compaction_transport, event, history, lite, multiagent,
+    prompts::Templates,
+    replay, response, tools, websocket,
+};
 use crate::{
+    adapters::websocket::{WebSocketAction, WebSocketContext},
     body::BufferedRequest,
     capabilities::Capabilities,
     config::Provider,
@@ -13,12 +23,6 @@ use crate::{
     protocol::header,
     router::RouterState,
 };
-
-use super::{
-    RequestPlan, Templates, compaction, compaction_transport, history, lite, multiagent, replay,
-    response, tools, websocket,
-};
-use crate::adapters::websocket::{WebSocketAction, WebSocketContext};
 
 pub(crate) async fn forward(
     state: &Arc<RouterState>,
@@ -79,7 +83,7 @@ pub(crate) async fn forward(
     }
     response::restore(
         upstream,
-        provider.capabilities.encrypted_agent_message == Some(true),
+        provider.capabilities.supports_encrypted_agent_messages(),
     )
     .await
 }
@@ -101,6 +105,8 @@ pub(super) fn websocket_request(
     model: Option<&str>,
     stream_id: Option<Value>,
 ) -> WebSocketAction {
+    use futures_util::FutureExt;
+
     let provider = &context.provider;
     let capabilities = provider.capabilities_for(model);
     let prompts = context
@@ -132,10 +138,10 @@ pub(super) fn websocket_request(
         }
         RequestPlan::Summary(summary) => summary,
     };
-    let mut request = axum::http::Request::builder()
+    let mut request = HttpRequest::builder()
         .uri(context.uri.clone())
         .body(())
-        .unwrap();
+        .expect("WebSocket context URI is valid");
     *request.headers_mut() = context.headers.clone();
     request.headers_mut().remove(header::CODEX_RESPONSES_LITE);
     let (parts, _) = request.into_parts();
@@ -152,7 +158,7 @@ pub(super) fn websocket_request(
             )
             .await
             {
-                Ok(response) => compaction::events(&response, stream_id.as_ref()),
+                Ok(response) => event::compaction_sequence(&response, stream_id.as_ref()),
                 Err(response) => {
                     vec![compaction_transport::failure_event(*response, stream_id.as_ref()).await]
                 }

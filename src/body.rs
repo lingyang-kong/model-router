@@ -3,11 +3,12 @@ use std::{
     task::{Context, Poll},
 };
 
-use crate::compression::decode_body;
-use crate::config::remove_body_headers;
-use crate::error::{Error, Result as RouterResult};
-use crate::model_overrides::ModelOverrides;
-use crate::protocol::header;
+use crate::{
+    compression,
+    error::{Error, Result as RouterResult},
+    model_overrides::ModelOverrides,
+    protocol::header,
+};
 use axum::{
     body::{Body, Bytes},
     http::HeaderMap,
@@ -42,9 +43,9 @@ pub(crate) fn request_model(bytes: &[u8]) -> RouterResult<Option<String>> {
 /// Replace only the top-level model value, leaving opaque JSON bytes intact.
 pub(crate) fn rewrite_model(bytes: &[u8], target: &str) -> RouterResult<Vec<u8>> {
     #[derive(Deserialize)]
-    struct Selector<'a> {
+    struct Selector<'json> {
         #[serde(borrow)]
-        model: &'a RawValue,
+        model: &'json RawValue,
     }
     let selector: Selector<'_> = serde_json::from_slice(bytes).map_err(Error::bad_request)?;
     let raw = selector.model.get();
@@ -60,7 +61,7 @@ pub(crate) fn rewrite_model(bytes: &[u8], target: &str) -> RouterResult<Vec<u8>>
 
 pub(crate) fn rewritten_body(bytes: Vec<u8>, headers: &mut HeaderMap) -> reqwest::Body {
     // Changed bytes invalidate their encoding, length, integrity, and trailers.
-    remove_body_headers(headers);
+    header::remove_body_headers(headers);
     headers.remove(header::CONTENT_LENGTH);
     headers.remove(header::TE);
     reqwest::Body::from(bytes)
@@ -80,7 +81,7 @@ impl BufferedRequest {
         let original = collected.to_bytes();
         let decoded = if headers.contains_key(header::CONTENT_ENCODING) {
             Some(
-                decode_body(std::io::Cursor::new(&original), headers)
+                compression::decode_body(std::io::Cursor::new(&original), headers)
                     .await
                     .map_err(Error::bad_request)?,
             )

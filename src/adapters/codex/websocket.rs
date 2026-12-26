@@ -6,12 +6,12 @@ use serde::Deserialize;
 use serde_json::Value;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::{ROUTING_HINT_HEADER, compaction_transport, error_code, event, transport};
-use crate::protocol::field;
+use super::{ROUTING_HINT_HEADER, compaction_transport, event, transport};
 use crate::{
     adapters::websocket::{WebSocketAction, WebSocketContext, WebSocketSwitch},
-    body::rewrite_model,
+    body,
     error::Error,
+    protocol::field,
 };
 
 #[derive(Deserialize)]
@@ -75,7 +75,7 @@ pub(in crate::adapters) async fn route(
         }
         let text = match model {
             Some(target) if selector.model.is_some() && overridden => {
-                match rewrite_model(text.as_bytes(), target) {
+                match body::rewrite_model(text.as_bytes(), target) {
                     Ok(bytes) => String::from_utf8(bytes).expect("JSON is UTF-8").into(),
                     Err(error) => return failure(error, selector.stream_id),
                 }
@@ -126,7 +126,7 @@ pub(super) fn previous_response_not_found(
     stream_id: Option<Value>,
 ) -> WebSocketAction {
     let mut event = serde_json::json!({"type":"error","status":StatusCode::BAD_REQUEST.as_u16(),"error":{
-        "code":error_code::PREVIOUS_RESPONSE_NOT_FOUND, "message":message
+        "code":"previous_response_not_found", "message":message
     }});
     if let Some(stream_id) = stream_id {
         event[field::STREAM_ID] = stream_id;

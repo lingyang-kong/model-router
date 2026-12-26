@@ -6,18 +6,21 @@ use axum::{
     response::Response,
 };
 use futures_util::{Stream, StreamExt};
-use http_body_util::BodyExt;
 use tokio_util::io::ReaderStream;
 
-use crate::protocol::{header, media_type};
+use super::multiagent;
 use crate::{
-    compression::{decode_body, decode_reader},
+    compression,
     error::{Error, Result},
+    protocol::header,
 };
 
+pub(super) const SSE_DATA_PREFIX: &[u8] = b"data: ";
 const SSE_DATA_FIELD: &str = "data:";
 
 pub(crate) async fn restore(response: reqwest::Response, encrypted: bool) -> Result<Response> {
+    use http_body_util::BodyExt;
+
     if !response.status().is_success()
         || matches!(
             response.status(),
@@ -27,10 +30,10 @@ pub(crate) async fn restore(response: reqwest::Response, encrypted: bool) -> Res
         return Ok(crate::router::stream_response(response));
     }
     let content_type = content_type(response.headers());
-    if content_type.starts_with(media_type::EVENT_STREAM) {
+    if content_type.starts_with(header::TEXT_EVENT_STREAM) {
         return stream_sse(response, encrypted);
     }
-    if content_type.split(';').next().unwrap_or("").trim() != media_type::JSON {
+    if content_type.split(';').next().unwrap_or("").trim() != header::APPLICATION_JSON {
         return Ok(crate::router::stream_response(response));
     }
     let response: axum::http::Response<reqwest::Body> = response.into();
@@ -50,15 +53,15 @@ fn content_type(headers: &HeaderMap) -> String {
 }
 
 async fn restore_json_with_encryption(
-    status: axum::http::StatusCode,
-    headers: HeaderMap,
+    status: StatusCode,
+    mut headers: HeaderMap,
     original: Bytes,
     trailers: Option<HeaderMap>,
     encrypted: bool,
 ) -> Result<Response> {
     let decoded = if headers.contains_key(header::CONTENT_ENCODING) {
         Some(
-            decode_body(io::Cursor::new(original.as_ref()), &headers)
+            compression::decode_body(io::Cursor::new(original.as_ref()), &headers)
                 .await
                 .map_err(Error::bad_gateway)?,
         )
@@ -66,50 +69,31 @@ async fn restore_json_with_encryption(
         None
     };
     let bytes = decoded.as_deref().unwrap_or(&original);
-    if let Ok(Some(output)) = super::multiagent::restore_bytes_with_encryption(bytes, encrypted) {
-        return Ok(response_from_parts(
-            status,
-            headers,
-            Body::from(output),
-            true,
-        ));
-    }
-    Ok(response_from_parts(
-        status,
-        headers,
-        Body::new(crate::body::buffered_body(original, trailers)),
-        false,
-    ))
-}
-
-fn response_from_parts(
-    status: axum::http::StatusCode,
-    mut headers: HeaderMap,
-    body: Body,
-    rewritten: bool,
-) -> Response {
-    if rewritten {
+    let body = if let Ok(Some(output)) = multiagent::restore_bytes_with_encryption(bytes, encrypted)
+    {
         clean_rewritten_headers(&mut headers);
+        Body::from(output)
     } else {
-        crate::config::sanitize_headers(&mut headers);
-    }
+        header::sanitize(&mut headers);
+        Body::new(crate::body::buffered_body(original, trailers))
+    };
     let mut response = Response::new(body);
     *response.status_mut() = status;
     *response.headers_mut() = headers;
-    response
+    Ok(response)
 }
 
 pub(super) fn clean_rewritten_headers(headers: &mut HeaderMap) {
-    crate::config::remove_body_headers(headers);
+    header::remove_body_headers(headers);
     headers.remove(header::CONTENT_LENGTH);
-    crate::config::sanitize_headers(headers);
+    header::sanitize(headers);
 }
 
 fn stream_sse(response: reqwest::Response, encrypted: bool) -> Result<Response> {
     let status = response.status();
     let mut headers = response.headers().clone();
     let reader = crate::body::response_reader(response);
-    let reader = decode_reader(reader, &headers).map_err(Error::bad_gateway)?;
+    let reader = compression::decode_reader(reader, &headers).map_err(Error::bad_gateway)?;
     clean_rewritten_headers(&mut headers);
     let stream = transform_sse_with_encryption(ReaderStream::new(reader), encrypted);
     let mut response = Response::new(Body::from_stream(stream));
@@ -121,45 +105,51 @@ fn stream_sse(response: reqwest::Response, encrypted: bool) -> Result<Response> 
 fn transform_sse_with_encryption<S>(
     input: S,
     encrypted: bool,
-) -> impl Stream<Item = std::result::Result<Bytes, io::Error>> + Send
+) -> impl Stream<Item = io::Result<Bytes>> + Send
 where
-    S: Stream<Item = std::result::Result<Bytes, io::Error>> + Send + 'static,
+    S: Stream<Item = io::Result<Bytes>> + Send + 'static,
 {
     frame_sse(input)
         .map(move |result| result.map(|event| transform_event_with_encryption(event, encrypted)))
 }
 
-fn frame_sse<S>(input: S) -> impl Stream<Item = std::result::Result<Bytes, io::Error>> + Send
+fn frame_sse<S>(input: S) -> impl Stream<Item = io::Result<Bytes>> + Send
 where
-    S: Stream<Item = std::result::Result<Bytes, io::Error>> + Send + 'static,
+    S: Stream<Item = io::Result<Bytes>> + Send + 'static,
 {
-    futures_util::stream::unfold(
-        (
-            Box::pin(input)
-                as Pin<Box<dyn Stream<Item = std::result::Result<Bytes, io::Error>> + Send>>,
-            SseParser::default(),
-            VecDeque::<Vec<u8>>::new(),
-            false,
-        ),
-        |(mut input, mut parser, mut ready, mut ended)| async move {
-            loop {
-                if let Some(output) = ready.pop_front() {
-                    return Some((Ok(Bytes::from(output)), (input, parser, ready, ended)));
-                }
-                if ended {
-                    parser.finish(&mut ready);
-                    return ready
-                        .pop_front()
-                        .map(|output| (Ok(Bytes::from(output)), (input, parser, ready, true)));
-                }
-                match input.next().await {
-                    Some(Ok(chunk)) => parser.push(&chunk, &mut ready),
-                    Some(Err(error)) => return Some((Err(error), (input, parser, ready, true))),
-                    None => ended = true,
+    struct Frames<S> {
+        input: Pin<Box<S>>,
+        parser: SseParser,
+        ready: VecDeque<Vec<u8>>,
+        ended: bool,
+    }
+
+    let frames = Frames {
+        input: Box::pin(input),
+        parser: SseParser::default(),
+        ready: VecDeque::new(),
+        ended: false,
+    };
+    futures_util::stream::unfold(frames, |mut frames| async move {
+        loop {
+            if let Some(output) = frames.ready.pop_front() {
+                return Some((Ok(Bytes::from(output)), frames));
+            }
+            if frames.ended {
+                return None;
+            }
+            match frames.input.next().await {
+                Some(Ok(chunk)) => frames.parser.push(&chunk, &mut frames.ready),
+                end => {
+                    frames.ended = true;
+                    frames.parser.finish(&mut frames.ready);
+                    if let Some(Err(error)) = end {
+                        return Some((Err(error), frames));
+                    }
                 }
             }
-        },
-    )
+        }
+    })
 }
 
 #[derive(Default)]
@@ -248,12 +238,11 @@ impl SseParser {
 }
 
 fn transform_event_with_encryption(event: Bytes, encrypted: bool) -> Bytes {
-    if !super::multiagent::response_may_need_adaptation(&event) {
+    if !multiagent::response_may_need_adaptation(&event) {
         return event;
     }
-    let text = match std::str::from_utf8(&event) {
-        Ok(text) => text,
-        Err(_) => return event,
+    let Ok(text) = std::str::from_utf8(&event) else {
+        return event;
     };
     let lines: Vec<_> = text.split_inclusive('\n').collect();
     let data: Vec<&str> = lines
@@ -269,7 +258,7 @@ fn transform_event_with_encryption(event: Bytes, encrypted: bool) -> Bytes {
     }
     let joined = data.join("\n");
     let Ok(Some(mut rewritten)) =
-        super::multiagent::restore_bytes_with_encryption(joined.as_bytes(), encrypted)
+        multiagent::restore_bytes_with_encryption(joined.as_bytes(), encrypted)
     else {
         return event;
     };
@@ -282,7 +271,7 @@ fn transform_event_with_encryption(event: Bytes, encrypted: bool) -> Bytes {
         let ending = if line.ends_with('\n') { "\n" } else { "" };
         if line.starts_with(SSE_DATA_FIELD) {
             if !replaced {
-                out.extend_from_slice(super::SSE_DATA_PREFIX);
+                out.extend_from_slice(SSE_DATA_PREFIX);
                 out.extend_from_slice(&rewritten);
                 out.extend_from_slice(ending.as_bytes());
                 replaced = true;
@@ -298,6 +287,7 @@ fn transform_event_with_encryption(event: Bytes, encrypted: bool) -> Bytes {
 mod tests {
     use super::*;
     use async_compression::tokio::bufread::GzipEncoder;
+    use http_body_util::BodyExt;
     use serde_json::Value;
     use tokio::io::{AsyncReadExt, BufReader};
 
@@ -447,7 +437,7 @@ mod tests {
         let first = Bytes::from_static(
             ": keepalive\r\n\r\nevent: response.delta\ndata: {\"delta\":\"雪\"}\n\n".as_bytes(),
         );
-        let second = futures_util::stream::pending::<std::result::Result<Bytes, io::Error>>();
+        let second = futures_util::stream::pending::<io::Result<Bytes>>();
         let output = transform_sse_with_encryption(
             futures_util::stream::once(async move { Ok(first) }).chain(second),
             false,

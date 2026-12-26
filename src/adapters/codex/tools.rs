@@ -5,24 +5,24 @@ use serde_json::value::RawValue;
 
 use super::lite;
 use crate::{
-    body::has_json_unicode_escape,
+    body,
     capabilities::Capabilities,
     error::{Error, Result},
-    protocol::{field, item_type, role},
+    protocol::{field, item_type, value},
 };
 
-pub(super) type Object<'a> = BTreeMap<String, &'a RawValue>;
+pub(super) type Object<'json> = BTreeMap<String, &'json RawValue>;
 
 #[derive(Deserialize)]
-pub(super) struct ToolKind<'a> {
+pub(super) struct ToolKind<'json> {
     #[serde(rename = "type", borrow)]
-    pub kind: Option<Cow<'a, str>>,
+    pub kind: Option<Cow<'json, str>>,
     #[serde(borrow)]
-    pub name: Option<Cow<'a, str>>,
+    pub name: Option<Cow<'json, str>>,
 }
 
-impl<'a> ToolKind<'a> {
-    pub(super) fn parse(raw: &'a RawValue) -> Option<Self> {
+impl<'json> ToolKind<'json> {
+    pub(super) fn parse(raw: &'json RawValue) -> Option<Self> {
         serde_json::from_str(raw.get()).ok()
     }
 }
@@ -69,7 +69,7 @@ pub(super) fn prepare(
         && (!candidates.iter().any(|(enabled, _)| *enabled)
             || (!candidates.into_iter().any(|(enabled, kind)| {
                 enabled && memchr::memmem::find(bytes, kind.as_bytes()).is_some()
-            }) && !has_json_unicode_escape(bytes)))
+            }) && !body::has_json_unicode_escape(bytes)))
     {
         return Ok(None);
     }
@@ -80,13 +80,13 @@ pub(super) fn prepare(
     };
     let mut request: Object<'_> = serde_json::from_slice(bytes).map_err(Error::bad_request)?;
     let original_tools = request.get(field::TOOLS).copied();
-    let promote = classic && lite::missing_tools(original_tools);
-    let (input, catalog) = adapt_input(
-        request.get(field::INPUT).copied(),
-        classic,
-        promote,
-        &remove_tool,
-    )?;
+    let additional = match classic {
+        false => AdditionalTools::Filter,
+        true if lite::missing_tools(original_tools) => AdditionalTools::Promote,
+        true => AdditionalTools::Remove,
+    };
+    let AdaptedInput { input, catalog } =
+        adapt_input(request.get(field::INPUT).copied(), additional, &remove_tool)?;
     let tools = match catalog {
         Some(catalog) => Some(encode(&catalog)?),
         None => filter(original_tools, &remove_tool)?
@@ -130,10 +130,10 @@ pub(super) fn prepare(
         .map_err(Error::bad_request)
 }
 
-fn filter<'a>(
-    raw: Option<&'a RawValue>,
+fn filter<'json>(
+    raw: Option<&'json RawValue>,
     remove_tool: &impl Fn(&RawValue) -> bool,
-) -> Result<Option<Vec<&'a RawValue>>> {
+) -> Result<Option<Vec<&'json RawValue>>> {
     let Some(mut tools) = array(raw)? else {
         return Ok(None);
     };
@@ -142,17 +142,28 @@ fn filter<'a>(
     Ok((tools.len() != original_len).then_some(tools))
 }
 
-type AdaptedInput<'a> = (Option<Box<RawValue>>, Option<Vec<Cow<'a, RawValue>>>);
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AdditionalTools {
+    Filter,
+    Promote,
+    Remove,
+}
 
-fn adapt_input<'a>(
-    input: Option<&'a RawValue>,
-    classic: bool,
-    promote: bool,
+#[derive(Default)]
+struct AdaptedInput<'json> {
+    input: Option<Box<RawValue>>,
+    catalog: Option<Vec<Cow<'json, RawValue>>>,
+}
+
+fn adapt_input<'json>(
+    input: Option<&'json RawValue>,
+    additional: AdditionalTools,
     remove_tool: &impl Fn(&RawValue) -> bool,
-) -> Result<AdaptedInput<'a>> {
+) -> Result<AdaptedInput<'json>> {
     let Some(items) = array(input)? else {
-        return Ok((None, None));
+        return Ok(AdaptedInput::default());
     };
+    let promote = additional == AdditionalTools::Promote;
     let current_prefix = promote && items.first().is_some_and(|raw| lite::current_prefix(raw));
     let mut catalog = lite::Catalog::default();
     let mut changed = false;
@@ -170,18 +181,19 @@ fn adapt_input<'a>(
                 continue;
             }
         }
-        let item: Object<'a> = serde_json::from_str(raw.get()).map_err(Error::bad_request)?;
+        let item: Object<'json> = serde_json::from_str(raw.get()).map_err(Error::bad_request)?;
         let raw_tools = item.get(field::TOOLS).copied();
-        if classic {
+        if additional != AdditionalTools::Filter {
             changed = true;
             if promote
                 && (!current_prefix || index == 0)
                 && item
                     .get(field::ROLE)
-                    .is_none_or(|raw| text(raw).as_deref() == Some(role::DEVELOPER))
+                    .is_none_or(|raw| text(raw).as_deref() == Some(value::ROLE_DEVELOPER))
                 && let Some(tools) = array(raw_tools)?
             {
-                for tool in tools.into_iter().filter(|tool| !remove_tool(tool)) {
+                let supported = tools.into_iter().filter(|tool| !remove_tool(tool));
+                for tool in supported {
                     catalog.declare(tool)?;
                 }
             }
@@ -201,5 +213,8 @@ fn adapt_input<'a>(
     }
     let catalog = catalog.finish()?;
     let input = changed.then(|| encode(&updated)).transpose()?;
-    Ok((input, (!catalog.is_empty()).then_some(catalog)))
+    Ok(AdaptedInput {
+        input,
+        catalog: (!catalog.is_empty()).then_some(catalog),
+    })
 }

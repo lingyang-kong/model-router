@@ -1,12 +1,17 @@
 use std::io;
 
-use crate::protocol::{encoding, header};
 use async_compression::tokio::bufread::{
     BrotliDecoder, GzipDecoder, GzipEncoder, ZlibDecoder, ZstdDecoder,
 };
 use axum::{body::Body, http::HeaderMap};
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 use tokio_util::io::ReaderStream;
+
+use crate::protocol::header;
+
+pub(crate) const GZIP: &str = "gzip";
+const X_GZIP: &str = "x-gzip";
+const IDENTITY: &str = "identity";
 
 /// Negotiate gzip or identity, honoring exclusions and explicit preferences.
 pub(crate) fn accepts_gzip(headers: &HeaderMap) -> crate::error::Result<bool> {
@@ -22,8 +27,8 @@ pub(crate) fn accepts_gzip(headers: &HeaderMap) -> crate::error::Result<bool> {
                 .to_ascii_lowercase()
                 .as_str()
             {
-                encoding::GZIP | encoding::X_GZIP => &mut gzip,
-                encoding::IDENTITY => &mut identity,
+                GZIP | X_GZIP => &mut gzip,
+                IDENTITY => &mut identity,
                 "*" => &mut wildcard,
                 _ => continue,
             };
@@ -84,19 +89,19 @@ pub(crate) fn decode_reader<'a, R: AsyncRead + Send + Unpin + 'a>(
             .map(str::trim)
             .filter(|encoding| !encoding.is_empty())
         {
-            if encoding.eq_ignore_ascii_case(encoding::IDENTITY) {
+            if encoding.eq_ignore_ascii_case(IDENTITY) {
                 continue;
             }
             let buffered = BufReader::new(reader);
             reader = match encoding.to_ascii_lowercase().as_str() {
-                encoding::GZIP | encoding::X_GZIP => {
+                GZIP | X_GZIP => {
                     let mut decoder = GzipDecoder::new(buffered);
                     decoder.multiple_members(true);
                     Box::new(decoder)
                 }
-                encoding::DEFLATE => Box::new(ZlibDecoder::new(buffered)),
-                encoding::BROTLI => Box::new(BrotliDecoder::new(buffered)),
-                encoding::ZSTD => {
+                "deflate" => Box::new(ZlibDecoder::new(buffered)),
+                "br" => Box::new(BrotliDecoder::new(buffered)),
+                "zstd" => {
                     let mut decoder = ZstdDecoder::new(buffered);
                     decoder.multiple_members(true);
                     Box::new(decoder)

@@ -5,23 +5,18 @@ use serde_json::{json, value::RawValue};
 
 use super::{
     multiagent,
-    tools::{Object, ToolKind, array, encode, text},
+    tools::{self, Object, ToolKind},
 };
 use crate::{
-    body::has_json_unicode_escape,
+    body,
     capabilities::Capabilities,
     error::{Error, Result},
-    protocol::{field, item_type, role, value},
+    protocol::{field, item_type, value},
 };
 
 pub(super) fn prepare(bytes: &[u8], capabilities: &Capabilities) -> Result<Option<Vec<u8>>> {
     // Rewriting a dotted collaboration name can introduce a namespace field.
-    let normalized = multiagent::prepare_bytes_with_encryption(
-        bytes,
-        capabilities.agent_message == Some(false),
-        capabilities.encrypted_agent_message == Some(true),
-    )
-    .map_err(Error::bad_request)?;
+    let normalized = multiagent::prepare(bytes, capabilities).map_err(Error::bad_request)?;
     let adapted = adapt_tools(normalized.as_deref().unwrap_or(bytes), capabilities)?;
     Ok(adapted.or(normalized))
 }
@@ -34,7 +29,7 @@ fn adapt_tools(bytes: &[u8], capabilities: &Capabilities) -> Result<Option<Vec<u
         (strip_namespace, field::NAMESPACE),
     ];
     if !candidates.iter().any(|(enabled, _)| *enabled)
-        || (!has_json_unicode_escape(bytes)
+        || (!body::has_json_unicode_escape(bytes)
             && !candidates.into_iter().any(|(enabled, key)| {
                 enabled && memchr::memmem::find(bytes, key.as_bytes()).is_some()
             }))
@@ -43,7 +38,7 @@ fn adapt_tools(bytes: &[u8], capabilities: &Capabilities) -> Result<Option<Vec<u
     }
 
     let mut request: Object<'_> = serde_json::from_slice(bytes).map_err(Error::bad_request)?;
-    let Some(items) = array(request.get(field::INPUT).copied())? else {
+    let Some(items) = tools::array(request.get(field::INPUT).copied())? else {
         return Ok(None);
     };
     let mut updated = Vec::with_capacity(items.len());
@@ -56,7 +51,7 @@ fn adapt_tools(bytes: &[u8], capabilities: &Capabilities) -> Result<Option<Vec<u
     if !changed {
         return Ok(None);
     }
-    let input = encode(&updated)?;
+    let input = tools::encode(&updated)?;
     request.insert(field::INPUT.into(), &input);
     serde_json::to_vec(&request)
         .map(Some)
@@ -84,7 +79,7 @@ fn adapt_item(
         return Ok(Some(message));
     }
     if strip_namespace && item.remove(field::NAMESPACE).is_some() {
-        return encode(&item).map(Some);
+        return tools::encode(&item).map(Some);
     }
     Ok(None)
 }
@@ -105,7 +100,7 @@ fn convert_output(item: &Object<'_>) -> Result<Option<Box<RawValue>>> {
     let Some(output) = item.get(field::OUTPUT) else {
         return Ok(None);
     };
-    let string = |key: &str| item.get(key).copied().and_then(text);
+    let string = |key: &str| item.get(key).copied().and_then(tools::text);
     let label = match (string(field::NAMESPACE), string(field::NAME)) {
         (Some(namespace), Some(name)) if !namespace.is_empty() && !name.is_empty() => {
             format!("Tool output from {namespace}.{name}:")
@@ -113,12 +108,13 @@ fn convert_output(item: &Object<'_>) -> Result<Option<Box<RawValue>>> {
         (_, Some(name)) if !name.is_empty() => format!("Tool output from {name}:"),
         _ => "Tool output:".to_owned(),
     };
-    let input_text =
-        |text: String| encode(&json!({"type":item_type::INPUT_TEXT,"text":text})).map(Cow::Owned);
+    let input_text = |text: String| {
+        tools::encode(&json!({"type":item_type::INPUT_TEXT,"text":text})).map(Cow::Owned)
+    };
     let mut content = vec![input_text(label)?];
-    if let Some(text) = text(output) {
+    if let Some(text) = tools::text(output) {
         content.push(input_text(text)?);
-    } else if let Some(parts) = array(Some(output))? {
+    } else if let Some(parts) = tools::array(Some(output))? {
         for part in parts {
             let kind = ToolKind::parse(part).and_then(|part| part.kind);
             if !matches!(
@@ -133,15 +129,15 @@ fn convert_output(item: &Object<'_>) -> Result<Option<Box<RawValue>>> {
         return Ok(None);
     }
     #[derive(Serialize)]
-    struct Message<'a> {
+    struct Message<'json> {
         #[serde(rename = "type")]
         kind: &'static str,
         role: &'static str,
-        content: Vec<Cow<'a, RawValue>>,
+        content: Vec<Cow<'json, RawValue>>,
     }
-    encode(&Message {
+    tools::encode(&Message {
         kind: item_type::MESSAGE,
-        role: role::TOOL,
+        role: value::ROLE_TOOL,
         content,
     })
     .map(Some)

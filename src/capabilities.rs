@@ -32,6 +32,10 @@ impl Capabilities {
         self.websocket == Some(true)
     }
 
+    pub(crate) fn supports_encrypted_agent_messages(&self) -> bool {
+        self.encrypted_agent_message == Some(true)
+    }
+
     pub(crate) fn requires_uncompressed_requests(&self) -> bool {
         self.compressed_requests == Some(false)
     }

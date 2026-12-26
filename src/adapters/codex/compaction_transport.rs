@@ -1,22 +1,26 @@
-use std::{io, sync::Arc, time::Duration};
+use std::{future::Future, io, sync::Arc, time::Duration};
 
 use axum::{
     Json,
     body::{Body, Bytes},
-    http::{HeaderMap, Method, StatusCode, request::Parts},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, request::Parts},
     response::{IntoResponse, Response},
 };
-use futures_util::{FutureExt, Stream, TryStreamExt};
+use futures_util::Stream;
 use serde_json::Value;
 use tokio_util::io::StreamReader;
 
 use super::{
     compaction::{self, SummaryRequest},
-    lite, replay,
-    response::clean_rewritten_headers,
+    event, lite, replay, response,
 };
-use crate::protocol::{field, header, media_type};
-use crate::{compression::decode_body, config::Provider, error::Error, router::RouterState};
+use crate::{
+    compression,
+    config::Provider,
+    error::Error,
+    protocol::{field, header},
+    router::RouterState,
+};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -28,14 +32,16 @@ pub(super) async fn summarize(
     mut summary: SummaryRequest,
 ) -> Result<Value, Box<Response>> {
     parts.method = Method::POST;
-    clean_rewritten_headers(&mut parts.headers);
-    crate::config::remove_websocket_headers(&mut parts.headers);
-    parts
-        .headers
-        .insert(header::CONTENT_TYPE, media_type::JSON.parse().unwrap());
-    parts
-        .headers
-        .insert(header::ACCEPT, media_type::JSON.parse().unwrap());
+    response::clean_rewritten_headers(&mut parts.headers);
+    header::remove_websocket_headers(&mut parts.headers);
+    parts.headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(header::APPLICATION_JSON),
+    );
+    parts.headers.insert(
+        header::ACCEPT,
+        HeaderValue::from_static(header::APPLICATION_JSON),
+    );
     let capabilities = provider.capabilities_for(summary.model.as_deref());
     loop {
         let body = summary.body().map_err(IntoResponse::into_response)?;
@@ -55,7 +61,7 @@ pub(super) async fn summarize(
         let status = response.status();
         let headers = response.headers().clone();
         let reader = crate::body::response_reader(response);
-        let bytes = decode_body(reader, &headers)
+        let bytes = compression::decode_body(reader, &headers)
             .await
             .map_err(|error| Error::bad_gateway(error).into_response())?;
         if !status.is_success() {
@@ -71,7 +77,7 @@ pub(super) async fn summarize(
 }
 
 fn summary_error(status: StatusCode, mut headers: HeaderMap, bytes: Vec<u8>) -> Response {
-    clean_rewritten_headers(&mut headers);
+    response::clean_rewritten_headers(&mut headers);
     let mut response = Response::new(Body::from(bytes));
     *response.status_mut() = status;
     *response.headers_mut() = headers;
@@ -79,24 +85,26 @@ fn summary_error(status: StatusCode, mut headers: HeaderMap, bytes: Vec<u8>) -> 
 }
 
 pub(super) fn sse(
-    work: impl std::future::Future<Output = Result<Value, Box<Response>>> + Send + 'static,
+    work: impl Future<Output = Result<Value, Box<Response>>> + Send + 'static,
 ) -> Response {
     // Returning the body immediately lets a dropped client cancel summary generation.
     let heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     Response::builder()
-        .header(header::CONTENT_TYPE, media_type::EVENT_STREAM)
+        .header(header::CONTENT_TYPE, header::TEXT_EVENT_STREAM)
         .header(header::CACHE_CONTROL, "no-cache")
         .body(Body::from_stream(sse_chunks(work, heartbeat)))
-        .unwrap()
+        .expect("static SSE response headers are valid")
 }
 
 fn sse_chunks(
-    work: impl std::future::Future<Output = Result<Value, Box<Response>>> + Send + 'static,
+    work: impl Future<Output = Result<Value, Box<Response>>> + Send + 'static,
     heartbeat: tokio::time::Interval,
 ) -> impl Stream<Item = Result<Bytes, io::Error>> + Send {
+    use futures_util::FutureExt;
+
     let terminal_event = async move {
         match work.await {
-            Ok(response) => encode_sse(compaction::events(&response, None)),
+            Ok(response) => encode_sse(event::compaction_sequence(&response, None)),
             Err(response) => encode_sse(vec![sse_failure_event(*response).await]),
         }
     };
@@ -119,7 +127,7 @@ fn sse_chunks(
 fn encode_sse(events: Vec<Value>) -> Bytes {
     let mut bytes = Vec::new();
     for event in events {
-        bytes.extend_from_slice(super::SSE_DATA_PREFIX);
+        bytes.extend_from_slice(response::SSE_DATA_PREFIX);
         serde_json::to_writer(&mut bytes, &event).expect("JSON event serializes");
         bytes.extend_from_slice(b"\n\n");
     }
@@ -128,7 +136,7 @@ fn encode_sse(events: Vec<Value>) -> Bytes {
 
 async fn sse_failure_event(response: Response) -> Value {
     let (status, error) = failure_details(response).await;
-    serde_json::json!({"type":"response.failed", "status":status, "response":{"status":"failed", "error":error}})
+    serde_json::json!({"type":event::FAILED, "status":status, "response":{"status":"failed", "error":error}})
 }
 
 pub(super) async fn failure_event(response: Response, stream_id: Option<&Value>) -> Value {
@@ -141,10 +149,12 @@ pub(super) async fn failure_event(response: Response, stream_id: Option<&Value>)
 }
 
 async fn failure_details(response: Response) -> (u16, Value) {
+    use futures_util::TryStreamExt;
+
     let (parts, body) = response.into_parts();
     let status = parts.status.as_u16();
     let reader = StreamReader::new(body.into_data_stream().map_err(io::Error::other));
-    let body = decode_body(reader, &parts.headers)
+    let body = compression::decode_body(reader, &parts.headers)
         .await
         .unwrap_or_else(|error| error.to_string().into_bytes());
     let mut error = serde_json::from_slice::<Value>(&body)
@@ -166,10 +176,9 @@ async fn failure_details(response: Response) -> (u16, Value) {
         .headers
         .get(axum::http::header::RETRY_AFTER)
         .and_then(|value| value.to_str().ok())
+        && let Some(object) = error.as_object_mut()
     {
-        let headers = error
-            .as_object_mut()
-            .unwrap()
+        let headers = object
             .entry("headers")
             .or_insert_with(|| serde_json::json!({}));
         if !headers.is_object() {
@@ -268,7 +277,7 @@ mod tests {
         let stream = sse(async { Err(Box::new(response)) });
         assert_eq!(
             stream.headers()[header::CONTENT_TYPE],
-            media_type::EVENT_STREAM
+            header::TEXT_EVENT_STREAM
         );
         let bytes = axum::body::to_bytes(stream.into_body(), usize::MAX)
             .await

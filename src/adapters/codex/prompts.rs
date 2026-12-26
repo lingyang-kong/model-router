@@ -1,7 +1,6 @@
 use std::{
     collections::BTreeMap,
     env, fs,
-    io::Write,
     path::{Path, PathBuf},
     sync::{Arc, LazyLock, Mutex},
     time::{Duration, Instant},
@@ -9,7 +8,7 @@ use std::{
 
 use anyhow::{Result, ensure};
 use axum::{
-    body::{Body, to_bytes},
+    body::{self, Body},
     http::{HeaderMap, StatusCode, Uri},
 };
 use semver::{BuildMetadata, Version};
@@ -58,12 +57,13 @@ fn client_version(headers: &HeaderMap, uri: &Uri) -> Option<Version> {
 }
 
 fn cache_path() -> Option<PathBuf> {
-    let absolute = |key| {
+    let absolute_path = |key| {
         env::var_os(key)
             .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
+            .filter(|path| path.is_absolute())
     };
-    let root = absolute("XDG_CACHE_HOME").or_else(|| absolute("HOME").map(|p| p.join(".cache")))?;
+    let root = absolute_path("XDG_CACHE_HOME")
+        .or_else(|| absolute_path("HOME").map(|path| path.join(".cache")))?;
     Some(root.join("model-router/codex-prompts.json"))
 }
 
@@ -79,8 +79,8 @@ impl Store {
     fn load(path: &Path) -> Option<Self> {
         let mut store: Self = serde_json::from_slice(&fs::read(path).ok()?).ok()?;
         store.versions.retain(|_, index| {
-            store.templates.get(*index).is_some_and(|pair| {
-                [&pair.prompt, &pair.summary_prefix]
+            store.templates.get(*index).is_some_and(|template| {
+                [&template.prompt, &template.summary_prefix]
                     .iter()
                     .all(|s| s.len() <= MAX_BYTES && !s.trim().is_empty())
             })
@@ -89,7 +89,11 @@ impl Store {
     }
 
     fn insert(&mut self, version: Version, pair: Templates) {
-        let index = match self.templates.iter().position(|t| **t == pair) {
+        let index = match self
+            .templates
+            .iter()
+            .position(|template| **template == pair)
+        {
             Some(index) => index,
             None => {
                 self.templates.push(Arc::new(pair));
@@ -102,7 +106,7 @@ impl Store {
     fn select(&self, version: &Version) -> Arc<Templates> {
         self.versions.range(..=version).next_back().map_or_else(
             || Arc::clone(&FALLBACK),
-            |(_, &i)| Arc::clone(&self.templates[i]),
+            |(_, &index)| Arc::clone(&self.templates[index]),
         )
     }
 
@@ -160,22 +164,32 @@ impl PromptCache {
             "{file} returned {}",
             response.status()
         );
-        let bytes = to_bytes(Body::new(reqwest::Body::from(response)), MAX_BYTES).await?;
+        let bytes = body::to_bytes(Body::new(reqwest::Body::from(response)), MAX_BYTES).await?;
         let text = std::str::from_utf8(&bytes)?;
         ensure!(!text.trim().is_empty(), "{file} is empty");
         Ok(text.to_owned())
     }
 
     fn save(&self, version: Version, pair: Templates) -> Result<()> {
-        let _writer = self.writer.lock().unwrap();
-        let mut store = self.store.lock().unwrap();
+        use std::io::Write;
+
+        let _writer = self
+            .writer
+            .lock()
+            .expect("prompt cache writer mutex is not poisoned");
+        let mut store = self
+            .store
+            .lock()
+            .expect("prompt cache store mutex is not poisoned");
         store.insert(version, pair);
         let Some(path) = &self.path else {
             return Ok(());
         };
         let bytes = serde_json::to_vec(&*store)?;
         drop(store);
-        let parent = path.parent().unwrap();
+        let parent = path
+            .parent()
+            .expect("prompt cache path includes a parent directory");
         fs::create_dir_all(parent)?;
         let mut file = tempfile::NamedTempFile::new_in(parent)?;
         file.write_all(&bytes)?;
@@ -199,7 +213,10 @@ impl PromptCache {
         let Some(version) = client_version(headers, uri) else {
             return Arc::clone(&FALLBACK);
         };
-        let mut store = self.store.lock().unwrap();
+        let mut store = self
+            .store
+            .lock()
+            .expect("prompt cache store mutex is not poisoned");
         let pair = store.select(&version);
         if store.request_download(&version) {
             let cache = Arc::clone(self);
@@ -217,7 +234,7 @@ impl PromptCache {
 mod tests {
     use super::*;
     use axum::Router;
-    use tokio::{net::TcpListener, time::timeout};
+    use tokio::{net::TcpListener, time};
 
     #[test]
     fn client_version_prefers_the_full_release_over_the_catalog_query() {
@@ -322,7 +339,7 @@ mod tests {
                 assert!(Arc::ptr_eq(&cache.for_request(&headers, &uri), &FALLBACK));
             }
         }
-        let mut saved = timeout(Duration::from_secs(5), async {
+        let mut saved = time::timeout(Duration::from_secs(5), async {
             loop {
                 if let Some(store) = Store::load(&path)
                     && store.versions.len() == 2
