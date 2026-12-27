@@ -13,9 +13,8 @@ use crate::catalog::CatalogState;
 use crate::client::ClientKind;
 use crate::config::RouteAction;
 use crate::error::{Error, Result};
-use crate::protocol::header;
 use crate::provider::Provider;
-use crate::{Config, codex, websocket};
+use crate::{Config, codex, header, websocket};
 
 pub(crate) struct RouterState {
     pub config: Config,
@@ -188,7 +187,7 @@ async fn handle_request(
                 && (path.ends_with("/responses") || path.ends_with("/responses/compact"))
             {
                 let bytes = rewritten.as_deref().unwrap_or_else(|| buffered.decoded());
-                crate::responses_input::filter_configured(bytes, &provider.drop_input_item_types)?
+                crate::responses::input::filter_configured(bytes, &provider.drop_input_item_types)?
                     .or(rewritten)
             } else {
                 rewritten

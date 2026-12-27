@@ -8,7 +8,7 @@ use axum::http::HeaderMap;
 use tokio::io::{AsyncRead, AsyncReadExt, BufReader};
 use tokio_util::io::ReaderStream;
 
-use crate::protocol::header;
+use crate::header;
 
 pub(crate) const GZIP: &str = "gzip";
 const X_GZIP: &str = "x-gzip";

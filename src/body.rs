@@ -1,10 +1,9 @@
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
-use crate::compression;
 use crate::error::{Error, Result as RouterResult};
 use crate::model_overrides::ModelOverrides;
-use crate::protocol::header;
+use crate::{compression, header};
 use axum::body::{Body, Bytes};
 use axum::http::HeaderMap;
 use http_body::{Body as HttpBody, Frame, SizeHint};

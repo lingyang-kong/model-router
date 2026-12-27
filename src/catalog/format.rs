@@ -6,7 +6,6 @@ use serde_json::{Map, Value};
 use super::codex as metadata;
 use crate::capabilities::Capabilities;
 use crate::error::{Error, Result};
-use crate::protocol::{field, value};
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -26,16 +25,16 @@ impl CatalogFormat {
     fn metadata_fields(self) -> &'static [(&'static str, &'static str)] {
         match self {
             Self::Codex => &[
-                (field::NAME, field::DISPLAY_NAME),
-                (field::DESCRIPTION, field::DESCRIPTION),
-                (field::REASONING_LEVEL, field::DEFAULT_REASONING_LEVEL),
-                (field::REASONING_LEVELS, field::SUPPORTED_REASONING_LEVELS),
+                ("name", "display_name"),
+                ("description", "description"),
+                ("reasoning_level", "default_reasoning_level"),
+                ("reasoning_levels", "supported_reasoning_levels"),
             ],
             Self::Openai | Self::Anthropic => &[
-                (field::NAME, field::DISPLAY_NAME),
-                (field::DESCRIPTION, field::DESCRIPTION),
-                (field::REASONING_LEVEL, field::REASONING_LEVEL),
-                (field::REASONING_LEVELS, field::REASONING_LEVELS),
+                ("name", "display_name"),
+                ("description", "description"),
+                ("reasoning_level", "reasoning_level"),
+                ("reasoning_levels", "reasoning_levels"),
             ],
         }
     }
@@ -70,7 +69,7 @@ impl CatalogFormat {
 
     pub fn context_window(self, model: &Value) -> Option<&Value> {
         match self {
-            Self::Openai => model.get(field::MAX_MODEL_LEN),
+            Self::Openai => model.get("max_model_len"),
             Self::Anthropic | Self::Codex => None,
         }
     }
@@ -101,7 +100,7 @@ impl CatalogFormat {
             _ => return Err(Error::bad_gateway("Catalog models must be objects")),
         };
         let local_shared = source.shared_metadata(model);
-        let has_local_name = local_shared.contains_key(field::NAME);
+        let has_local_name = local_shared.contains_key("name");
         let target_id = source.model_id(model)?;
 
         let mut result = match base {
@@ -133,18 +132,15 @@ impl CatalogFormat {
                 let mut result = Value::Object(self.settings(&shared));
                 match self {
                     Self::Openai => {
-                        result[field::OBJECT] = Value::String(value::MODEL.into());
-                        result[field::CREATED] = Value::from(0);
-                        result[field::OWNED_BY] = Value::String(provider.into());
+                        result["object"] = Value::String("model".into());
+                        result["created"] = Value::from(0);
+                        result["owned_by"] = Value::String(provider.into());
                     }
                     Self::Anthropic => {
-                        result[field::TYPE] = Value::String(value::MODEL.into());
-                        result[field::CREATED_AT] = Value::String("1970-01-01T00:00:00Z".into());
-                        if !result
-                            .get(field::DISPLAY_NAME)
-                            .is_some_and(Value::is_string)
-                        {
-                            result[field::DISPLAY_NAME] = Value::String(target_id.into());
+                        result["type"] = Value::String("model".into());
+                        result["created_at"] = Value::String("1970-01-01T00:00:00Z".into());
+                        if !result.get("display_name").is_some_and(Value::is_string) {
+                            result["display_name"] = Value::String(target_id.into());
                         }
                     }
                     Self::Codex => unreachable!("Codex projections require a native row or donor"),
@@ -157,7 +153,7 @@ impl CatalogFormat {
             metadata::apply_context_window(&mut result, source, model);
             metadata::apply_capabilities(&mut result, capabilities);
             if base.is_some() && !has_local_name {
-                result[field::DISPLAY_NAME] = Value::String(target_id.into());
+                result["display_name"] = Value::String(target_id.into());
             }
         }
         result[self.layout().id] = Value::String(target_id.into());
@@ -174,8 +170,8 @@ impl CatalogFormat {
         match self {
             Self::Codex => &metadata::CATALOG,
             Self::Openai | Self::Anthropic => &CatalogLayout {
-                models: field::DATA,
-                id: field::ID,
+                models: "data",
+                id: "id",
             },
         }
     }

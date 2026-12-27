@@ -4,7 +4,7 @@ use serde_json::value::RawValue;
 
 use super::event;
 use crate::capabilities::Capabilities;
-use crate::protocol::{field, item_type, value};
+use crate::responses::{item_type, role};
 
 struct NamespacePair {
     client: &'static str,
@@ -89,19 +89,19 @@ pub(super) fn prepare(
     let Some(mut object) = parse_object_bytes::<&RawValue>(bytes)? else {
         return Ok(None);
     };
-    let tools = match request_items(object.get(field::TOOLS).copied())? {
+    let tools = match request_items(object.get("tools").copied())? {
         Some(items) => prepare_tools(items, capabilities.supports_encrypted_agent_messages())?,
         None => None,
     };
-    let input = match request_items(object.get(field::INPUT).copied())? {
+    let input = match request_items(object.get("input").copied())? {
         Some(items) => prepare_input(items, capabilities)?,
         None => None,
     };
     if let Some(raw) = tools.as_deref() {
-        object.insert(field::TOOLS.into(), raw);
+        object.insert("tools".into(), raw);
     }
     if let Some(raw) = input.as_deref() {
-        object.insert(field::INPUT.into(), raw);
+        object.insert("input".into(), raw);
     }
     (tools.is_some() || input.is_some())
         .then(|| serde_json::to_vec(&object))
@@ -117,24 +117,24 @@ fn prepare_tools(
         let Some(mut tool) = parse_object(entry)? else {
             continue;
         };
-        if string(tool.get(field::TYPE)).as_deref() != Some(item_type::NAMESPACE) {
+        if string(tool.get("type")).as_deref() != Some(item_type::NAMESPACE) {
             continue;
         }
-        let name = string(tool.get(field::NAME));
+        let name = string(tool.get("name"));
         let collab = name.as_deref() == Some(COLLABORATION.client)
             || name.as_deref() == Some(COLLABORATION.upstream);
         let mut tool_changed = false;
         if name.as_deref() == Some(COLLABORATION.client) {
-            set_str(&mut tool, field::NAME, COLLABORATION.upstream);
+            set_str(&mut tool, "name", COLLABORATION.upstream);
             tool_changed = true;
         }
         if collab
             && !encrypted
-            && let Some(nested_tools) = tool.get(field::TOOLS)
+            && let Some(nested_tools) = tool.get("tools")
             && let Some(nested_items) = parse_array(nested_tools)?
             && let Some(updated) = prepare_collaboration_tools(nested_items)?
         {
-            tool.insert(field::TOOLS.into(), updated);
+            tool.insert("tools".into(), updated);
             tool_changed = true;
         }
         if tool_changed {
@@ -153,28 +153,28 @@ fn prepare_collaboration_tools(
         let Some(mut tool) = parse_object(entry)? else {
             continue;
         };
-        if string(tool.get(field::TYPE)).as_deref() == Some(item_type::NAMESPACE) {
+        if string(tool.get("type")).as_deref() == Some(item_type::NAMESPACE) {
             continue;
         }
-        let name = string(tool.get(field::NAME));
+        let name = string(tool.get("name"));
         let mut tool_changed = false;
         if name.as_deref().is_some_and(is_message_tool)
-            && let Some(parameters) = tool.get(field::PARAMETERS)
+            && let Some(parameters) = tool.get("parameters")
             && let Some(mut parameters) = parse_object(parameters)?
         {
             let mut parameters_changed = false;
-            if let Some(properties) = parameters.get(field::PROPERTIES)
+            if let Some(properties) = parameters.get("properties")
                 && let Some(mut properties) = parse_object(properties)?
-                && let Some(message_raw) = properties.get(field::MESSAGE)
+                && let Some(message_raw) = properties.get("message")
                 && let Some(mut message) = parse_object(message_raw)?
-                && message.remove(field::ENCRYPTED).is_some()
+                && message.remove("encrypted").is_some()
             {
-                properties.insert(field::MESSAGE.into(), encode_json(&message)?);
-                parameters.insert(field::PROPERTIES.into(), encode_json(&properties)?);
+                properties.insert("message".into(), encode_json(&message)?);
+                parameters.insert("properties".into(), encode_json(&properties)?);
                 parameters_changed = true;
             }
             if parameters_changed {
-                tool.insert(field::PARAMETERS.into(), encode_json(&parameters)?);
+                tool.insert("parameters".into(), encode_json(&parameters)?);
                 changed = true;
                 tool_changed = true;
             }
@@ -198,17 +198,17 @@ fn prepare_input(
         let Some(mut item) = parse_object(entry)? else {
             continue;
         };
-        let kind = string(item.get(field::TYPE));
+        let kind = string(item.get("type"));
         let mut item_changed = false;
         if matches!(
             kind.as_deref(),
             Some(item_type::ADDITIONAL_TOOLS | item_type::TOOL_SEARCH_OUTPUT)
-        ) && let Some(tools) = item.get(field::TOOLS)
+        ) && let Some(tools) = item.get("tools")
             && let Some(tools) = parse_array(tools)?
             && let Some(updated) =
                 prepare_tools(tools, capabilities.supports_encrypted_agent_messages())?
         {
-            item.insert(field::TOOLS.into(), updated);
+            item.insert("tools".into(), updated);
             item_changed = true;
         }
         if matches!(
@@ -238,23 +238,23 @@ fn rewrite_agent(
     object: &mut BTreeMap<String, Box<RawValue>>,
     text_messages: bool,
 ) -> serde_json::Result<bool> {
-    if has_encrypted_content(object.get(field::CONTENT).map(Box::as_ref))? {
+    if has_encrypted_content(object.get("content").map(Box::as_ref))? {
         return Ok(false);
     }
     let mut changed = false;
     if text_messages {
-        if string(object.get(field::TYPE)).as_deref() != Some(item_type::MESSAGE) {
-            set_str(object, field::TYPE, item_type::MESSAGE);
+        if string(object.get("type")).as_deref() != Some(item_type::MESSAGE) {
+            set_str(object, "type", item_type::MESSAGE);
             changed = true;
         }
-        if string(object.get(field::ROLE)).as_deref() != Some(value::ROLE_USER) {
-            set_str(object, field::ROLE, value::ROLE_USER);
+        if string(object.get("role")).as_deref() != Some(role::USER) {
+            set_str(object, "role", role::USER);
             changed = true;
         }
         for k in [
-            field::AUTHOR,
-            field::RECIPIENT,
-            field::INTERNAL_CHAT_MESSAGE_METADATA_PASSTHROUGH,
+            "author",
+            "recipient",
+            "internal_chat_message_metadata_passthrough",
         ] {
             changed |= object.remove(k).is_some();
         }
@@ -269,7 +269,7 @@ fn has_encrypted_content(content: Option<&RawValue>) -> serde_json::Result<bool>
         for part in parts {
             if let Some(part) = parse_object_bytes::<&RawValue>(part.get().as_bytes())?
                 && part
-                    .get(field::TYPE)
+                    .get("type")
                     .and_then(|value| serde_json::from_str::<String>(value.get()).ok())
                     .as_deref()
                     == Some(item_type::ENCRYPTED_CONTENT)
@@ -283,17 +283,17 @@ fn has_encrypted_content(content: Option<&RawValue>) -> serde_json::Result<bool>
 
 fn rewrite_identity(object: &mut BTreeMap<String, Box<RawValue>>, from: &str, to: &str) -> bool {
     let mut changed = false;
-    if string(object.get(field::NAMESPACE)).as_deref() == Some(from) {
-        set_str(object, field::NAMESPACE, to);
+    if string(object.get("namespace")).as_deref() == Some(from) {
+        set_str(object, "namespace", to);
         changed = true;
     }
-    if let Some(name) = string(object.get(field::NAME)) {
+    if let Some(name) = string(object.get("name")) {
         if let Some(suffix) = name.strip_prefix(&format!("{from}.")) {
-            set_str(object, field::NAME, suffix);
-            set_str(object, field::NAMESPACE, to);
+            set_str(object, "name", suffix);
+            set_str(object, "namespace", to);
             changed = true;
         } else if let Some(suffix) = name.strip_prefix(&format!("{from}__")) {
-            set_str(object, field::NAME, &format!("{to}__{suffix}"));
+            set_str(object, "name", &format!("{to}__{suffix}"));
             changed = true;
         }
     }
@@ -310,11 +310,11 @@ pub(super) fn restore_bytes_with_encryption(
     let Some(mut object) = parse_object_bytes(bytes)? else {
         return Ok(None);
     };
-    let event_type = string(object.get(field::TYPE));
+    let event_type = string(object.get("type"));
     let mut changed = false;
     match event_type.as_deref() {
-        None if string(object.get(field::OBJECT)).as_deref() == Some(value::RESPONSE) => {
-            changed |= restore_output(&mut object, field::OUTPUT, encrypted)?;
+        None if string(object.get("object")).as_deref() == Some("response") => {
+            changed |= restore_output(&mut object, "output", encrypted)?;
         }
         Some(
             event::COMPLETED
@@ -323,20 +323,20 @@ pub(super) fn restore_bytes_with_encryption(
             | event::FAILED
             | event::INCOMPLETE,
         ) => {
-            if let Some(response_raw) = object.get(field::RESPONSE)
+            if let Some(response_raw) = object.get("response")
                 && let Some(mut response) = parse_object(response_raw)?
-                && restore_output(&mut response, field::OUTPUT, encrypted)?
+                && restore_output(&mut response, "output", encrypted)?
             {
-                object.insert(field::RESPONSE.into(), encode_json(&response)?);
+                object.insert("response".into(), encode_json(&response)?);
                 changed = true;
             }
         }
         Some(event::OUTPUT_ITEM_DONE | event::OUTPUT_ITEM_ADDED) => {
-            if let Some(item_raw) = object.get(field::ITEM)
+            if let Some(item_raw) = object.get("item")
                 && let Some(mut item) = parse_object(item_raw)?
                 && restore_call(&mut item, encrypted)?
             {
-                object.insert(field::ITEM.into(), encode_json(&item)?);
+                object.insert("item".into(), encode_json(&item)?);
                 changed = true;
             }
         }
@@ -353,7 +353,7 @@ fn restore_call(
     item: &mut BTreeMap<String, Box<RawValue>>,
     encrypted: bool,
 ) -> serde_json::Result<bool> {
-    let kind = string(item.get(field::TYPE));
+    let kind = string(item.get("type"));
     if !matches!(
         kind.as_deref(),
         Some(item_type::FUNCTION_CALL | item_type::CUSTOM_TOOL_CALL)
@@ -361,7 +361,7 @@ fn restore_call(
     {
         return Ok(false);
     }
-    let name = string(item.get(field::NAME));
+    let name = string(item.get("name"));
     let name = name.as_deref().map(|name| {
         name.strip_prefix(COLLABORATION.client)
             .and_then(|suffix| suffix.strip_prefix("__"))
@@ -370,12 +370,12 @@ fn restore_call(
     if !encrypted
         && kind.as_deref() == Some(item_type::FUNCTION_CALL)
         && name.is_some_and(is_message_tool)
-        && !item.contains_key(field::ENCRYPTED_FUNCTION_ARGS)
+        && !item.contains_key("encrypted_function_args")
     {
         // Codex's direct_source requires an explicit empty list for plaintext messages.
         // https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/router.rs
         item.insert(
-            field::ENCRYPTED_FUNCTION_ARGS.into(),
+            "encrypted_function_args".into(),
             encode_json(&[] as &[String])?,
         );
     }

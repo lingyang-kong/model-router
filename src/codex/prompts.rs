@@ -42,7 +42,7 @@ fn parse_version(text: &str) -> Option<Version> {
 
 fn client_version(headers: &HeaderMap, uri: &Uri) -> Option<Version> {
     headers
-        .get("version")
+        .get(super::header::VERSION)
         .and_then(|header| header.to_str().ok())
         .and_then(parse_version)
         .or_else(|| {

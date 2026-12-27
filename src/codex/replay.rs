@@ -8,7 +8,7 @@ use super::multiagent;
 use super::tools::{self, Object, ToolKind};
 use crate::capabilities::Capabilities;
 use crate::error::{Error, Result};
-use crate::protocol::{field, item_type, value};
+use crate::responses::{item_type, role};
 
 pub(super) fn prepare(bytes: &[u8], capabilities: &Capabilities) -> Result<Option<Vec<u8>>> {
     // Rewriting a dotted collaboration name can introduce a namespace field.
@@ -22,7 +22,7 @@ fn adapt_tools(bytes: &[u8], capabilities: &Capabilities) -> Result<Option<Vec<u
     let strip_namespace = capabilities.tool_call_namespace == Some(false);
     let candidates = [
         (convert_standalone, item_type::FUNCTION_CALL_OUTPUT),
-        (strip_namespace, field::NAMESPACE),
+        (strip_namespace, "namespace"),
     ];
     if !candidates
         .into_iter()
@@ -32,7 +32,7 @@ fn adapt_tools(bytes: &[u8], capabilities: &Capabilities) -> Result<Option<Vec<u
     }
 
     let mut request: Object<'_> = serde_json::from_slice(bytes).map_err(Error::bad_request)?;
-    let Some(items) = tools::array(request.get(field::INPUT).copied())? else {
+    let Some(items) = tools::array(request.get("input").copied())? else {
         return Ok(None);
     };
     let mut updated = Vec::with_capacity(items.len());
@@ -46,7 +46,7 @@ fn adapt_tools(bytes: &[u8], capabilities: &Capabilities) -> Result<Option<Vec<u
         return Ok(None);
     }
     let input = tools::encode(&updated)?;
-    request.insert(field::INPUT.into(), &input);
+    request.insert("input".into(), &input);
     serde_json::to_vec(&request)
         .map(Some)
         .map_err(Error::bad_request)
@@ -72,7 +72,7 @@ fn adapt_item(
     if convert && let Some(message) = convert_output(&item)? {
         return Ok(Some(message));
     }
-    if strip_namespace && item.remove(field::NAMESPACE).is_some() {
+    if strip_namespace && item.remove("namespace").is_some() {
         return tools::encode(&item).map(Some);
     }
     Ok(None)
@@ -80,22 +80,22 @@ fn adapt_item(
 
 fn convert_output(item: &Object<'_>) -> Result<Option<Box<RawValue>>> {
     if item
-        .get(field::CALL_ID)
-        .is_some_and(|id| !matches!(id.get(), value::NULL | "\"\""))
+        .get("call_id")
+        .is_some_and(|id| !matches!(id.get(), "null" | "\"\""))
     {
         return Ok(None);
     }
     if item
-        .get(field::ENCRYPTED_CONTENT)
-        .is_some_and(|value| value.get() != value::NULL)
+        .get("encrypted_content")
+        .is_some_and(|value| value.get() != "null")
     {
         return Ok(None);
     }
-    let Some(output) = item.get(field::OUTPUT) else {
+    let Some(output) = item.get("output") else {
         return Ok(None);
     };
     let string = |key: &str| item.get(key).copied().and_then(tools::text);
-    let label = match (string(field::NAMESPACE), string(field::NAME)) {
+    let label = match (string("namespace"), string("name")) {
         (Some(namespace), Some(name)) if !namespace.is_empty() && !name.is_empty() => {
             format!("Tool output from {namespace}.{name}:")
         }
@@ -113,7 +113,12 @@ fn convert_output(item: &Object<'_>) -> Result<Option<Box<RawValue>>> {
             let kind = ToolKind::parse(part).and_then(|part| part.kind);
             if !matches!(
                 kind.as_deref(),
-                Some(item_type::INPUT_TEXT | "input_image" | "input_audio" | "input_file")
+                Some(
+                    item_type::INPUT_TEXT
+                        | item_type::INPUT_IMAGE
+                        | item_type::INPUT_AUDIO
+                        | item_type::INPUT_FILE
+                )
             ) {
                 return Ok(None);
             }
@@ -131,7 +136,7 @@ fn convert_output(item: &Object<'_>) -> Result<Option<Box<RawValue>>> {
     }
     tools::encode(&Message {
         kind: item_type::MESSAGE,
-        role: value::ROLE_TOOL,
+        role: role::TOOL,
         content,
     })
     .map(Some)

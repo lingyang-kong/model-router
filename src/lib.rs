@@ -12,10 +12,10 @@ mod codex;
 mod compression;
 mod config;
 mod error;
+mod header;
 mod model_overrides;
-mod protocol;
 mod provider;
-mod responses_input;
+mod responses;
 mod router;
 mod websocket;
 

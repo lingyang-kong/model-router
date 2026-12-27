@@ -17,7 +17,7 @@ use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use super::{transport, websocket};
 use crate::error::Error;
-use crate::protocol::header;
+use crate::header;
 use crate::provider::Provider;
 use crate::router::RouterState;
 use crate::websocket::Mode;
@@ -29,7 +29,7 @@ const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
 // Codex signals Lite per request in WebSocket client_metadata.
 // https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs
 fn prepare_headers(headers: &mut HeaderMap) {
-    headers.remove(header::CODEX_RESPONSES_LITE);
+    headers.remove(super::header::RESPONSES_LITE);
 }
 
 pub(crate) async fn upgrade(

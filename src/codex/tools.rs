@@ -7,7 +7,7 @@ use serde_json::value::RawValue;
 use super::lite;
 use crate::capabilities::Capabilities;
 use crate::error::{Error, Result};
-use crate::protocol::{field, item_type, value};
+use crate::responses::{item_type, role};
 
 pub(super) type Object<'json> = BTreeMap<String, &'json RawValue>;
 
@@ -76,14 +76,14 @@ pub(super) fn prepare(
         _ => false,
     };
     let mut request: Object<'_> = serde_json::from_slice(bytes).map_err(Error::bad_request)?;
-    let original_tools = request.get(field::TOOLS).copied();
+    let original_tools = request.get("tools").copied();
     let additional = match classic {
         false => AdditionalTools::Filter,
         true if lite::missing_tools(original_tools) => AdditionalTools::Promote,
         true => AdditionalTools::Remove,
     };
     let AdaptedInput { input, catalog } =
-        adapt_input(request.get(field::INPUT).copied(), additional, &remove_tool)?;
+        adapt_input(request.get("input").copied(), additional, &remove_tool)?;
     let tools = match catalog {
         Some(catalog) => Some(encode(&catalog)?),
         None => filter(original_tools, &remove_tool)?
@@ -91,14 +91,14 @@ pub(super) fn prepare(
             .transpose()?,
     };
     if let Some(tools) = &tools {
-        request.insert(field::TOOLS.into(), tools);
+        request.insert("tools".into(), tools);
     }
     if let Some(input) = &input {
-        request.insert(field::INPUT.into(), input);
+        request.insert("input".into(), input);
     }
 
     let metadata = if classic {
-        object(request.get(field::CLIENT_METADATA).copied())?
+        object(request.get("client_metadata").copied())?
     } else {
         None
     };
@@ -108,15 +108,15 @@ pub(super) fn prepare(
         .map(|metadata| encode(&metadata))
         .transpose()?;
     if let Some(metadata) = &metadata {
-        request.insert(field::CLIENT_METADATA.into(), metadata);
+        request.insert("client_metadata".into(), metadata);
     }
     let reasoning = if classic && marked_lite {
-        lite::classic_reasoning(request.get(field::REASONING).copied())?
+        lite::classic_reasoning(request.get("reasoning").copied())?
     } else {
         None
     };
     if let Some(reasoning) = &reasoning {
-        request.insert(field::REASONING.into(), reasoning);
+        request.insert("reasoning".into(), reasoning);
     }
 
     if tools.is_none() && input.is_none() && metadata.is_none() && reasoning.is_none() {
@@ -188,14 +188,14 @@ fn adapt_input<'json>(
             }
         }
         let item: Object<'json> = serde_json::from_str(raw.get()).map_err(Error::bad_request)?;
-        let raw_tools = item.get(field::TOOLS).copied();
+        let raw_tools = item.get("tools").copied();
         if additional != AdditionalTools::Filter {
             changed = true;
             if promote
                 && (!current_prefix || index == 0)
                 && item
-                    .get(field::ROLE)
-                    .is_none_or(|raw| text(raw).as_deref() == Some(value::ROLE_DEVELOPER))
+                    .get("role")
+                    .is_none_or(|raw| text(raw).as_deref() == Some(role::DEVELOPER))
                 && let Some(tools) = array(raw_tools)?
             {
                 let supported = tools.into_iter().filter(|tool| !remove_tool(tool));
@@ -213,7 +213,7 @@ fn adapt_input<'json>(
         if !tools.is_empty() {
             let tools = encode(&tools)?;
             let mut filtered_item: Object<'_> = item;
-            filtered_item.insert(field::TOOLS.into(), &tools);
+            filtered_item.insert("tools".into(), &tools);
             updated.push(Cow::Owned(encode(&filtered_item)?));
         }
     }

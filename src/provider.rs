@@ -14,7 +14,7 @@ use crate::capabilities::Capabilities;
 use crate::catalog::CatalogFormat;
 use crate::config::deserialize_headers;
 use crate::error::{Error, Result};
-use crate::protocol::header;
+use crate::header;
 
 #[derive(Deserialize)]
 #[serde(tag = "auth", rename_all = "lowercase", deny_unknown_fields)]

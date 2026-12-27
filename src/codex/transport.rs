@@ -14,7 +14,7 @@ use super::{
 use crate::body::BufferedRequest;
 use crate::capabilities::Capabilities;
 use crate::error::{Error, Result};
-use crate::protocol::header;
+use crate::header;
 use crate::provider::Provider;
 use crate::router::RouterState;
 
@@ -141,7 +141,7 @@ pub(super) async fn websocket_request(
         .body(())
         .expect("WebSocket context URI is valid");
     *request.headers_mut() = context.headers.clone();
-    request.headers_mut().remove(header::CODEX_RESPONSES_LITE);
+    request.headers_mut().remove(super::header::RESPONSES_LITE);
     let (parts, _) = request.into_parts();
     let events = match compaction_transport::summarize(
         Arc::clone(&context.state),

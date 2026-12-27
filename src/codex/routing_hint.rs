@@ -1,13 +1,12 @@
-use axum::http::{HeaderMap, HeaderName, HeaderValue};
+use axum::http::{HeaderMap, HeaderValue};
 
+use super::header;
 use crate::error::{Error, Result};
 use crate::model_overrides::ModelOverrides;
 
-pub(super) const ROUTING_HINT_HEADER: HeaderName = HeaderName::from_static("x-codex-routing-hint");
-
 pub(crate) fn model_hint(headers: &HeaderMap) -> Result<Option<&str>> {
     let mut model = None;
-    for value in headers.get_all(ROUTING_HINT_HEADER) {
+    for value in headers.get_all(header::ROUTING_HINT) {
         let value = value
             .to_str()
             .map_err(|_| Error::bad_request("Invalid Codex routing hint"))?;
@@ -34,7 +33,7 @@ pub(crate) fn override_model_hint(
     }
     let mut changed = false;
     let mut values = Vec::new();
-    for value in headers.get_all(ROUTING_HINT_HEADER) {
+    for value in headers.get_all(header::ROUTING_HINT) {
         let Ok(text) = value.to_str() else {
             values.push(value.clone());
             continue;
@@ -61,9 +60,9 @@ pub(crate) fn override_model_hint(
         }
     }
     if changed {
-        headers.remove(ROUTING_HINT_HEADER);
+        headers.remove(header::ROUTING_HINT);
         for value in values {
-            headers.append(ROUTING_HINT_HEADER, value);
+            headers.append(header::ROUTING_HINT, value);
         }
     }
     Ok(())
@@ -82,12 +81,12 @@ mod tests {
             "model=old-sol",
             "malformed",
         ] {
-            headers.append(ROUTING_HINT_HEADER, hint.parse().unwrap());
+            headers.append(header::ROUTING_HINT, hint.parse().unwrap());
         }
         override_model_hint(&mut headers, &overrides).unwrap();
         assert_eq!(
             headers
-                .get_all(ROUTING_HINT_HEADER)
+                .get_all(header::ROUTING_HINT)
                 .iter()
                 .map(|value| value.to_str().unwrap())
                 .collect::<Vec<_>>(),
@@ -98,12 +97,12 @@ mod tests {
             ]
         );
         headers.insert(
-            ROUTING_HINT_HEADER,
+            header::ROUTING_HINT,
             "model=unrelated;model=conflicting".parse().unwrap(),
         );
         override_model_hint(&mut headers, &overrides).unwrap();
         assert_eq!(
-            headers[ROUTING_HINT_HEADER],
+            headers[header::ROUTING_HINT],
             "model=unrelated;model=conflicting"
         );
     }

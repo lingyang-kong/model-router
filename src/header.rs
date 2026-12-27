@@ -11,8 +11,6 @@ pub use axum::http::header::{
 pub const ANTHROPIC_VERSION: HeaderName = HeaderName::from_static("anthropic-version");
 pub const API_KEY: HeaderName = HeaderName::from_static("api-key");
 pub const CHATGPT_ACCOUNT_ID: HeaderName = HeaderName::from_static("chatgpt-account-id");
-pub const CODEX_RESPONSES_LITE: HeaderName =
-    HeaderName::from_static("x-openai-internal-codex-responses-lite");
 pub const CONTENT_DIGEST: HeaderName = HeaderName::from_static("content-digest");
 pub const CONTENT_MD5: HeaderName = HeaderName::from_static("content-md5");
 pub const DIGEST: HeaderName = HeaderName::from_static("digest");

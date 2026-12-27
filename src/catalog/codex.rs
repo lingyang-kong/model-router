@@ -3,10 +3,8 @@ use serde_json::{Map, Value};
 use super::CatalogFormat;
 use super::format::{self, CatalogLayout};
 use crate::capabilities::Capabilities;
-use crate::protocol::{field, value};
 use crate::provider::Provider;
 
-const TOOL_MODE: &str = "tool_mode";
 fn rename_reasoning_levels(value: Option<&mut Value>, from: &str, to: &str) {
     if let Some(Value::Array(levels)) = value {
         for level in levels {
@@ -19,18 +17,14 @@ fn rename_reasoning_levels(value: Option<&mut Value>, from: &str, to: &str) {
 
 pub(super) fn postprocess_settings(fields: &mut Map<String, Value>) {
     rename_reasoning_levels(
-        fields.get_mut(field::SUPPORTED_REASONING_LEVELS),
-        field::LEVEL,
-        field::EFFORT,
+        fields.get_mut("supported_reasoning_levels"),
+        "level",
+        "effort",
     );
 }
 
 pub(super) fn postprocess_shared_metadata(fields: &mut Map<String, Value>) {
-    rename_reasoning_levels(
-        fields.get_mut(field::REASONING_LEVELS),
-        field::EFFORT,
-        field::LEVEL,
-    );
+    rename_reasoning_levels(fields.get_mut("reasoning_levels"), "effort", "level");
 }
 
 pub(super) fn apply_context_window(result: &mut Value, source: CatalogFormat, model: &Value) {
@@ -38,8 +32,8 @@ pub(super) fn apply_context_window(result: &mut Value, source: CatalogFormat, mo
         let fields = result
             .as_object_mut()
             .expect("catalog projections produce model objects");
-        fields.remove(field::CONTEXT_WINDOW);
-        fields.insert(field::MAX_CONTEXT_WINDOW.into(), context.clone());
+        fields.remove("context_window");
+        fields.insert("max_context_window".into(), context.clone());
     }
 }
 
@@ -57,32 +51,29 @@ pub(crate) fn apply_configured_tool_mode(
         .defaults
         .codex_tool_mode
         .as_ref()
-        .filter(|_| source != CatalogFormat::Codex || row.get(TOOL_MODE).is_none());
+        .filter(|_| source != CatalogFormat::Codex || row.get("tool_mode").is_none());
     if let Some(mode) = model_mode.or(default_mode) {
-        row[TOOL_MODE] = Value::String(mode.as_str().to_owned());
+        row["tool_mode"] = Value::String(mode.as_str().to_owned());
     }
 }
 
 pub(super) const CATALOG: CatalogLayout = CatalogLayout {
-    models: field::MODELS,
-    id: field::SLUG,
+    models: "models",
+    id: "slug",
 };
 
 pub(super) fn apply_capabilities(model: &mut Value, capabilities: &Capabilities) {
     for (fact, field) in [
-        (capabilities.responses_lite, field::USE_RESPONSES_LITE),
-        (capabilities.tool_search, field::SUPPORTS_SEARCH_TOOL),
+        (capabilities.responses_lite, "use_responses_lite"),
+        (capabilities.tool_search, "supports_search_tool"),
         (
             capabilities.image_detail_original,
-            field::SUPPORTS_IMAGE_DETAIL_ORIGINAL,
+            "supports_image_detail_original",
         ),
-        (
-            capabilities.history_notes,
-            field::SUPPORTS_EXPERIMENTAL_CONTEXT,
-        ),
+        (capabilities.history_notes, "supports_experimental_context"),
         (
             capabilities.reasoning_effort_updates,
-            field::SUPPORTS_REASONING_EFFORT_UPDATES,
+            "supports_reasoning_effort_updates",
         ),
     ] {
         if let Some(value) = fact {
@@ -95,13 +86,13 @@ pub(super) fn apply_capabilities(model: &mut Value, capabilities: &Capabilities)
         .as_object_mut()
         .expect("capabilities apply to validated catalog objects");
     if capabilities.web_search == Some(false) {
-        fields.remove(field::WEB_SEARCH_TOOL_TYPE);
+        fields.remove("web_search_tool_type");
     }
     if capabilities.service_tiers == Some(false) || capabilities.service_tier_ids.is_some() {
         for field in [
-            field::ADDITIONAL_SPEED_TIERS,
-            field::SERVICE_TIERS,
-            field::DEFAULT_SERVICE_TIER,
+            "additional_speed_tiers",
+            "service_tiers",
+            "default_service_tier",
         ] {
             fields.remove(field);
         }
@@ -109,30 +100,27 @@ pub(super) fn apply_capabilities(model: &mut Value, capabilities: &Capabilities)
     if capabilities.service_tiers != Some(false)
         && let Some(ids) = &capabilities.service_tier_ids
     {
-        model[field::SERVICE_TIERS] = Value::Array(
+        model["service_tiers"] = Value::Array(
             ids.iter()
-                .filter(|id| !matches!(id.as_str(), value::AUTO | value::DEFAULT))
+                .filter(|id| !matches!(id.as_str(), "auto" | "default"))
                 .map(|id| serde_json::json!({"id": id, "name": id, "description": ""}))
                 .collect(),
         );
     }
     if capabilities.access_programs == Some(false) {
-        model[field::AVAILABLE_ACCESS_PROGRAMS] = serde_json::json!({"cyber": []});
+        model["available_access_programs"] = serde_json::json!({"cyber": []});
     }
 
     if let Some(images) = capabilities.images {
-        let modalities = model.get_mut(field::INPUT_MODALITIES);
+        let modalities = model.get_mut("input_modalities");
         match (images, modalities) {
             (false, Some(Value::Array(values))) => {
-                values.retain(|value| value.as_str() != Some(value::IMAGE));
+                values.retain(|value| value.as_str() != Some("image"));
             }
-            (false, None) => model[field::INPUT_MODALITIES] = serde_json::json!(["text"]),
+            (false, None) => model["input_modalities"] = serde_json::json!(["text"]),
             (true, Some(Value::Array(values))) => {
-                if !values
-                    .iter()
-                    .any(|value| value.as_str() == Some(value::IMAGE))
-                {
-                    values.push(Value::String(value::IMAGE.into()));
+                if !values.iter().any(|value| value.as_str() == Some("image")) {
+                    values.push(Value::String("image".into()));
                 }
             }
             // Codex's default_input_modalities includes text and image.
@@ -145,17 +133,17 @@ pub(super) fn apply_capabilities(model: &mut Value, capabilities: &Capabilities)
 
 fn apply_response_metadata(model: &mut Value, capabilities: &Capabilities) {
     if let Some(supported) = capabilities.reasoning_summary {
-        model[field::SUPPORTS_REASONING_SUMMARY_PARAMETER] = Value::Bool(supported);
+        model["supports_reasoning_summary_parameter"] = Value::Bool(supported);
     }
     if let Some(default) = &capabilities.reasoning_summary_default {
-        model[field::DEFAULT_REASONING_SUMMARY] = Value::String(default.clone());
+        model["default_reasoning_summary"] = Value::String(default.clone());
     }
 
     if let Some(supported) = capabilities.verbosity {
-        model[field::SUPPORT_VERBOSITY] = Value::Bool(supported);
+        model["support_verbosity"] = Value::Bool(supported);
     }
     if let Some(default) = &capabilities.verbosity_default {
-        model[field::DEFAULT_VERBOSITY] = Value::String(default.clone());
+        model["default_verbosity"] = Value::String(default.clone());
     }
 }
 

@@ -8,20 +8,20 @@ use serde_json::value::RawValue;
 use super::tools::{self, Object, ToolKind};
 use crate::capabilities::Capabilities;
 use crate::error::{Error, Result};
-use crate::protocol::{field, header, item_type, value};
+use crate::responses::{item_type, role};
 
 pub(super) const WS_MARKER: &str = "ws_request_header_x_openai_internal_codex_responses_lite";
 const DEFAULT_NAMESPACE: &str = "functions";
 
 pub(super) fn http_enabled(headers: &HeaderMap) -> bool {
     headers
-        .get(header::CODEX_RESPONSES_LITE)
+        .get(super::header::RESPONSES_LITE)
         .is_some_and(|value| value == "true")
 }
 
 pub(super) fn filter_http_header(headers: &mut HeaderMap, capabilities: &Capabilities) {
     if capabilities.responses_lite == Some(false) {
-        headers.remove(header::CODEX_RESPONSES_LITE);
+        headers.remove(super::header::RESPONSES_LITE);
     }
 }
 
@@ -38,12 +38,10 @@ pub(super) fn current_prefix(item: &RawValue) -> bool {
     let Ok(item) = serde_json::from_str::<Object<'_>>(item.get()) else {
         return false;
     };
-    item.get(field::TYPE)
-        .and_then(|raw| tools::text(raw))
-        .as_deref()
+    item.get("type").and_then(|raw| tools::text(raw)).as_deref()
         == Some(item_type::ADDITIONAL_TOOLS)
         && item
-            .get(field::ID)
+            .get("id")
             .and_then(|raw| tools::text(raw))
             .is_some_and(|id| {
                 id.strip_prefix("at_")
@@ -52,7 +50,7 @@ pub(super) fn current_prefix(item: &RawValue) -> bool {
 }
 
 pub(super) fn needs_full_history(bytes: &[u8], http_lite: bool) -> Result<bool> {
-    if memchr::memmem::find(bytes, field::PREVIOUS_RESPONSE_ID.as_bytes()).is_none() {
+    if memchr::memmem::find(bytes, "previous_response_id".as_bytes()).is_none() {
         return Ok(false);
     }
     #[derive(Deserialize)]
@@ -100,7 +98,7 @@ impl<'json> Catalog<'json> {
             return Ok(());
         };
         let fields: Object<'json> = serde_json::from_str(raw.get()).map_err(Error::bad_request)?;
-        let Some(tools) = tools::array(fields.get(field::TOOLS).copied())? else {
+        let Some(tools) = tools::array(fields.get("tools").copied())? else {
             return Ok(());
         };
         let entry = self
@@ -154,7 +152,7 @@ impl<'json> Catalog<'json> {
         let Ok(notice) = serde_json::from_str::<Notice>(raw.get()) else {
             return;
         };
-        if notice.role.as_deref() != Some(value::ROLE_DEVELOPER) {
+        if notice.role.as_deref() != Some(role::DEVELOPER) {
             return;
         }
         for part in notice.content.into_iter().flatten() {
@@ -198,7 +196,7 @@ impl<'json> Catalog<'json> {
                     members,
                 } if !members.is_empty() => {
                     let members = tools::encode(&members.into_values().collect::<Vec<_>>())?;
-                    fields.insert(field::TOOLS.into(), &members);
+                    fields.insert("tools".into(), &members);
                     tools.push(Cow::Owned(tools::encode(&fields)?));
                 }
                 Declaration::Namespace { .. } => {}
@@ -227,5 +225,5 @@ pub(super) fn classic_reasoning(raw: Option<&RawValue>) -> Result<Option<Box<Raw
 }
 
 pub(super) fn missing_tools(raw: Option<&RawValue>) -> bool {
-    raw.is_none_or(|raw| raw.get() == value::NULL)
+    raw.is_none_or(|raw| raw.get() == "null")
 }

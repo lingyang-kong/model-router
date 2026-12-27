@@ -9,7 +9,7 @@ use serde_json::value::RawValue;
 use super::prompts::Templates;
 use super::tools::{self, Object};
 use crate::error::{Error, Result};
-use crate::protocol::{field, item_type, value};
+use crate::responses::{item_type, role, status};
 
 const FULL_HISTORY_REQUIRED: &str = "Synthetic compaction requires the complete input history";
 const MARKER: &str = "model-router:compaction:v1:";
@@ -39,10 +39,8 @@ struct ItemMeta {
 
 impl ItemMeta {
     fn is_instruction(&self) -> bool {
-        matches!(
-            self.role.as_deref(),
-            Some(value::ROLE_SYSTEM | value::ROLE_DEVELOPER)
-        ) || self.kind.as_deref() == Some(item_type::INSTRUCTIONS)
+        matches!(self.role.as_deref(), Some(role::SYSTEM | role::DEVELOPER))
+            || self.kind.as_deref() == Some(item_type::INSTRUCTIONS)
     }
 }
 
@@ -84,7 +82,7 @@ struct SummaryBody<'history> {
 fn user_message(text: &str) -> Result<Box<RawValue>> {
     tools::encode(&serde_json::json!({
         "type": item_type::MESSAGE,
-        "role": value::ROLE_USER,
+        "role": role::USER,
         "content": [{"type": item_type::INPUT_TEXT, "text": text}]
     }))
 }
@@ -102,7 +100,7 @@ impl SummaryRequest {
             stream: false,
             store: false,
             tools: Vec::new(),
-            tool_choice: value::NONE,
+            tool_choice: "none",
         };
         serde_json::to_vec(&body).map_err(Error::bad_request)
     }
@@ -111,7 +109,7 @@ impl SummaryRequest {
         let last_user = self
             .history
             .iter()
-            .rposition(|item| item.meta.role.as_deref() == Some(value::ROLE_USER))
+            .rposition(|item| item.meta.role.as_deref() == Some(role::USER))
             .unwrap_or_else(|| self.history.len().saturating_sub(1));
         let protected_calls: HashSet<_> = self
             .history
@@ -139,51 +137,51 @@ impl SummaryRequest {
 
     pub(super) fn finish(&self, response_bytes: &[u8]) -> Result<Value> {
         let response: Value = serde_json::from_slice(response_bytes).map_err(Error::bad_gateway)?;
-        if response.get(field::STATUS).and_then(Value::as_str) != Some(value::COMPLETED)
-            || response.get(field::ERROR).is_some_and(|v| !v.is_null())
+        if response.get("status").and_then(Value::as_str) != Some(status::COMPLETED)
+            || response.get("error").is_some_and(|v| !v.is_null())
             || response
-                .get(field::INCOMPLETE_DETAILS)
+                .get("incomplete_details")
                 .is_some_and(|v| !v.is_null())
         {
             return Err(Error::bad_gateway("Compaction summary did not complete"));
         }
         let output = response
-            .get(field::OUTPUT)
+            .get("output")
             .and_then(Value::as_array)
             .ok_or_else(|| Error::bad_gateway("Compaction response has no output"))?;
         let mut text = String::new();
         for item in output {
-            if item.get(field::TYPE).and_then(Value::as_str) == Some(item_type::REASONING) {
+            if item.get("type").and_then(Value::as_str) == Some(item_type::REASONING) {
                 continue;
             }
-            if item.get(field::TYPE).and_then(Value::as_str) != Some(item_type::MESSAGE)
-                || item.get(field::ROLE).and_then(Value::as_str) != Some(value::ROLE_ASSISTANT)
+            if item.get("type").and_then(Value::as_str) != Some(item_type::MESSAGE)
+                || item.get("role").and_then(Value::as_str) != Some(role::ASSISTANT)
             {
                 return Err(Error::bad_gateway(
                     "Compaction response attempted a tool call",
                 ));
             }
             if item
-                .get(field::STATUS)
+                .get("status")
                 .and_then(Value::as_str)
-                .is_some_and(|status| status != value::COMPLETED)
+                .is_some_and(|status| status != status::COMPLETED)
             {
                 return Err(Error::bad_gateway(
                     "Compaction summary message did not complete",
                 ));
             }
             for content in item
-                .get(field::CONTENT)
+                .get("content")
                 .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
             {
-                match content.get(field::TYPE).and_then(Value::as_str) {
+                match content.get("type").and_then(Value::as_str) {
                     Some(item_type::REFUSAL) => {
                         return Err(Error::bad_gateway("Compaction summary was refused"));
                     }
                     Some(item_type::OUTPUT_TEXT) => {
-                        if let Some(s) = content.get(field::TEXT).and_then(Value::as_str) {
+                        if let Some(s) = content.get("text").and_then(Value::as_str) {
                             text.push_str(s);
                         }
                     }
@@ -209,16 +207,16 @@ impl SummaryRequest {
         let mut compacted = serde_json::json!({
             "id": format!("{SYNTHETIC_RESPONSE_PREFIX}{suffix}"),
             "created_at": now.as_secs(),
-            "object":value::RESPONSE, "status":value::COMPLETED,
+            "object":"response", "status":status::COMPLETED,
             "output":[{"type":item_type::COMPACTION,"id":id,"encrypted_content":format!("{MARKER}{text}")}],
-            "usage":response.get(field::USAGE).cloned().unwrap_or(Value::Null)
+            "usage":response.get("usage").cloned().unwrap_or(Value::Null)
         });
         if let Some(model) = response
-            .get(field::MODEL)
+            .get("model")
             .and_then(Value::as_str)
             .or(self.model.as_deref())
         {
-            compacted[field::MODEL] = Value::String(model.to_owned());
+            compacted["model"] = Value::String(model.to_owned());
         }
         Ok(compacted)
     }
@@ -236,7 +234,7 @@ fn readable_reasoning(fields: &Object<'_>) -> bool {
     struct Text {
         text: Option<String>,
     }
-    [field::SUMMARY, field::CONTENT].into_iter().any(|key| {
+    ["summary", "content"].into_iter().any(|key| {
         fields
             .get(key)
             .and_then(|value| serde_json::from_str::<Vec<&RawValue>>(value.get()).ok())
@@ -254,21 +252,21 @@ fn readable_reasoning(fields: &Object<'_>) -> bool {
 fn item_meta(raw: &RawValue) -> serde_json::Result<ItemMeta> {
     let fields: Object<'_> = serde_json::from_str(raw.get())?;
     let string = |name: &str| fields.get(name).copied().and_then(tools::text);
-    let kind = string(field::TYPE);
-    let encrypted = fields.get(field::ENCRYPTED_CONTENT).copied();
+    let kind = string("type");
+    let encrypted = fields.get("encrypted_content").copied();
     let checkpoint = match kind.as_deref() {
         Some(item_type::COMPACTION) => checkpoint(encrypted),
         _ => None,
     };
     let opaque_reasoning = kind.as_deref() == Some(item_type::REASONING)
-        && encrypted.is_some_and(|value| !matches!(value.get(), value::NULL | "\"\""))
+        && encrypted.is_some_and(|value| !matches!(value.get(), "null" | "\"\""))
         && !readable_reasoning(&fields);
     Ok(ItemMeta {
         kind,
         checkpoint,
         opaque_reasoning,
-        call_id: string(field::CALL_ID),
-        role: string(field::ROLE),
+        call_id: string("call_id"),
+        role: string("role"),
     })
 }
 
@@ -287,10 +285,10 @@ pub(super) fn prepare(
         return Ok(RequestPlan::Forward(None));
     }
     let mut fields: Object<'_> = serde_json::from_slice(bytes).map_err(Error::bad_request)?;
-    let previous = fields.get(field::PREVIOUS_RESPONSE_ID).copied();
+    let previous = fields.get("previous_response_id").copied();
     let previous_id = previous.and_then(tools::text);
     let input = if has_compaction {
-        tools::array(fields.get(field::INPUT).copied())?.unwrap_or_default()
+        tools::array(fields.get("input").copied())?.unwrap_or_default()
     } else {
         Vec::new()
     };
@@ -331,7 +329,7 @@ pub(super) fn prepare(
             history.push(HistoryItem {
                 raw: user_message(&format!("{}\n{summary}", prompts.summary_prefix))?,
                 meta: ItemMeta {
-                    role: Some(value::ROLE_USER.into()),
+                    role: Some(role::USER.into()),
                     ..Default::default()
                 },
             });
@@ -360,30 +358,28 @@ pub(super) fn prepare(
     }
     if !summarize {
         let input = tools::encode(&history)?;
-        fields.insert(field::INPUT.into(), &input);
-        fields.remove(field::PREVIOUS_RESPONSE_ID);
+        fields.insert("input".into(), &input);
+        fields.remove("previous_response_id");
         return serde_json::to_vec(&fields)
             .map(|bytes| RequestPlan::Forward(Some(bytes)))
             .map_err(Error::bad_request);
     }
-    if previous.is_some_and(|v| v.get() != value::NULL) && !hydrate {
+    if previous.is_some_and(|v| v.get() != "null") && !hydrate {
         return Err(Error::bad_request(FULL_HISTORY_REQUIRED));
     }
     let owned = |key: &str| fields.get(key).map(|raw| (*raw).to_owned());
     Ok(RequestPlan::Summary(SummaryRequest {
         model: fields
-            .get(field::MODEL)
+            .get("model")
             .copied()
             .and_then(tools::text)
             .or_else(|| effective_model.map(str::to_owned)),
-        instructions: owned(field::INSTRUCTIONS),
-        reasoning: owned(field::REASONING),
-        max_output_tokens: owned(field::MAX_OUTPUT_TOKENS),
+        instructions: owned("instructions"),
+        reasoning: owned("reasoning"),
+        max_output_tokens: owned("max_output_tokens"),
         history,
         prompt: user_message(&prompts.prompt)?,
-        stream: fields
-            .get(field::STREAM)
-            .is_some_and(|raw| raw.get() == "true"),
+        stream: fields.get("stream").is_some_and(|raw| raw.get() == "true"),
     }))
 }
 
@@ -394,18 +390,18 @@ pub(super) fn is_context_overflow(status: u16, body: &[u8]) -> bool {
     let Ok(response) = serde_json::from_slice::<Value>(body) else {
         return false;
     };
-    let Some(error) = response.get(field::ERROR) else {
+    let Some(error) = response.get("error") else {
         return false;
     };
     if matches!(
-        error.get(field::CODE).and_then(Value::as_str),
+        error.get("code").and_then(Value::as_str),
         Some("context_length_exceeded" | "max_context_length_exceeded")
     ) {
         return true;
     }
     // Some Responses servers expose a numeric error code with these explicit diagnostics.
     error
-        .get(field::MESSAGE)
+        .get("message")
         .and_then(Value::as_str)
         .is_some_and(|message| {
             message.starts_with("Requested token count exceeds the model's maximum context length ")

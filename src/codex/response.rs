@@ -9,9 +9,8 @@ use futures_util::{Stream, StreamExt};
 use tokio_util::io::ReaderStream;
 
 use super::multiagent;
-use crate::compression;
 use crate::error::{Error, Result};
-use crate::protocol::header;
+use crate::{compression, header};
 
 pub(super) const SSE_DATA_PREFIX: &[u8] = b"data: ";
 const SSE_DATA_FIELD: &str = "data:";

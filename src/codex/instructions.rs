@@ -1,4 +1,3 @@
-use crate::protocol::{field, value};
 use serde_json::Value;
 
 const GPT_IDENTITY_PREFIX: &str = "GPT-";
@@ -7,12 +6,11 @@ const IDENTITY_OPENINGS: [&str; 3] = [
     "You are Codex, an agent based on ",
     "You are Codex, a coding agent based on ",
 ];
-const TOOL_MODE: &str = "tool_mode";
 const INSTRUCTIONS_TEMPLATE_PATH: &str = "/model_messages/instructions_template";
 
 pub(crate) fn adapt_tool_instructions(row: &mut Value) {
     // Code mode can fall back to direct tools, and an omitted mode uses client settings.
-    if row.get(TOOL_MODE).and_then(Value::as_str) == Some("code_mode_only") {
+    if row.get("tool_mode").and_then(Value::as_str) == Some("code_mode_only") {
         return;
     }
 
@@ -51,16 +49,16 @@ pub(crate) fn rewrite_inherited_instructions(
     local_native_model: Option<&Value>,
 ) {
     if local_native_model
-        .and_then(|local| local.get(field::BASE_INSTRUCTIONS))
+        .and_then(|local| local.get("base_instructions"))
         .is_none()
-        && let Some(text) = model.get(field::BASE_INSTRUCTIONS).and_then(Value::as_str)
+        && let Some(text) = model.get("base_instructions").and_then(Value::as_str)
         && let Some(rewritten) = rewrite_identity(text, model)
     {
-        model[field::BASE_INSTRUCTIONS] = Value::String(rewritten);
+        model["base_instructions"] = Value::String(rewritten);
     }
     let explicit = local_native_model
-        .and_then(|local| local.get(field::MODEL_MESSAGES))
-        .and_then(|messages| messages.get(field::INSTRUCTIONS_TEMPLATE))
+        .and_then(|local| local.get("model_messages"))
+        .and_then(|messages| messages.get("instructions_template"))
         .is_some();
     if !explicit
         && let Some(text) = model
@@ -68,7 +66,7 @@ pub(crate) fn rewrite_inherited_instructions(
             .and_then(Value::as_str)
         && let Some(rewritten) = rewrite_identity(text, model)
     {
-        model[field::MODEL_MESSAGES][field::INSTRUCTIONS_TEMPLATE] = Value::String(rewritten);
+        model["model_messages"]["instructions_template"] = Value::String(rewritten);
     }
 }
 
@@ -97,10 +95,10 @@ fn rewrite_identity(template: &str, model: &Value) -> Option<String> {
         "{}{}, not GPT{punctuation}{suffix}",
         &template[..start],
         model
-            .get(field::DISPLAY_NAME)
+            .get("display_name")
             .and_then(Value::as_str)
-            .or_else(|| model.get(field::SLUG).and_then(Value::as_str))
-            .unwrap_or(value::MODEL),
+            .or_else(|| model.get("slug").and_then(Value::as_str))
+            .unwrap_or("model"),
     ))
 }
 

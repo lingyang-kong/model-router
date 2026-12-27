@@ -14,11 +14,11 @@ use tokio_util::io::StreamReader;
 
 use super::compaction::{self, SummaryRequest};
 use super::{event, lite, replay, response};
-use crate::compression;
 use crate::error::Error;
-use crate::protocol::{field, header};
 use crate::provider::Provider;
+use crate::responses::status;
 use crate::router::RouterState;
+use crate::{compression, header};
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
 
@@ -134,12 +134,12 @@ fn encode_sse(events: Vec<Value>) -> Bytes {
 
 async fn sse_failure_event(response: Response) -> Value {
     let (status, error) = failure_details(response).await;
-    serde_json::json!({"type":event::FAILED, "status":status, "response":{"status":"failed", "error":error}})
+    serde_json::json!({"type":event::FAILED, "status":status, "response":{"status":status::FAILED, "error":error}})
 }
 
 pub(super) async fn failure_event(response: Response) -> Value {
     let (status, error) = failure_details(response).await;
-    serde_json::json!({"type":"error", "status":status, "error":error})
+    serde_json::json!({"type":event::ERROR, "status":status, "error":error})
 }
 
 async fn failure_details(response: Response) -> (u16, Value) {
@@ -153,10 +153,10 @@ async fn failure_details(response: Response) -> (u16, Value) {
         .unwrap_or_else(|error| error.to_string().into_bytes());
     let mut error = serde_json::from_slice::<Value>(&body)
         .ok()
-        .and_then(|body| body.get(field::ERROR).cloned())
+        .and_then(|body| body.get("error").cloned())
         .unwrap_or_else(|| serde_json::json!({"message":String::from_utf8_lossy(&body)}));
     // Codex expects string codes; a numeric code makes it ignore the error event.
-    if let Some(code @ Value::Number(_)) = error.get_mut(field::CODE) {
+    if let Some(code @ Value::Number(_)) = error.get_mut("code") {
         *code = Value::String(code.to_string());
     }
     if !error.is_object() {
@@ -250,13 +250,13 @@ mod tests {
         }
         assert_eq!(
             sse_failure_event(response()).await,
-            json!({"type":"response.failed", "status":503, "response":{"status":"failed", "error":{
+            json!({"type":"response.failed", "status":503, "response":{"status":status::FAILED, "error":{
                 "code":"server_is_overloaded", "message":"busy", "headers":{"retry-after":"17"}
             }}})
         );
         assert_eq!(
             failure_event(response()).await,
-            json!({"type":"error", "status":503,
+            json!({"type":event::ERROR, "status":503,
                 "error":{"code":"server_is_overloaded", "message":"busy", "headers":{"retry-after":"17"}}})
         );
     }
@@ -305,7 +305,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             failure_event(response).await,
-            json!({"type":"error", "status":502, "error":{"message":"upstream unavailable"}})
+            json!({"type":event::ERROR, "status":502, "error":{"message":"upstream unavailable"}})
         );
     }
 
@@ -329,7 +329,7 @@ mod tests {
                 .expect("upstream errors must be emitted promptly");
             assert_eq!(
                 event,
-                json!({"type":"error", "status":400,
+                json!({"type":event::ERROR, "status":400,
                     "error":{"code":expected,"message":"upstream rejected request","type":"invalid_request_error"}})
             );
         }

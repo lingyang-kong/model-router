@@ -5,9 +5,9 @@ use serde_json::value::RawValue;
 use super::tools::{self, Object};
 use crate::capabilities::Capabilities;
 use crate::error::{Error, Result};
-use crate::protocol::{field, item_type};
 use crate::provider::Provider;
-use crate::responses_input::Input;
+use crate::responses::input::Input;
+use crate::responses::item_type;
 
 // Codex pins the original request effort and records changes in history.
 // https://github.com/openai/codex/blob/main/codex-rs/core/src/session/reasoning_effort.rs
@@ -17,13 +17,13 @@ fn latest_effort<'json>(input: &Input<'json>) -> Option<&'json RawValue> {
         let Ok(item) = serde_json::from_str::<Object<'_>>(raw.get()) else {
             continue;
         };
-        let Some(reasoning_raw) = item.get(field::REASONING) else {
+        let Some(reasoning_raw) = item.get("reasoning") else {
             continue;
         };
         let Ok(reasoning) = serde_json::from_str::<Object<'_>>(reasoning_raw.get()) else {
             continue;
         };
-        let Some(effort) = reasoning.get(field::EFFORT) else {
+        let Some(effort) = reasoning.get("effort") else {
             continue;
         };
         let Some(text) = tools::text(effort) else {
@@ -67,7 +67,7 @@ pub(super) fn prepare(
     }
 
     let mut request: Object<'_> = serde_json::from_slice(bytes).map_err(Error::bad_request)?;
-    let Some(input) = Input::parse(request.get(field::INPUT).copied())? else {
+    let Some(input) = Input::parse(request.get("input").copied())? else {
         return Ok(None);
     };
     let Some(kept) = input.filter(&unsupported, |kind, content| {
@@ -79,13 +79,12 @@ pub(super) fn prepare(
     };
 
     if translate_effort && let Some(effort) = latest_effort(&input) {
-        let mut reasoning =
-            tools::object(request.get(field::REASONING).copied())?.unwrap_or_default();
-        reasoning.insert(field::EFFORT.into(), effort);
+        let mut reasoning = tools::object(request.get("reasoning").copied())?.unwrap_or_default();
+        reasoning.insert("effort".into(), effort);
         let reasoning = tools::encode(&reasoning)?;
         let input = tools::encode(&kept)?;
-        request.insert(field::REASONING.into(), &reasoning);
-        request.insert(field::INPUT.into(), &input);
+        request.insert("reasoning".into(), &reasoning);
+        request.insert("input".into(), &input);
         return serde_json::to_vec(&request)
             .map(Some)
             .map_err(Error::bad_request);

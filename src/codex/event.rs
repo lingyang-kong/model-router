@@ -1,7 +1,8 @@
 use serde_json::Value;
 
-use crate::protocol::{field, value};
+use crate::responses::status;
 
+pub(super) const ERROR: &str = "error";
 pub(super) const CREATE: &str = "response.create";
 pub(super) const CREATED: &str = "response.created";
 pub(super) const COMPLETED: &str = "response.completed";
@@ -12,9 +13,9 @@ pub(super) const OUTPUT_ITEM_ADDED: &str = "response.output_item.added";
 pub(super) const OUTPUT_ITEM_DONE: &str = "response.output_item.done";
 
 pub(super) fn compaction_sequence(response: &Value) -> Vec<Value> {
-    let id = response.get(field::ID).cloned().unwrap_or(Value::Null);
+    let id = response.get("id").cloned().unwrap_or(Value::Null);
     let output = response
-        .get(field::OUTPUT)
+        .get("output")
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
@@ -22,19 +23,16 @@ pub(super) fn compaction_sequence(response: &Value) -> Vec<Value> {
     let mut seq = 0u64;
     let mut push = |kind: &str, mut data: Value| {
         if let Some(object) = data.as_object_mut() {
-            object.insert(field::TYPE.into(), Value::String(kind.into()));
-            object.insert(field::SEQUENCE_NUMBER.into(), Value::from(seq));
+            object.insert("type".into(), Value::String(kind.into()));
+            object.insert("sequence_number".into(), Value::from(seq));
         }
         seq += 1;
         events.push(data);
     };
     let mut created = response.clone();
     if let Some(obj) = created.as_object_mut() {
-        obj.insert(
-            field::STATUS.into(),
-            Value::String(value::IN_PROGRESS.into()),
-        );
-        obj.insert(field::OUTPUT.into(), Value::Array(Vec::new()));
+        obj.insert("status".into(), Value::String(status::IN_PROGRESS.into()));
+        obj.insert("output".into(), Value::Array(Vec::new()));
     }
     push(CREATED, serde_json::json!({"response":created}));
     for (index, item) in output.iter().enumerate() {

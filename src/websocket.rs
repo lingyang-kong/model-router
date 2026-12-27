@@ -7,11 +7,10 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, Version};
 use axum::response::Response;
 use hyper_util::rt::TokioIo;
 
-use crate::body;
 use crate::error::{Error, Result};
-use crate::protocol::header;
 use crate::provider::Provider;
 use crate::router::{self, RouterState};
+use crate::{body, header};
 
 #[derive(Clone, Copy)]
 pub(crate) enum Mode {

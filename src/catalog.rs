@@ -21,10 +21,9 @@ pub(crate) use format::CatalogFormat;
 
 use crate::config::RouteAction;
 use crate::error::{Error, Result};
-use crate::protocol::{field, header};
 use crate::provider::{CatalogSource, Provider};
 use crate::router::{self, RouterState};
-use crate::{Config, compression};
+use crate::{Config, compression, header};
 
 const CATALOG_TIMEOUT: Duration = Duration::from_secs(3);
 const VARY_HEADERS: [&str; 3] = ["Accept-Encoding", "Originator", "Anthropic-Version"];
@@ -114,10 +113,10 @@ fn resolve_metadata(provider: &Provider, model: &Value, format: CatalogFormat) -
     let mut resolved = Value::Object(format.settings(&provider.defaults.metadata));
     let native = model.as_object().expect("model ID requires an object");
     overlay(&mut resolved, Cow::Borrowed(native));
-    if !native.contains_key(field::DISPLAY_NAME)
-        && let Some(name) = native.get(field::NAME).filter(|name| name.is_string())
+    if !native.contains_key("display_name")
+        && let Some(name) = native.get("name").filter(|name| name.is_string())
     {
-        resolved[field::DISPLAY_NAME] = name.clone();
+        resolved["display_name"] = name.clone();
     }
     if let Some(overrides) = provider.models.get(id) {
         overlay(
@@ -439,13 +438,13 @@ impl RouterState {
         let (mut document, mut headers) =
             envelope.unwrap_or_else(|| (output.empty_catalog(), HeaderMap::new()));
         if output == CatalogFormat::Anthropic {
-            document[field::FIRST_ID] = models
+            document["first_id"] = models
                 .first()
-                .map_or(Value::Null, |model| model[field::ID].clone());
-            document[field::LAST_ID] = models
+                .map_or(Value::Null, |model| model["id"].clone());
+            document["last_id"] = models
                 .last()
-                .map_or(Value::Null, |model| model[field::ID].clone());
-            document[field::HAS_MORE] = Value::Bool(false);
+                .map_or(Value::Null, |model| model["id"].clone());
+            document["has_more"] = Value::Bool(false);
         }
         *output.models(&mut document)? = models;
         header::remove_body_headers(&mut headers);
@@ -481,7 +480,7 @@ impl RouterState {
 }
 
 fn validate_complete_catalog(document: &Value) -> Result<()> {
-    if document.get(field::HAS_MORE).and_then(Value::as_bool) == Some(true) {
+    if document.get("has_more").and_then(Value::as_bool) == Some(true) {
         return Err(Error::bad_gateway(
             "Catalog sources must return a complete list; pagination is not supported",
         ));

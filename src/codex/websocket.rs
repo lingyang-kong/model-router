@@ -8,7 +8,7 @@ use serde_json::value::RawValue;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::relay::{WebSocketAction, WebSocketContext, WebSocketSwitch};
-use super::{ROUTING_HINT_HEADER, compaction_transport, event, transport};
+use super::{compaction_transport, event, transport};
 use crate::body::RequestModel;
 use crate::error::Error;
 
@@ -82,7 +82,7 @@ pub(super) async fn route(message: Message, context: &WebSocketContext) -> WebSo
     let mut routed = context.clone();
     routed.provider = provider;
     if let Ok(hint) = format!("model={model}").parse() {
-        routed.headers.insert(ROUTING_HINT_HEADER, hint);
+        routed.headers.insert(super::header::ROUTING_HINT, hint);
     }
     let context = Arc::new(routed);
     let preparation_context = Arc::clone(&context);
@@ -102,7 +102,7 @@ pub(super) async fn failure(error: Error) -> WebSocketAction {
 }
 
 pub(super) fn previous_response_not_found(message: &'static str) -> WebSocketAction {
-    let event = serde_json::json!({"type":"error","status":StatusCode::BAD_REQUEST.as_u16(),"error":{
+    let event = serde_json::json!({"type":event::ERROR,"status":StatusCode::BAD_REQUEST.as_u16(),"error":{
         "code":"previous_response_not_found", "message":message
     }});
     WebSocketAction::Respond(vec![Message::Text(event.to_string().into())])

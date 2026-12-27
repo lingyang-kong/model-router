@@ -1,6 +1,7 @@
 mod compaction;
 mod compaction_transport;
 mod event;
+mod header;
 mod history;
 pub(crate) mod instructions;
 mod lite;
@@ -16,5 +17,5 @@ mod websocket;
 
 pub(crate) use prompts::PromptCache;
 pub(crate) use relay::upgrade;
-use routing_hint::{ROUTING_HINT_HEADER, override_model_hint};
+use routing_hint::override_model_hint;
 pub(crate) use transport::{forward, matches_originator};
