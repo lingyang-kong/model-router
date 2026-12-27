@@ -36,10 +36,8 @@ pub(crate) async fn restore(response: reqwest::Response, encrypted: bool) -> Res
     }
     let response: axum::http::Response<reqwest::Body> = response.into();
     let (parts, body) = response.into_parts();
-    let collected = body.collect().await.map_err(Error::bad_gateway)?;
-    let trailers = collected.trailers().cloned();
-    let original = collected.to_bytes();
-    restore_json_with_encryption(parts.status, parts.headers, original, trailers, encrypted).await
+    let original = body.collect().await.map_err(Error::bad_gateway)?.to_bytes();
+    restore_json_with_encryption(parts.status, parts.headers, original, encrypted).await
 }
 
 fn content_type(headers: &HeaderMap) -> String {
@@ -54,7 +52,6 @@ async fn restore_json_with_encryption(
     status: StatusCode,
     mut headers: HeaderMap,
     original: Bytes,
-    trailers: Option<HeaderMap>,
     encrypted: bool,
 ) -> Result<Response> {
     let decoded = if headers.contains_key(header::CONTENT_ENCODING) {
@@ -73,7 +70,8 @@ async fn restore_json_with_encryption(
         Body::from(output)
     } else {
         header::sanitize(&mut headers);
-        Body::new(crate::body::buffered_body(original, trailers))
+        headers.remove(header::TRAILER);
+        Body::from(original)
     };
     let mut response = Response::new(body);
     *response.status_mut() = status;
@@ -307,16 +305,16 @@ mod tests {
     }
 
     #[test]
-    fn prefilter_preserves_deltas_and_restores_escaped_namespaces() {
+    fn prefilter_preserves_deltas_and_restores_namespaces() {
         let ordinary = b"event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n";
         assert_eq!(
             transform_event_with_encryption(Bytes::from_static(ordinary), false),
             ordinary.as_slice()
         );
-        let escaped = br#"data: {"type":"response.output_item.done","item":{"type":"function_call","namespace":"collab\u006fration_compat","name":"spawn_agent","arguments":"unchanged"}}
+        let event = br#"data: {"type":"response.output_item.done","item":{"type":"function_call","namespace":"collaboration_compat","name":"spawn_agent","arguments":"unchanged"}}
 
 "#;
-        let output = transform_event_with_encryption(Bytes::from_static(escaped), false);
+        let output = transform_event_with_encryption(Bytes::from_static(event), false);
         let document: Value =
             serde_json::from_slice(output.strip_prefix(b"data: ").unwrap()).unwrap();
         assert_eq!(document["item"]["namespace"], "collaboration");
@@ -357,7 +355,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unchanged_and_invalid_json_forward_original_bytes_and_trailers() {
+    async fn unchanged_and_invalid_json_forward_original_bytes() {
         for original in [br#"{"ok":true}"#.as_slice(), b"not json"] {
             for encoding in [None, Some("identity"), Some("gzip")] {
                 let bytes = match encoding {
@@ -368,20 +366,16 @@ mod tests {
                 if let Some(encoding) = encoding {
                     headers.insert(header::CONTENT_ENCODING, encoding.parse().unwrap());
                 }
-                let mut trailers = HeaderMap::new();
-                trailers.insert("x-checksum", "kept".parse().unwrap());
                 let response = restore_json_with_encryption(
                     axum::http::StatusCode::OK,
                     headers.clone(),
                     Bytes::from(bytes.clone()),
-                    Some(trailers),
                     false,
                 )
                 .await
                 .unwrap();
                 assert_eq!(response.headers(), &headers);
                 let collected = response.into_body().collect().await.unwrap();
-                assert_eq!(collected.trailers().unwrap()["x-checksum"], "kept");
                 assert_eq!(collected.to_bytes().as_ref(), bytes);
             }
         }

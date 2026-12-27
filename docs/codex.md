@@ -86,7 +86,9 @@ The [adapter](../src/adapters/codex/multiagent.rs) fills in the missing marker w
 
 ## Compaction
 
-Native compaction is the default. With `compaction_trigger = false` on a provider, the router asks that provider to summarize full input over HTTP with tools disabled, even for WebSocket clients. On a context-length HTTP 400 it retries by trimming the oldest eligible items or call/result pairs, preserving instructions and the latest user segment.
+Native compaction is the default. With `compaction_trigger = false` on a provider, the router asks that provider to summarize full input over HTTP with tools disabled, even for WebSocket clients.
+
+On each context-length HTTP 400, the router removes the oldest eligible item and retries. A tool call and its results count as one item. The router preserves instructions and the latest user segment.
 
 [Codex expects exactly one `compaction` item](https://github.com/openai/codex/blob/main/codex-rs/core/src/compact_remote_v2.rs). Synthetic checkpoints store a **lossy plaintext summary** in `encrypted_content`. A prefix lets the router recognize and expand its own summaries on replay, even after a provider switch. Direct OpenAI requests cannot use them.
 

@@ -3,7 +3,6 @@ use std::collections::BTreeSet;
 use serde_json::value::RawValue;
 
 use super::tools::{self, Object};
-use crate::body;
 use crate::capabilities::Capabilities;
 use crate::config::Provider;
 use crate::error::{Error, Result};
@@ -60,10 +59,9 @@ pub(super) fn prepare(
     if capabilities.tool_search == Some(false) {
         unsupported.extend([item_type::TOOL_SEARCH_CALL, item_type::TOOL_SEARCH_OUTPUT]);
     }
-    let mut candidates = unsupported.iter().copied();
-    if provider.drop_input_item_types.is_empty()
-        && !body::has_json_unicode_escape(bytes)
-        && !candidates.any(|kind| memchr::memmem::find(bytes, kind.as_bytes()).is_some())
+    if !unsupported
+        .iter()
+        .any(|kind| memchr::memmem::find(bytes, kind.as_bytes()).is_some())
     {
         return Ok(None);
     }

@@ -28,7 +28,7 @@ type Captures = Arc<Mutex<Vec<Captured>>>;
 #[derive(Clone, Copy, Debug)]
 enum Mode {
     Ok,
-    Overflow,
+    Overflow(usize),
     Delay,
     HttpError,
     GzipError(StatusCode),
@@ -113,7 +113,7 @@ async fn endpoint(State(state): State<Upstream>, request: Request) -> Response {
     if is_summary_request(&value) {
         state.entered.notify_one();
         match state.mode {
-            Mode::Overflow if has_idempotency_key => {
+            Mode::Overflow(_) if has_idempotency_key => {
                 return (StatusCode::CONFLICT, Json(json!({"error":{"message":"internal summary reused caller idempotency key"}}))).into_response();
             }
             Mode::Delay => {
@@ -126,7 +126,7 @@ async fn endpoint(State(state): State<Upstream>, request: Request) -> Response {
                 let _guard = Guard(state.cancelled.clone());
                 tokio::time::sleep(Duration::from_secs(10)).await;
             }
-            Mode::Overflow if call == 0 => {
+            Mode::Overflow(attempts) if call < attempts => {
                 return (
                     StatusCode::BAD_REQUEST,
                     Json(json!({"error":{"code":"context_length_exceeded","message":"too long"}})),
@@ -165,7 +165,7 @@ async fn endpoint(State(state): State<Upstream>, request: Request) -> Response {
                 )
                 .into_response();
             }
-            Mode::Ok | Mode::Overflow => {}
+            Mode::Ok | Mode::Overflow(_) => {}
         }
         return Json(json!({"id":"upstream-summary","model":"provider-default","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"remembered state"}]}]})).into_response();
     }
@@ -582,16 +582,7 @@ async fn filters_incompatible_replay_for_http_websocket_and_synthetic_compaction
     for item in &mut expected_input[1..] {
         item["name"] = json!("spawn_agent");
     }
-    let response = f
-        .request()
-        .body(
-            body.to_string()
-                .replace("provider_call", r"provider\u005fcall")
-                .into_bytes(),
-        )
-        .send()
-        .await
-        .unwrap();
+    let response = f.post(body.clone()).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
 
     let (mut socket, _) = tokio_tungstenite::connect_async(f.ws(None)).await.unwrap();
@@ -829,7 +820,7 @@ async fn failures_never_emit_a_checkpoint_and_only_context_overflow_retries_afte
         );
         assert_eq!(f.upstream.seen.lock().unwrap().len(), 1, "{mode:?}");
     }
-    let f = fixture(Mode::Overflow, Compatibility::Custom).await;
+    let f = fixture(Mode::Overflow(1), Compatibility::Custom).await;
     let input = json!([{"type":"message","role":"system","content":"system"},{"type":"message","role":"developer","content":"developer"},{"type":"function_call","call_id":"c1","name":"old"},{"type":"message","role":"user","content":"middle"},{"type":"function_call_output","call_id":"c1","output":"old result"},{"type":"message","role":"user","content":"latest"},trigger()]);
     let response = f
         .post(request(input, false))
@@ -850,6 +841,36 @@ async fn failures_never_emit_a_checkpoint_and_only_context_overflow_retries_afte
     assert_eq!(input[1]["content"], "developer");
     assert_eq!(input.iter().filter(|v| v["call_id"] == "c1").count(), 0);
     assert_eq!(input.iter().filter(|v| v["content"] == "latest").count(), 1);
+}
+
+#[tokio::test]
+async fn repeated_overflows_trim_one_group_per_retry() {
+    let f = fixture(Mode::Overflow(2), Compatibility::Custom).await;
+    let mut input: Vec<_> = (0..3)
+        .map(|i| json!({"type":"message","role":"user","content":format!("old {i}")}))
+        .collect();
+    let instructions = json!({"type":"message","role":"developer","content":"keep"});
+    let latest = json!({"type":"message","role":"user","content":"latest"});
+    input.insert(2, instructions.clone());
+    input.push(latest.clone());
+    input.push(trigger());
+    let response = f
+        .post(request(Value::Array(input), false))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let attempts = captured_bodies(&f.upstream.seen.lock().unwrap());
+    let expected_sizes = [6, 5, 4];
+    assert_eq!(attempts.len(), expected_sizes.len());
+    for (body, size) in attempts.iter().zip(expected_sizes) {
+        let input = body["input"].as_array().unwrap();
+        assert_eq!(input.len(), size);
+        assert!(input.contains(&instructions));
+        assert_eq!(input[size - 3]["content"], "old 2");
+        assert_eq!(input[size - 2], latest);
+    }
 }
 
 #[tokio::test]

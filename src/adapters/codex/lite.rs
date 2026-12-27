@@ -52,9 +52,7 @@ pub(super) fn current_prefix(item: &RawValue) -> bool {
 }
 
 pub(super) fn needs_full_history(bytes: &[u8], http_lite: bool) -> Result<bool> {
-    if !crate::body::has_json_unicode_escape(bytes)
-        && memchr::memmem::find(bytes, field::PREVIOUS_RESPONSE_ID.as_bytes()).is_none()
-    {
+    if memchr::memmem::find(bytes, field::PREVIOUS_RESPONSE_ID.as_bytes()).is_none() {
         return Ok(false);
     }
     #[derive(Deserialize)]

@@ -5,7 +5,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
 use super::lite;
-use crate::body;
 use crate::capabilities::Capabilities;
 use crate::error::{Error, Result};
 use crate::protocol::{field, item_type, value};
@@ -65,10 +64,9 @@ pub(super) fn prepare(
         (tool_search_disabled, item_type::TOOL_SEARCH),
     ];
     if !(classic && http_lite)
-        && (!candidates.iter().any(|(enabled, _)| *enabled)
-            || (!candidates.into_iter().any(|(enabled, kind)| {
-                enabled && memchr::memmem::find(bytes, kind.as_bytes()).is_some()
-            }) && !body::has_json_unicode_escape(bytes)))
+        && !candidates.into_iter().any(|(enabled, kind)| {
+            enabled && memchr::memmem::find(bytes, kind.as_bytes()).is_some()
+        })
     {
         return Ok(None);
     }
@@ -159,6 +157,15 @@ fn adapt_input<'json>(
     additional: AdditionalTools,
     remove_tool: &impl Fn(&RawValue) -> bool,
 ) -> Result<AdaptedInput<'json>> {
+    if let Some(input) = input
+        && memchr::memmem::find(
+            input.get().as_bytes(),
+            item_type::ADDITIONAL_TOOLS.as_bytes(),
+        )
+        .is_none()
+    {
+        return Ok(AdaptedInput::default());
+    }
     let Some(items) = array(input)? else {
         return Ok(AdaptedInput::default());
     };

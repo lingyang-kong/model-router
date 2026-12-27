@@ -62,8 +62,8 @@ impl WebSocketContext {
 }
 
 pub(crate) struct WebSocketSwitch {
-    pub context: WebSocketContext,
-    pub request: Message,
+    pub context: Arc<WebSocketContext>,
+    pub preparation: BoxFuture<'static, WebSocketAction>,
     pub opening: BoxFuture<'static, Result<reqwest::Upgraded, Vec<Message>>>,
 }
 
@@ -71,14 +71,6 @@ pub(crate) enum WebSocketAction {
     Forward(Message),
     Respond(Vec<Message>),
     Switch(Box<WebSocketSwitch>),
-}
-
-fn start_preparation(
-    message: Message,
-    context: &Arc<WebSocketContext>,
-) -> BoxFuture<'static, WebSocketAction> {
-    let context = Arc::clone(context);
-    async move { codex::websocket_request(message, &context).await }.boxed()
 }
 
 pub(crate) async fn relay(
@@ -96,7 +88,7 @@ pub(crate) async fn relay(
     let mut context = Arc::new(context);
     let mut upstream_sink = Some(sink);
     let mut upstream_stream = Some(stream);
-    let mut deferred: Option<Message> = None;
+    let mut pending = VecDeque::new();
     let mut preparation: Option<BoxFuture<'static, WebSocketAction>> = None;
     let mut replacing: Option<WebSocketSwitch> = None;
     let mut outbound = VecDeque::new();
@@ -111,12 +103,14 @@ pub(crate) async fn relay(
         if preparation.is_none()
             && upstream_sink.is_some()
             && !ending
-            && let Some(message) = deferred.take()
+            && let Some(message) = pending.pop_front()
         {
-            preparation = Some(start_preparation(message, &context));
+            let context = Arc::clone(&context);
+            preparation =
+                Some(async move { codex::websocket_request(message, &context).await }.boxed());
         }
         tokio::select! {
-            incoming = downstream_stream.next(), if deferred.is_none() => {
+            incoming = downstream_stream.next() => {
                 let Some(Ok(message)) = incoming else { return };
                 match message {
                     Message::Ping(_) => continue,
@@ -128,7 +122,7 @@ pub(crate) async fn relay(
                         }
                         return;
                     }
-                    message => deferred = Some(message),
+                    message => pending.push_back(message),
                 }
             }
             Some(action) = OptionFuture::from(preparation.as_mut()) => {
@@ -188,8 +182,8 @@ pub(crate) async fn relay(
                         let (sink, stream) = socket.split();
                         upstream_sink = Some(sink);
                         upstream_stream = Some(stream);
-                        context = Arc::new(change.context);
-                        preparation = Some(start_preparation(change.request, &context));
+                        context = change.context;
+                        preparation = Some(change.preparation);
                     }
                     Err(messages) => {
                         outgoing.extend(messages);

@@ -3,7 +3,6 @@ use std::collections::BTreeMap;
 use serde_json::value::RawValue;
 
 use super::event;
-use crate::body;
 use crate::capabilities::Capabilities;
 use crate::protocol::{field, item_type, value};
 
@@ -21,14 +20,12 @@ fn is_message_tool(name: &str) -> bool {
 }
 
 fn request_may_need_adaptation(bytes: &[u8]) -> bool {
-    body::has_json_unicode_escape(bytes)
-        || contains(bytes, COLLABORATION.client.as_bytes())
-        || contains(bytes, COLLABORATION.upstream.as_bytes())
+    contains(bytes, COLLABORATION.client.as_bytes())
         || contains(bytes, item_type::AGENT_MESSAGE.as_bytes())
 }
 
 pub(crate) fn response_may_need_adaptation(bytes: &[u8]) -> bool {
-    body::has_json_unicode_escape(bytes) || contains(bytes, COLLABORATION.upstream.as_bytes())
+    contains(bytes, COLLABORATION.upstream.as_bytes())
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -75,6 +72,13 @@ fn encode_json<T: serde::Serialize + ?Sized>(value: &T) -> serde_json::Result<Bo
     serde_json::value::to_raw_value(value)
 }
 
+fn request_items(raw: Option<&RawValue>) -> serde_json::Result<Option<Vec<Box<RawValue>>>> {
+    let Some(raw) = raw.filter(|raw| request_may_need_adaptation(raw.get().as_bytes())) else {
+        return Ok(None);
+    };
+    parse_array(raw)
+}
+
 pub(super) fn prepare(
     bytes: &[u8],
     capabilities: &Capabilities,
@@ -82,26 +86,26 @@ pub(super) fn prepare(
     if !request_may_need_adaptation(bytes) {
         return Ok(None);
     }
-    let Some(mut object) = parse_object_bytes::<Box<RawValue>>(bytes)? else {
+    let Some(mut object) = parse_object_bytes::<&RawValue>(bytes)? else {
         return Ok(None);
     };
-    let mut changed = false;
-    if let Some(tools) = object.get(field::TOOLS)
-        && let Some(items) = parse_array(tools)?
-        && let Some(updated) =
-            prepare_tools(items, capabilities.supports_encrypted_agent_messages())?
-    {
-        object.insert(field::TOOLS.into(), updated);
-        changed = true;
+    let tools = match request_items(object.get(field::TOOLS).copied())? {
+        Some(items) => prepare_tools(items, capabilities.supports_encrypted_agent_messages())?,
+        None => None,
+    };
+    let input = match request_items(object.get(field::INPUT).copied())? {
+        Some(items) => prepare_input(items, capabilities)?,
+        None => None,
+    };
+    if let Some(raw) = tools.as_deref() {
+        object.insert(field::TOOLS.into(), raw);
     }
-    if let Some(input) = object.get(field::INPUT)
-        && let Some(items) = parse_array(input)?
-        && let Some(updated) = prepare_input(items, capabilities)?
-    {
-        object.insert(field::INPUT.into(), updated);
-        changed = true;
+    if let Some(raw) = input.as_deref() {
+        object.insert(field::INPUT.into(), raw);
     }
-    changed.then(|| serde_json::to_vec(&object)).transpose()
+    (tools.is_some() || input.is_some())
+        .then(|| serde_json::to_vec(&object))
+        .transpose()
 }
 
 fn prepare_tools(
@@ -639,7 +643,7 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_json_escapes_skip_adaptation_but_unicode_names_are_recognized() {
+    fn ordinary_json_escapes_skip_adaptation() {
         let ordinary = br#"{"input":[{"type":"message","content":"\n\r\t\b\f\"\\\/"}]}"#;
         serde_json::from_slice::<serde_json::Value>(ordinary).unwrap();
         assert!(!request_may_need_adaptation(ordinary));
@@ -649,29 +653,5 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-
-        let escaped = br#"{"input":[{"type":"ag\u0065nt_message","content":[] }]}"#;
-        assert!(request_may_need_adaptation(escaped));
-        let prepared = prepare(
-            escaped,
-            &Capabilities {
-                agent_message: Some(false),
-                ..Default::default()
-            },
-        )
-        .unwrap()
-        .unwrap();
-        let prepared: serde_json::Value = serde_json::from_slice(&prepared).unwrap();
-        assert_eq!(prepared["input"][0]["type"], "message");
-    }
-
-    #[test]
-    fn escaped_relevant_name_is_seen() {
-        let input = br#"{"input":[{"type":"function_call","name":"collab\u006fration\u005f\u005fx"}],"text":"a\\nb"}"#;
-        assert!(request_may_need_adaptation(input));
-        let out = prepare(input, &Capabilities::default()).unwrap().unwrap();
-        let v: serde_json::Value = serde_json::from_slice(&out).unwrap();
-        assert_eq!(v["input"][0]["name"], "collaboration_compat__x");
-        assert_eq!(v["text"], r"a\nb");
     }
 }

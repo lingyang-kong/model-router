@@ -204,15 +204,7 @@ async fn parent_request_is_rewritten_and_response_restored() {
         .post()
         .header("content-encoding", "gzip")
         .header("digest", "sha-256=stale")
-        .body(
-            common::gzip(
-                initial
-                    .to_string()
-                    .replace("collaboration", r"collab\u006fration")
-                    .as_bytes(),
-            )
-            .await,
-        )
+        .body(common::gzip(initial.to_string().as_bytes()).await)
         .send()
         .await
         .unwrap();

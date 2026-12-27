@@ -303,8 +303,9 @@ fn body_with_trailer(
 }
 
 #[tokio::test]
-async fn request_bodies_and_checksums_survive_forward_and_model_routes() {
+async fn request_trailers_are_forwarded_only_with_streaming_bodies() {
     async fn inspect(request: Request) -> axum::Json<Value> {
+        let declared = request.headers().contains_key("trailer");
         let collected = request.into_body().collect().await.unwrap();
         let trailer = collected
             .trailers()
@@ -313,7 +314,7 @@ async fn request_bodies_and_checksums_survive_forward_and_model_routes() {
             .map(str::to_owned);
         axum::Json(json!({
             "body": String::from_utf8(collected.to_bytes().to_vec()).unwrap(),
-            "checksum": trailer,
+            "declared": declared, "checksum": trailer,
         }))
     }
     let upstream = common::serve(Router::new().fallback(inspect)).await;
@@ -343,7 +344,12 @@ async fn request_bodies_and_checksums_survive_forward_and_model_routes() {
             .await
             .unwrap();
         assert_eq!(observed["body"], String::from_utf8_lossy(input).as_ref());
-        assert_eq!(observed["checksum"], "verified", "{path}");
+        assert_eq!(observed["declared"], path == "forward", "{path}");
+        assert_eq!(
+            observed["checksum"],
+            json!((path == "forward").then_some("verified")),
+            "{path}"
+        );
     }
 }
 

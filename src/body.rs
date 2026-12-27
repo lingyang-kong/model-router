@@ -8,49 +8,60 @@ use crate::protocol::header;
 use axum::body::{Body, Bytes};
 use axum::http::HeaderMap;
 use http_body::{Body as HttpBody, Frame, SizeHint};
-use http_body_util::{BodyExt, StreamBody};
+use http_body_util::BodyExt;
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sync_wrapper::SyncWrapper;
 
-#[derive(Deserialize)]
-struct ModelSelector {
-    model: Option<String>,
+pub(crate) struct RequestModel<'json> {
+    id: String,
+    token: &'json str,
 }
 
-/// Only Unicode escapes can hide the ASCII letters in inspected JSON tokens.
-pub(crate) fn has_json_unicode_escape(bytes: &[u8]) -> bool {
-    memchr::memmem::find(bytes, b"\\u").is_some()
-}
-
-pub(crate) fn request_model(bytes: &[u8]) -> RouterResult<Option<String>> {
-    if bytes.is_empty() {
-        return Ok(None);
+impl<'json> RequestModel<'json> {
+    pub(crate) fn parse(raw: &'json RawValue) -> RouterResult<Self> {
+        let token = raw.get();
+        let id: String = serde_json::from_str(token).map_err(Error::bad_request)?;
+        if id.is_empty() {
+            return Err(Error::bad_request("The model must be a nonempty string"));
+        }
+        Ok(Self { id, token })
     }
-    let selector: ModelSelector = serde_json::from_slice(bytes).map_err(Error::bad_request)?;
-    if selector.model.as_deref() == Some("") {
-        return Err(Error::bad_request("The model must be a nonempty string"));
+
+    fn rewrite(&self, bytes: &[u8], target: &str) -> Vec<u8> {
+        let start = self.token.as_ptr() as usize - bytes.as_ptr() as usize;
+        let value = serde_json::to_vec(target).expect("string serialization cannot fail");
+        let mut rewritten = Vec::with_capacity(bytes.len() - self.token.len() + value.len());
+        rewritten.extend_from_slice(&bytes[..start]);
+        rewritten.extend_from_slice(&value);
+        rewritten.extend_from_slice(&bytes[start + self.token.len()..]);
+        rewritten
     }
-    Ok(selector.model)
+
+    pub(crate) fn resolve(
+        self,
+        bytes: &[u8],
+        overrides: &ModelOverrides,
+    ) -> (String, Option<Vec<u8>>) {
+        let Some(target) = overrides.target(&self.id) else {
+            return (self.id, None);
+        };
+        (target.to_owned(), Some(self.rewrite(bytes, target)))
+    }
 }
 
-/// Replace only the top-level model value, leaving opaque JSON bytes intact.
-pub(crate) fn rewrite_model(bytes: &[u8], target: &str) -> RouterResult<Vec<u8>> {
+fn request_model(bytes: &[u8]) -> RouterResult<Option<RequestModel<'_>>> {
     #[derive(Deserialize)]
     struct Selector<'json> {
         #[serde(borrow)]
-        model: &'json RawValue,
+        model: Option<&'json RawValue>,
+    }
+
+    if bytes.is_empty() {
+        return Ok(None);
     }
     let selector: Selector<'_> = serde_json::from_slice(bytes).map_err(Error::bad_request)?;
-    let raw = selector.model.get();
-    // RawValue borrows its exact token from bytes, including escaped model IDs.
-    let start = raw.as_ptr() as usize - bytes.as_ptr() as usize;
-    let value = serde_json::to_vec(target).map_err(Error::bad_request)?;
-    let mut rewritten = Vec::with_capacity(bytes.len() - raw.len() + value.len());
-    rewritten.extend_from_slice(&bytes[..start]);
-    rewritten.extend_from_slice(&value);
-    rewritten.extend_from_slice(&bytes[start + raw.len()..]);
-    Ok(rewritten)
+    selector.model.map(RequestModel::parse).transpose()
 }
 
 pub(crate) fn rewritten_body(bytes: Vec<u8>, headers: &mut HeaderMap) -> reqwest::Body {
@@ -61,18 +72,15 @@ pub(crate) fn rewritten_body(bytes: Vec<u8>, headers: &mut HeaderMap) -> reqwest
     reqwest::Body::from(bytes)
 }
 
-/// Keep the original payload and trailers while exposing decoded inspection bytes.
+/// Keeps the original payload while exposing decoded inspection bytes.
 pub(crate) struct BufferedRequest {
     original: Bytes,
-    trailers: Option<HeaderMap>,
     decoded: Option<Vec<u8>>,
 }
 
 impl BufferedRequest {
     pub(crate) async fn collect(body: Body, headers: &HeaderMap) -> RouterResult<Self> {
-        let collected = body.collect().await.map_err(Error::bad_request)?;
-        let trailers = collected.trailers().cloned();
-        let original = collected.to_bytes();
+        let original = body.collect().await.map_err(Error::bad_request)?.to_bytes();
         let decoded = if headers.contains_key(header::CONTENT_ENCODING) {
             Some(
                 compression::decode_body(std::io::Cursor::new(&original), headers)
@@ -82,11 +90,7 @@ impl BufferedRequest {
         } else {
             None
         };
-        Ok(Self {
-            original,
-            trailers,
-            decoded,
-        })
+        Ok(Self { original, decoded })
     }
 
     pub(crate) fn decoded(&self) -> &[u8] {
@@ -101,11 +105,8 @@ impl BufferedRequest {
         let Some(model) = request_model(bytes)? else {
             return Ok((None, None));
         };
-        let Some(target) = overrides.target(&model) else {
-            return Ok((Some(model), None));
-        };
-        let rewritten = rewrite_model(bytes, target)?;
-        Ok((Some(target.to_owned()), Some(rewritten)))
+        let (id, rewritten) = model.resolve(bytes, overrides);
+        Ok((Some(id), rewritten))
     }
 
     pub(crate) fn into_forward_body(
@@ -121,7 +122,10 @@ impl BufferedRequest {
         };
         match replacement {
             Some(bytes) => rewritten_body(bytes, headers),
-            None => buffered_body(self.original, self.trailers),
+            None => {
+                headers.remove(header::TRAILER);
+                reqwest::Body::from(self.original)
+            }
         }
     }
 }
@@ -134,20 +138,6 @@ pub(crate) fn response_reader(
         Body::new(body).into_data_stream(),
         std::io::Error::other,
     ))
-}
-
-pub(crate) fn buffered_body(bytes: Bytes, trailers: Option<HeaderMap>) -> reqwest::Body {
-    if let Some(trailers) = trailers {
-        // An exact size hint makes Hyper send Content-Length and omit the
-        // trailing fields on HTTP/1.1 connections.
-        let frames = [
-            Ok::<_, std::convert::Infallible>(Frame::data(bytes)),
-            Ok(Frame::trailers(trailers)),
-        ];
-        reqwest::Body::wrap(StreamBody::new(futures_util::stream::iter(frames)))
-    } else {
-        reqwest::Body::from(bytes)
-    }
 }
 
 /// Adapts Axum's body to reqwest without inspecting or retaining frames.
@@ -205,7 +195,10 @@ mod tests {
         );
         let expected = input.replacen(r#""gpt-5.6-\u006cuna""#, r#""gpt-6-luna""#, 1);
         assert_eq!(
-            rewrite_model(input.as_bytes(), "gpt-6-luna").unwrap(),
+            request_model(input.as_bytes())
+                .unwrap()
+                .unwrap()
+                .rewrite(input.as_bytes(), "gpt-6-luna"),
             expected.as_bytes()
         );
     }
@@ -255,51 +248,18 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn buffered_selection_preserves_original_bytes_and_trailers() {
-        let first =
-            Bytes::from_static(br#"{ "nested":{"model":"ignored"},"mo\u0064el":"vendor/\u96ea", "#);
-        let second = Bytes::from_static(b"\"input\": \"unchanged\" }\n");
-        let expected = [first.as_ref(), second.as_ref()].concat();
-        let mut trailers = axum::http::HeaderMap::new();
-        trailers.insert("x-checksum", "preserved".parse().unwrap());
-        let frames = vec![
-            Ok::<_, std::io::Error>(Frame::data(first)),
-            Ok(Frame::data(second)),
-            Ok(Frame::trailers(trailers)),
-        ];
-        let body = Body::new(http_body_util::StreamBody::new(futures_util::stream::iter(
-            frames,
-        )));
-        let buffered = BufferedRequest::collect(body, &HeaderMap::new())
+    async fn buffered_selection_preserves_original_bytes() {
+        let input =
+            br#"{ "nested":{"model":"ignored"},"model":"vendor/\u96ea", "input": "unchanged" }"#;
+        let buffered = BufferedRequest::collect(Body::from(input.as_slice()), &HeaderMap::new())
             .await
             .unwrap();
         let overrides = toml::from_str("'vendor/雪' = ''").unwrap();
         let (model, rewritten) = buffered.resolve_model(&overrides).unwrap();
-        assert!(rewritten.is_none());
-        let mut forwarded = buffered.into_forward_body(None, false, &mut HeaderMap::new());
         assert_eq!(model.as_deref(), Some("vendor/雪"));
-        assert_eq!(forwarded.size_hint().exact(), None);
-        assert_eq!(
-            forwarded
-                .frame()
-                .await
-                .unwrap()
-                .unwrap()
-                .into_data()
-                .unwrap()
-                .as_ref(),
-            expected.as_slice()
-        );
-        assert_eq!(
-            forwarded
-                .frame()
-                .await
-                .unwrap()
-                .unwrap()
-                .into_trailers()
-                .unwrap()["x-checksum"],
-            "preserved"
-        );
+        assert!(rewritten.is_none());
+        let forwarded = buffered.into_forward_body(None, false, &mut HeaderMap::new());
+        assert_eq!(forwarded.as_bytes().unwrap(), input);
     }
 
     #[test]
@@ -310,9 +270,8 @@ mod tests {
             "]".repeat(256)
         );
         assert_eq!(
-            request_model(deep.as_bytes())
-                .unwrap_or_else(|_| panic!("ignored payload depth became a routing limit")),
-            Some("native".into())
+            request_model(deep.as_bytes()).unwrap().unwrap().id,
+            "native"
         );
         for input in [
             br#"{"model":7}"#.as_slice(),

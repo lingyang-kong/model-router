@@ -206,9 +206,7 @@ async fn codex_multiagent_websocket_transforms_requests_and_restores_events() {
         {"type":"function_call_output","call_id":"c1","output":"done"},
         {"type":"agent_message","author":"worker","recipient":"parent","internal_chat_message_metadata_passthrough":{"opaque":true},"content":[{"type":"input_text","text":"secret text"}]}
     ]});
-    let encoded = original
-        .to_string()
-        .replace("agent_message", r"agent\u005fmessage");
+    let encoded = original.to_string();
     let split = encoded.len() / 2;
     socket
         .send(tungstenite::Message::Frame(Frame::message(

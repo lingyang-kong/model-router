@@ -490,15 +490,21 @@ async fn switches_between_websocket_providers_without_sending_worker_to_primary(
 }
 
 #[tokio::test]
-async fn missing_model_after_switch_is_rejected() {
+async fn missing_or_invalid_model_after_switch_is_rejected() {
     for hint in [None, Some("gpt-test")] {
         let f = fixture(StatusCode::SWITCHING_PROTOCOLS).await;
         let mut socket = connect(handshake(&f, hint)).await;
         turn(&mut socket, "worker").await;
-        let events = turn_body(&mut socket, json!({"type":"response.create","input":[]})).await;
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0]["type"], "error");
-        assert_eq!(events[0]["status"], 400);
+        for frame in [
+            json!({"type":"response.create","input":[]}),
+            json!({"type":"response.create","model":""}),
+            json!({"type":"response.create","model":123}),
+        ] {
+            let events = turn_body(&mut socket, frame).await;
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["type"], "error");
+            assert_eq!(events[0]["status"], 400);
+        }
         assert_eq!(f.a.upgrades.load(Ordering::Relaxed), 1);
         assert_eq!(f.b.upgrades.load(Ordering::Relaxed), 1);
         assert!(f.a.requests.lock().unwrap().is_empty());
@@ -1213,6 +1219,11 @@ async fn downstream_close_cancels_pending_switched_handshake() {
     time::timeout(Duration::from_secs(2), started.notified())
         .await
         .expect("switched handshake did not start");
+    send_json(
+        &mut socket,
+        json!({"type":"response.create","model":"worker","input":[]}),
+    )
+    .await;
     send(&mut socket, tungstenite::Message::Close(None)).await;
     let closed = time::timeout(Duration::from_secs(2), socket.next())
         .await

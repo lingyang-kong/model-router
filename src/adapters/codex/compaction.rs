@@ -1,8 +1,10 @@
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use serde_json::value::RawValue;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use super::prompts::Templates;
 use super::tools::{self, Object};
@@ -33,6 +35,15 @@ struct ItemMeta {
     opaque_reasoning: bool,
     call_id: Option<String>,
     role: Option<String>,
+}
+
+impl ItemMeta {
+    fn is_instruction(&self) -> bool {
+        matches!(
+            self.role.as_deref(),
+            Some(value::ROLE_SYSTEM | value::ROLE_DEVELOPER)
+        ) || self.kind.as_deref() == Some(item_type::INSTRUCTIONS)
+    }
 }
 
 #[derive(Serialize)]
@@ -102,24 +113,26 @@ impl SummaryRequest {
             .iter()
             .rposition(|item| item.meta.role.as_deref() == Some(value::ROLE_USER))
             .unwrap_or_else(|| self.history.len().saturating_sub(1));
-        let Some(candidate) = self.history[..last_user].iter().position(|item| {
-            !matches!(
-                item.meta.role.as_deref(),
-                Some(value::ROLE_SYSTEM | value::ROLE_DEVELOPER)
-            ) && item.meta.kind.as_deref() != Some(item_type::INSTRUCTIONS)
+        let protected_calls: HashSet<_> = self
+            .history
+            .iter()
+            .enumerate()
+            .filter(|(index, item)| *index >= last_user || item.meta.is_instruction())
+            .filter_map(|(_, item)| item.meta.call_id.as_deref())
+            .collect();
+        let Some(index) = self.history[..last_user].iter().position(|item| {
+            !item.meta.is_instruction()
+                && item
+                    .meta
+                    .call_id
+                    .as_deref()
+                    .is_none_or(|id| !protected_calls.contains(id))
         }) else {
             return false;
         };
-        if let Some(id) = self.history[candidate].meta.call_id.clone() {
-            let paired = |item: &HistoryItem| item.meta.call_id.as_ref() == Some(&id);
-            if self.history[last_user..].iter().any(paired) {
-                return false;
-            }
+        if let Some(id) = self.history.remove(index).meta.call_id {
             self.history
-                .extract_if(candidate..last_user, |item| paired(item))
-                .for_each(drop);
-        } else {
-            self.history.remove(candidate);
+                .retain(|item| item.meta.call_id.as_ref() != Some(&id));
         }
         true
     }
@@ -211,10 +224,6 @@ impl SummaryRequest {
     }
 }
 
-fn may_contain(bytes: &[u8], token: &[u8]) -> bool {
-    crate::body::has_json_unicode_escape(bytes) || memchr::memmem::find(bytes, token).is_some()
-}
-
 pub(super) fn checkpoint(content: Option<&RawValue>) -> Option<String> {
     content
         .and_then(tools::text)?
@@ -269,8 +278,12 @@ pub(super) fn prepare(
     effective_model: Option<&str>,
     prompts: &Templates,
 ) -> Result<RequestPlan> {
-    let has_compaction = may_contain(bytes, item_type::COMPACTION.as_bytes());
-    if !has_compaction && !may_contain(bytes, field::PREVIOUS_RESPONSE_ID.as_bytes()) {
+    let has_compaction = memchr::memmem::find(bytes, MARKER.as_bytes()).is_some()
+        || (mode == Mode::Text
+            && memchr::memmem::find(bytes, item_type::COMPACTION_TRIGGER.as_bytes()).is_some());
+    if !has_compaction
+        && memchr::memmem::find(bytes, SYNTHETIC_RESPONSE_PREFIX.as_bytes()).is_none()
+    {
         return Ok(RequestPlan::Forward(None));
     }
     let mut fields: Object<'_> = serde_json::from_slice(bytes).map_err(Error::bad_request)?;
@@ -451,8 +464,8 @@ mod tests {
         assert_eq!(forward(&misplaced, Mode::Native), None);
         assert!(plan(&misplaced, Mode::Text).is_err());
 
-        let escaped = request(r#"{"type":"compaction\u005ftrigger"}"#);
-        assert_eq!(forward(&escaped, Mode::Native), None);
+        let whitespace = request(r#" { "type" : "compaction_trigger" } "#);
+        assert_eq!(forward(&whitespace, Mode::Native), None);
     }
 
     #[test]
@@ -588,22 +601,13 @@ mod tests {
     }
 
     #[test]
-    fn ordinary_json_escapes_skip_compaction_inspection() {
-        let bytes = br#"{"input":[{"type":"message","content":"\n\r\t\b\f\"\\\/"}]}"#;
-        serde_json::from_slice::<Value>(bytes).unwrap();
-        assert!(!may_contain(bytes, b"compaction"));
-        assert!(!may_contain(bytes, b"previous_response_id"));
-        assert_eq!(forward(bytes, Mode::Native), None);
-    }
-
-    #[test]
-    fn escaped_compaction_fields_and_explicit_overflow_diagnostics_are_recognized() {
-        let bytes = br#"{"model":"test","input":[{"type":"comp\u0061ction_trigger"}]}"#;
+    fn recognizes_compaction_fields_and_explicit_overflow_diagnostics() {
+        let bytes = br#" { "model" : "test", "input" : [ { "type" : "compaction_trigger" } ] } "#;
         assert!(matches!(
             plan(bytes, Mode::Text),
             Ok(RequestPlan::Summary(_))
         ));
-        let replay = br#"{"previous_response_\u0069d":"resp_model_router_1","input":[]}"#;
+        let replay = br#" { "previous_response_id" : "resp_model_router_1", "input" : [] } "#;
         assert!(matches!(
             plan(replay, Mode::Native),
             Ok(RequestPlan::Replay(_))
@@ -685,13 +689,16 @@ mod tests {
             {"role":"developer","content":"keep"},
             {"type":"instructions"},
             {"type":"function_call","call_id":"c1"},
+            {"role":"assistant","content":"old"},
             {"type":"compaction","encrypted_content":"model-router:compaction:v1:latest"},
             {"type":"function_call_output","call_id":"c1"},
             {"role":"assistant","content":"done"},
             {"type":"compaction_trigger"}
         ]}"#;
         let mut summary = summary_plan(bytes);
+        assert!(summary.trim_oldest());
         assert!(!summary.trim_oldest());
         assert_eq!(summary.history.len(), 6);
+        assert_eq!(summary.history[2].meta.call_id.as_deref(), Some("c1"));
     }
 }

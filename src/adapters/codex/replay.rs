@@ -6,7 +6,6 @@ use serde_json::value::RawValue;
 
 use super::multiagent;
 use super::tools::{self, Object, ToolKind};
-use crate::body;
 use crate::capabilities::Capabilities;
 use crate::error::{Error, Result};
 use crate::protocol::{field, item_type, value};
@@ -25,11 +24,9 @@ fn adapt_tools(bytes: &[u8], capabilities: &Capabilities) -> Result<Option<Vec<u
         (convert_standalone, item_type::FUNCTION_CALL_OUTPUT),
         (strip_namespace, field::NAMESPACE),
     ];
-    if !candidates.iter().any(|(enabled, _)| *enabled)
-        || (!body::has_json_unicode_escape(bytes)
-            && !candidates.into_iter().any(|(enabled, key)| {
-                enabled && memchr::memmem::find(bytes, key.as_bytes()).is_some()
-            }))
+    if !candidates
+        .into_iter()
+        .any(|(enabled, key)| enabled && memchr::memmem::find(bytes, key.as_bytes()).is_some())
     {
         return Ok(None);
     }
