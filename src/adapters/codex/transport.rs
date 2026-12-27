@@ -13,9 +13,9 @@ use super::{
 use crate::adapters::websocket::{WebSocketAction, WebSocketContext};
 use crate::body::BufferedRequest;
 use crate::capabilities::Capabilities;
-use crate::config::Provider;
 use crate::error::{Error, Result};
 use crate::protocol::header;
+use crate::provider::Provider;
 use crate::router::RouterState;
 
 pub(crate) async fn forward(

@@ -4,9 +4,9 @@ use serde_json::value::RawValue;
 
 use super::tools::{self, Object};
 use crate::capabilities::Capabilities;
-use crate::config::Provider;
 use crate::error::{Error, Result};
 use crate::protocol::{field, item_type};
+use crate::provider::Provider;
 use crate::responses_input::Input;
 
 // Codex pins the original request effort and records changes in history.

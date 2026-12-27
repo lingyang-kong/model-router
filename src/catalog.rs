@@ -17,9 +17,10 @@ use tokio_util::io::StreamReader;
 
 use crate::adapters::CatalogFormat;
 use crate::adapters::codex::metadata;
-use crate::config::{CatalogSource, Provider, RouteAction};
+use crate::config::RouteAction;
 use crate::error::{Error, Result};
 use crate::protocol::{field, header};
+use crate::provider::{CatalogSource, Provider};
 use crate::router::{self, RouterState};
 use crate::{Config, compression};
 

@@ -7,12 +7,14 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, Version};
 use axum::response::{IntoResponse, Response};
 use hyper_util::rt::TokioIo;
 
+use crate::adapters::codex;
 use crate::adapters::websocket::WebSocketContext;
-use crate::adapters::{ClientKind, codex};
 use crate::body;
-use crate::config::{Provider, RouteAction};
+use crate::client::ClientKind;
+use crate::config::RouteAction;
 use crate::error::{Error, Result};
 use crate::protocol::header;
+use crate::provider::Provider;
 use crate::router::{self, RouterState};
 
 #[derive(Clone, Copy, PartialEq, Eq)]

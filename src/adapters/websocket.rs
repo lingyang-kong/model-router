@@ -16,9 +16,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
 use super::codex;
-use crate::config::Provider;
 use crate::error::Error;
 use crate::protocol::header;
+use crate::provider::Provider;
 use crate::router::RouterState;
 use crate::websocket::Mode;
 

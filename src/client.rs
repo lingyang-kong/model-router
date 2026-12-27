@@ -1,7 +1,10 @@
+use crate::authentication::Authentication;
+use crate::error::{Error, Result};
 use axum::http::HeaderMap;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 
-use super::CatalogFormat;
+use crate::adapters::CatalogFormat;
 use crate::protocol::header;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -30,6 +33,41 @@ impl ClientKind {
             Self::Codex => CatalogFormat::Codex,
             Self::Openai => CatalogFormat::Openai,
             Self::Anthropic => CatalogFormat::Anthropic,
+        }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ClientProfile {
+    pub provider: Option<ProviderSelection>,
+    pub format: Option<CatalogFormat>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ProviderSelection {
+    Fixed(String),
+    Authentication(BTreeMap<Authentication, String>),
+}
+
+impl ProviderSelection {
+    pub fn select<'a>(&'a self, headers: &HeaderMap) -> Result<&'a str> {
+        match self {
+            Self::Fixed(name) => Ok(name),
+            Self::Authentication(providers) => providers
+                .get(&crate::authentication::classify(headers)?)
+                .map(String::as_str)
+                .ok_or_else(|| {
+                    Error::bad_request("No provider configured for this authentication kind")
+                }),
+        }
+    }
+
+    pub(crate) fn names(&self) -> Vec<&str> {
+        match self {
+            Self::Fixed(name) => vec![name],
+            Self::Authentication(providers) => providers.values().map(String::as_str).collect(),
         }
     }
 }

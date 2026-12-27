@@ -3,8 +3,8 @@ use serde_json::{Map, Value};
 use crate::adapters::CatalogFormat;
 use crate::adapters::catalog_format::{self, CatalogLayout};
 use crate::capabilities::Capabilities;
-use crate::config::Provider;
 use crate::protocol::{field, value};
+use crate::provider::Provider;
 
 const GPT_IDENTITY_PREFIX: &str = "GPT-";
 const IDENTITY_OPENINGS: [&str; 3] = [

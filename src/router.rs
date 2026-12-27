@@ -9,12 +9,14 @@ use axum::response::Response;
 use tokio::sync::RwLock;
 
 use crate::adapters::codex::PromptCache;
-use crate::adapters::{CatalogFormat, ClientKind, codex};
+use crate::adapters::{CatalogFormat, codex};
 use crate::body::{self, BufferedRequest};
 use crate::catalog::CatalogState;
-use crate::config::{Provider, RouteAction};
+use crate::client::ClientKind;
+use crate::config::RouteAction;
 use crate::error::{Error, Result};
 use crate::protocol::header;
+use crate::provider::Provider;
 use crate::{Config, websocket};
 
 pub(crate) struct RouterState {

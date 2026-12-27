@@ -15,9 +15,9 @@ use tokio_util::io::StreamReader;
 use super::compaction::{self, SummaryRequest};
 use super::{event, lite, replay, response};
 use crate::compression;
-use crate::config::Provider;
 use crate::error::Error;
 use crate::protocol::{field, header};
+use crate::provider::Provider;
 use crate::router::RouterState;
 
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(15);
