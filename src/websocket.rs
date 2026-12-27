@@ -4,65 +4,39 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Version};
-use axum::response::{IntoResponse, Response};
+use axum::response::Response;
 use hyper_util::rt::TokioIo;
 
-use crate::adapters::codex;
-use crate::adapters::websocket::WebSocketContext;
 use crate::body;
-use crate::client::ClientKind;
-use crate::config::RouteAction;
 use crate::error::{Error, Result};
 use crate::protocol::header;
 use crate::provider::Provider;
 use crate::router::{self, RouterState};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy)]
 pub(crate) enum Mode {
     Tunnel,
-    Adapted,
+    Adapted(fn(&mut HeaderMap)),
 }
 
-pub(crate) async fn forward(
-    state: &Arc<RouterState>,
+pub(crate) async fn upgrade<F>(
+    state: &RouterState,
     mut request: Request,
-    action: &RouteAction,
+    provider: &Arc<Provider>,
     origin: Option<&Arc<Provider>>,
-    client: ClientKind,
-) -> Result<Response> {
-    let (hint, mode) = match action {
-        RouteAction::Forward { .. } => (None, Mode::Tunnel),
-        RouteAction::Model { .. } if client == ClientKind::Codex => {
-            (codex::model_hint(request.headers())?, Mode::Adapted)
-        }
-        RouteAction::Model { .. } => {
-            return Err(Error::bad_request(
-                "WebSocket model routes require a supported client",
-            ));
-        }
-        RouteAction::Catalog { .. } => {
-            return Err(Error::bad_request("Catalog actions use HTTP requests"));
-        }
-    };
-    let model = hint.map(|id| state.config.model_overrides.target(id).unwrap_or(id));
-    let provider = match action {
-        RouteAction::Forward {
-            provider: Some(name),
-        } => Arc::clone(state.config.provider(name)?),
-        _ => state.resolve_provider(model, origin).await?,
-    };
-    if mode == Mode::Adapted && !provider.capabilities.supports_websocket() {
-        provider.validate_credential_scope(origin)?;
-        return Ok(StatusCode::UPGRADE_REQUIRED.into_response());
-    }
+    mode: Mode,
+    relay: impl FnOnce(TokioIo<hyper::upgrade::Upgraded>, reqwest::Upgraded, Parts) -> F
+    + Send
+    + 'static,
+) -> Result<Response>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
     let mut downstream = hyper::upgrade::on(&mut request);
-    let (mut parts, body) = request.into_parts();
-    if mode == Mode::Adapted {
-        codex::override_model_hint(&mut parts.headers, &state.config.model_overrides)?;
-    }
+    let (parts, body) = request.into_parts();
     let opening = connect(
         state,
-        &provider,
+        provider,
         origin,
         &parts,
         body::stream_body(body),
@@ -85,23 +59,9 @@ pub(crate) async fn forward(
     header::sanitize(&mut headers);
     restore_upgrade_headers(response.headers(), &mut headers);
     let upstream = response.upgrade().await.map_err(Error::bad_gateway)?;
-    let adaptation = (mode == Mode::Adapted).then(|| WebSocketContext {
-        state: Arc::clone(state),
-        provider: Arc::clone(&provider),
-        headers: parts.headers,
-        uri: parts.uri,
-        origin: origin.cloned(),
-    });
     tokio::spawn(async move {
         if let Ok(downstream) = downstream.await {
-            let downstream = TokioIo::new(downstream);
-            if let Some(context) = adaptation {
-                crate::adapters::websocket::relay(downstream, upstream, context).await;
-            } else {
-                let mut downstream = downstream;
-                let mut upstream = upstream;
-                let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
-            }
+            relay(TokioIo::new(downstream), upstream, parts).await;
         }
     });
     let mut response = Response::new(Body::empty());
@@ -120,23 +80,21 @@ pub(crate) async fn connect(
 ) -> Result<reqwest::Response> {
     let (client, mut request) = state.prepare_request(provider, origin, parts, body)?;
     restore_upgrade_headers(&parts.headers, request.headers_mut());
-    if mode == Mode::Adapted {
+    if let Mode::Adapted(prepare) = mode {
         request
             .headers_mut()
             .remove(header::SEC_WEBSOCKET_EXTENSIONS);
-        // Codex signals Lite per request in WebSocket client_metadata.
-        // https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs
-        request.headers_mut().remove(header::CODEX_RESPONSES_LITE);
+        prepare(request.headers_mut());
     }
     *request.version_mut() = Version::HTTP_11;
     let response = client.execute(request).await.map_err(Error::bad_gateway)?;
-    if mode == Mode::Adapted && response.status().is_success() {
+    if matches!(mode, Mode::Adapted(_)) && response.status().is_success() {
         return Err(Error::bad_gateway(format!(
             "Upstream returned HTTP {} without upgrading to WebSocket",
             response.status().as_u16()
         )));
     }
-    if mode == Mode::Adapted
+    if matches!(mode, Mode::Adapted(_))
         && response.status() == StatusCode::SWITCHING_PROTOCOLS
         && response
             .headers()

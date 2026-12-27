@@ -4,7 +4,7 @@ use axum::http::HeaderMap;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 
-use crate::adapters::CatalogFormat;
+use crate::catalog::CatalogFormat;
 use crate::protocol::header;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -17,10 +17,7 @@ pub(crate) enum ClientKind {
 
 impl ClientKind {
     pub fn from_headers(headers: &HeaderMap) -> Self {
-        let codex = headers
-            .get(header::ORIGINATOR)
-            .and_then(|value| value.to_str().ok())
-            .is_some_and(|originator| originator.to_ascii_lowercase().contains("codex"));
+        let codex = crate::codex::matches_originator(headers);
         match (codex, headers.contains_key(header::ANTHROPIC_VERSION)) {
             (true, _) => Self::Codex,
             (false, true) => Self::Anthropic,

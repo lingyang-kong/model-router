@@ -221,7 +221,7 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::adapters::CatalogFormat;
+    use crate::catalog::CatalogFormat;
 
     fn config_with_provider_settings(settings: &str) -> anyhow::Result<Config> {
         let text = format!(

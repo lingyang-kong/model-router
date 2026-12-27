@@ -3,12 +3,12 @@
 //! Load a [`Config`] and pass it to [`router()`] to build an Axum service.
 //! [`Config::check_config`] runs startup validation without starting a server.
 
-mod adapters;
 mod authentication;
 mod body;
 mod capabilities;
 mod catalog;
 mod client;
+mod codex;
 mod compression;
 mod config;
 mod error;

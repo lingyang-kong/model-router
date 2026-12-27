@@ -79,7 +79,7 @@ The router cannot decrypt a task for another provider. By default it requests pl
 
 For direct calls to these tools, [Codex requires an explicit `encrypted_function_args: []`](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/router.rs) to recognize plaintext. If the provider omits it, Codex [treats the task as encrypted](https://github.com/openai/codex/blob/main/codex-rs/core/src/tools/handlers/multi_agents_v2.rs). This can leave plaintext in the child's saved `encrypted_content` and prevent resuming the task.
 
-The [adapter](../src/adapters/codex/multiagent.rs) fills in the missing marker while restoring the upstream alias `collaboration_compat` to `collaboration`. If you remove the alias, preserve that check for direct calls.
+The [adapter](../src/codex/multiagent.rs) fills in the missing marker while restoring the upstream alias `collaboration_compat` to `collaboration`. If you remove the alias, preserve that check for direct calls.
 
 - Set `encrypted_agent_message = true` on the sender's provider to preserve native encryption when recipients can read its ciphertext.
 - If the recipient's provider rejects `agent_message` items, set `agent_message = false` there. Plaintext becomes a user message without routing metadata. Items containing ciphertext pass through intact.

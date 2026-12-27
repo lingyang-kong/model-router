@@ -10,12 +10,12 @@ use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
 use url::{Host, Url};
 
-use crate::adapters::CatalogFormat;
 use crate::capabilities::Capabilities;
+use crate::catalog::CatalogFormat;
+use crate::config::deserialize_headers;
 use crate::error::{Error, Result};
 use crate::protocol::header;
 
-use crate::config::deserialize_headers;
 #[derive(Deserialize)]
 #[serde(tag = "auth", rename_all = "lowercase", deny_unknown_fields)]
 enum AuthMode {
@@ -159,6 +159,7 @@ impl Provider {
         }
         Ok(())
     }
+
     pub(crate) fn capabilities_for(&self, model: Option<&str>) -> &Capabilities {
         model
             .and_then(|id| self.models.get(id))
@@ -255,7 +256,7 @@ fn required_env_var(variable: &str) -> Result<String> {
         .ok_or_else(|| Error::service_unavailable("Provider credentials are not configured"))
 }
 
-pub(crate) fn is_loopback_url(url: &Url) -> bool {
+fn is_loopback_url(url: &Url) -> bool {
     match url.host() {
         Some(Host::Domain("localhost")) => true,
         Some(Host::Ipv4(ip)) => ip.is_loopback(),

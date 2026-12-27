@@ -8,8 +8,6 @@ use axum::http::request::Parts;
 use axum::response::Response;
 use tokio::sync::RwLock;
 
-use crate::adapters::codex::PromptCache;
-use crate::adapters::{CatalogFormat, codex};
 use crate::body::{self, BufferedRequest};
 use crate::catalog::CatalogState;
 use crate::client::ClientKind;
@@ -17,12 +15,12 @@ use crate::config::RouteAction;
 use crate::error::{Error, Result};
 use crate::protocol::header;
 use crate::provider::Provider;
-use crate::{Config, websocket};
+use crate::{Config, codex, websocket};
 
 pub(crate) struct RouterState {
     pub config: Config,
     pub catalog: RwLock<CatalogState>,
-    pub prompts: Arc<PromptCache>,
+    pub codex: Arc<codex::PromptCache>,
     client: reqwest::Client,
     loopback_client: reqwest::Client,
 }
@@ -89,7 +87,7 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
     let state = RouterState {
         config,
         catalog: RwLock::new(catalog),
-        prompts: PromptCache::new(client.clone()),
+        codex: codex::PromptCache::new(client.clone()),
         client,
         loopback_client: http_client_builder().no_proxy().build()?,
     };
@@ -126,28 +124,27 @@ async fn handle_request(
     }
     let upgrade = header::has_token(request.headers(), header::UPGRADE, "websocket");
     if client == ClientKind::Codex {
-        let prompts = state.prompts.for_request(request.headers(), request.uri());
+        let prompts = state.codex.for_request(request.headers(), request.uri());
         if !upgrade && matches!(action, RouteAction::Model { .. }) {
             return codex::forward(&state, request, origin, &prompts).await;
         }
     }
-    if upgrade {
-        return websocket::forward(&state, request, action, origin, client).await;
-    }
-    forward_http(&state, request, action, origin, format).await
-}
-
-async fn forward_http(
-    state: &RouterState,
-    request: Request,
-    action: &RouteAction,
-    origin: Option<&Arc<Provider>>,
-    format: CatalogFormat,
-) -> Result<Response> {
-    let (mut parts, body) = request.into_parts();
-    let (provider, body) = match action {
+    let (provider, parts, body) = match action {
+        RouteAction::Catalog {} if upgrade => {
+            return Err(Error::bad_request("Catalog actions use HTTP requests"));
+        }
         RouteAction::Catalog {} => {
-            return state.catalog_response(parts, origin, format).await;
+            return state
+                .catalog_response(request.into_parts().0, origin, format)
+                .await;
+        }
+        RouteAction::Model {} if upgrade && client == ClientKind::Codex => {
+            return codex::upgrade(&state, request, origin).await;
+        }
+        RouteAction::Model {} if upgrade => {
+            return Err(Error::bad_request(
+                "WebSocket model routes require a supported client",
+            ));
         }
         RouteAction::Forward { provider } => {
             let provider = provider
@@ -156,6 +153,20 @@ async fn forward_http(
                 .transpose()?
                 .or(origin)
                 .expect("forward route has a provider");
+            if upgrade {
+                return websocket::upgrade(
+                    &state,
+                    request,
+                    provider,
+                    origin,
+                    websocket::Mode::Tunnel,
+                    |mut downstream, mut upstream, _| async move {
+                        let _ = tokio::io::copy_bidirectional(&mut downstream, &mut upstream).await;
+                    },
+                )
+                .await;
+            }
+            let (mut parts, body) = request.into_parts();
             let decompress = provider.capabilities.requires_uncompressed_requests();
             let body = if decompress && parts.headers.contains_key(header::CONTENT_ENCODING) {
                 provider.validate_credential_scope(origin)?;
@@ -165,9 +176,10 @@ async fn forward_http(
             } else {
                 body::stream_body(body)
             };
-            (Arc::clone(provider), body)
+            (Arc::clone(provider), parts, body)
         }
         RouteAction::Model { .. } => {
+            let (mut parts, body) = request.into_parts();
             let buffered = BufferedRequest::collect(body, &parts.headers).await?;
             let (model, rewritten) = buffered.resolve_model(&state.config.model_overrides)?;
             let provider = state.resolve_provider(model.as_deref(), origin).await?;
@@ -186,7 +198,7 @@ async fn forward_http(
                 provider.capabilities.requires_uncompressed_requests(),
                 &mut parts.headers,
             );
-            (provider, body)
+            (provider, parts, body)
         }
     };
     let (client, request) = state.prepare_request(&provider, origin, &parts, body)?;

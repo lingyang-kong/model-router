@@ -15,8 +15,10 @@ use indexmap::IndexMap;
 use serde_json::{Map, Value};
 use tokio_util::io::StreamReader;
 
-use crate::adapters::CatalogFormat;
-use crate::adapters::codex::metadata;
+mod codex;
+mod format;
+pub(crate) use format::CatalogFormat;
+
 use crate::config::RouteAction;
 use crate::error::{Error, Result};
 use crate::protocol::{field, header};
@@ -130,7 +132,7 @@ fn resolve_metadata(provider: &Provider, model: &Value, format: CatalogFormat) -
     }
     if format == CatalogFormat::Codex {
         // Native Codex rows may also be used as inheritance donors.
-        metadata::apply_configured_tool_mode(&mut resolved, provider, id, format);
+        codex::apply_configured_tool_mode(&mut resolved, provider, id, format);
     }
     Ok(resolved)
 }
@@ -353,9 +355,9 @@ impl RouterState {
             };
             if output == CatalogFormat::Codex {
                 if source.format != output {
-                    metadata::apply_configured_tool_mode(&mut row, provider, id, source.format);
+                    codex::apply_configured_tool_mode(&mut row, provider, id, source.format);
                 }
-                metadata::adapt_tool_instructions(&mut row);
+                crate::codex::instructions::adapt_tool_instructions(&mut row);
             }
             models.push(row);
         }

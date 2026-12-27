@@ -7,8 +7,8 @@ use serde::Deserialize;
 use serde_json::value::RawValue;
 use tokio_tungstenite::tungstenite::Message;
 
+use super::relay::{WebSocketAction, WebSocketContext, WebSocketSwitch};
 use super::{ROUTING_HINT_HEADER, compaction_transport, event, transport};
-use crate::adapters::websocket::{WebSocketAction, WebSocketContext, WebSocketSwitch};
 use crate::body::RequestModel;
 use crate::error::Error;
 
@@ -22,10 +22,7 @@ struct Selector<'json> {
     previous_response_id: Option<&'json RawValue>,
 }
 
-pub(in crate::adapters) async fn route(
-    message: Message,
-    context: &WebSocketContext,
-) -> WebSocketAction {
+pub(super) async fn route(message: Message, context: &WebSocketContext) -> WebSocketAction {
     let Message::Text(text) = message else {
         return WebSocketAction::Forward(message);
     };

@@ -3,7 +3,7 @@ use std::borrow::Cow;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
-use super::codex::metadata;
+use super::codex as metadata;
 use crate::capabilities::Capabilities;
 use crate::error::{Error, Result};
 use crate::protocol::{field, value};
@@ -162,7 +162,7 @@ impl CatalogFormat {
         }
         result[self.layout().id] = Value::String(target_id.into());
         if self == Self::Codex && base_format == Some(Self::Codex) {
-            metadata::rewrite_inherited_instructions(
+            crate::codex::instructions::rewrite_inherited_instructions(
                 &mut result,
                 (source == self).then_some(model),
             );

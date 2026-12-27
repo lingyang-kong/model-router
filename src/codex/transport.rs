@@ -7,16 +7,23 @@ use tokio_tungstenite::tungstenite::{Message, Utf8Bytes};
 
 use super::compaction::{self, RequestPlan};
 use super::prompts::Templates;
+use super::relay::{WebSocketAction, WebSocketContext};
 use super::{
     compaction_transport, event, history, lite, multiagent, replay, response, tools, websocket,
 };
-use crate::adapters::websocket::{WebSocketAction, WebSocketContext};
 use crate::body::BufferedRequest;
 use crate::capabilities::Capabilities;
 use crate::error::{Error, Result};
 use crate::protocol::header;
 use crate::provider::Provider;
 use crate::router::RouterState;
+
+pub(crate) fn matches_originator(headers: &axum::http::HeaderMap) -> bool {
+    headers
+        .get(header::ORIGINATOR)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|originator| originator.to_ascii_lowercase().contains("codex"))
+}
 
 pub(crate) async fn forward(
     state: &Arc<RouterState>,
@@ -82,7 +89,7 @@ pub(crate) async fn forward(
     .await
 }
 
-pub(in crate::adapters) fn adapt_websocket_response(message: Message, encrypted: bool) -> Message {
+pub(super) fn adapt_websocket_response(message: Message, encrypted: bool) -> Message {
     let Message::Text(text) = message else {
         return message;
     };
@@ -102,7 +109,7 @@ pub(super) async fn websocket_request(
     let capabilities = provider.capabilities_for(model);
     let prompts = context
         .state
-        .prompts
+        .codex
         .for_request(&context.headers, &context.uri);
     let prepared = match prepare_request(
         provider,

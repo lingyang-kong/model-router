@@ -15,14 +15,62 @@ use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::protocol::{Role, WebSocketConfig};
 
-use super::codex;
+use super::{transport, websocket};
 use crate::error::Error;
 use crate::protocol::header;
 use crate::provider::Provider;
 use crate::router::RouterState;
 use crate::websocket::Mode;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+// Codex signals Lite per request in WebSocket client_metadata.
+// https://github.com/openai/codex/blob/main/codex-rs/core/src/client.rs
+fn prepare_headers(headers: &mut HeaderMap) {
+    headers.remove(header::CODEX_RESPONSES_LITE);
+}
+
+pub(crate) async fn upgrade(
+    state: &Arc<RouterState>,
+    mut request: axum::extract::Request,
+    origin: Option<&Arc<Provider>>,
+) -> crate::error::Result<Response> {
+    let overrides = &state.config.model_overrides;
+    let hint = super::routing_hint::model_hint(request.headers())?;
+    let model = hint.map(|id| overrides.target(id).unwrap_or(id));
+    let provider = state.resolve_provider(model, origin).await?;
+    if !provider.capabilities.supports_websocket() {
+        provider.validate_credential_scope(origin)?;
+        return Ok(StatusCode::UPGRADE_REQUIRED.into_response());
+    }
+    super::override_model_hint(request.headers_mut(), overrides)?;
+    let router = Arc::clone(state);
+    let selected = Arc::clone(&provider);
+    let owner = origin.cloned();
+    crate::websocket::upgrade(
+        state,
+        request,
+        &provider,
+        origin,
+        Mode::Adapted(prepare_headers),
+        move |downstream, upstream, parts| {
+            relay(
+                downstream,
+                upstream,
+                WebSocketContext {
+                    state: router,
+                    provider: selected,
+                    headers: parts.headers,
+                    uri: parts.uri,
+                    origin: owner,
+                },
+            )
+        },
+    )
+    .await
+}
 
 #[derive(Clone)]
 pub(crate) struct WebSocketContext {
@@ -55,25 +103,25 @@ impl WebSocketContext {
             self.origin.as_ref(),
             &parts,
             reqwest::Body::from(Vec::new()),
-            Mode::Adapted,
+            Mode::Adapted(prepare_headers),
         )
         .await
     }
 }
 
-pub(crate) struct WebSocketSwitch {
+pub(super) struct WebSocketSwitch {
     pub context: Arc<WebSocketContext>,
     pub preparation: BoxFuture<'static, WebSocketAction>,
     pub opening: BoxFuture<'static, Result<reqwest::Upgraded, Vec<Message>>>,
 }
 
-pub(crate) enum WebSocketAction {
+pub(super) enum WebSocketAction {
     Forward(Message),
     Respond(Vec<Message>),
     Switch(Box<WebSocketSwitch>),
 }
 
-pub(crate) async fn relay(
+async fn relay(
     downstream: TokioIo<DownstreamUpgraded>,
     upstream: reqwest::Upgraded,
     context: WebSocketContext,
@@ -106,8 +154,7 @@ pub(crate) async fn relay(
             && let Some(message) = pending.pop_front()
         {
             let context = Arc::clone(&context);
-            preparation =
-                Some(async move { codex::websocket_request(message, &context).await }.boxed());
+            preparation = Some(async move { websocket::route(message, &context).await }.boxed());
         }
         tokio::select! {
             incoming = downstream_stream.next() => {
@@ -167,7 +214,7 @@ pub(crate) async fn relay(
                     Some(Ok(Message::Ping(_))) => {}
                     Some(Ok(message)) => {
                         let encrypted = context.provider.capabilities.supports_encrypted_agent_messages();
-                        outgoing.push_back(codex::adapt_websocket_response(message, encrypted));
+                        outgoing.push_back(transport::adapt_websocket_response(message, encrypted));
                     }
                     _ => return,
                 }
