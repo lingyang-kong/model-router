@@ -220,12 +220,15 @@ impl RouterState {
         parts.headers.remove(header::CONTENT_TYPE);
         parts.headers.remove(header::IF_NONE_MATCH);
         parts.headers.remove(header::IF_MODIFIED_SINCE);
-        let (client, mut request) = self.prepare_request(
+        let (client, mut request) = match self.prepare_request(
             provider,
             incoming.and(origin),
             &parts,
             reqwest::Body::default(),
-        )?;
+        ) {
+            Ok(prepared) => prepared,
+            Err(error) => return Ok(CatalogReply::Rejected(error.into_response())),
+        };
         // Bound catalog transport through the final body byte without limiting inference.
         *request.timeout_mut() = Some(CATALOG_TIMEOUT);
         let response = match client.execute(request).await {

@@ -137,6 +137,44 @@ fn offline_endpoint() -> (tokio::net::TcpSocket, String) {
 }
 
 #[tokio::test]
+async fn missing_bearer_key_only_disables_its_own_catalog() {
+    let healthy = Mock::new("healthy", "available");
+    let upstream = healthy.serve().await;
+    let missing = Mock::new("keyed", "private");
+    let keyed = missing.serve().await;
+    let gateway = common::serve_router(json!({
+        "providers": {
+            "healthy": {"base_url": upstream.url, "auth": "passthrough",
+                        "catalog": {"path": "/models", "format": "codex"}},
+            "keyed": {"base_url": keyed.url, "auth": "bearer",
+                      "env_key": "MODEL_ROUTER_TEST_UNCONFIGURED_SECRET",
+                      "catalog": {"path": "/models", "format": "openai"}}
+        },
+        "clients": {"codex": {"provider": "healthy"}},
+        "routes": [{"path": "/models", "action": "catalog"}]
+    }))
+    .await;
+
+    let client = common::http_client();
+    let url = format!("{}/models", gateway.url);
+    let catalog: Value = client
+        .get(&url)
+        .header("originator", "codex_cli_rs")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(catalog["models"][0]["slug"], "available");
+    let no_other_source = client.get(url).send().await.unwrap();
+    assert_eq!(no_other_source.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(missing.seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
 async fn catalog_connection_failures_leave_healthy_and_empty_sources_available() {
     let (_socket, offline_url) = offline_endpoint();
     let healthy = Mock::new("healthy", "healthy-model");

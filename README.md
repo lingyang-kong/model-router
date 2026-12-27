@@ -8,7 +8,9 @@ See [Codex setup and limitations](docs/codex.md) or [Claude Code setup](docs/cla
 
 Use Rust with edition 2024 support. The router [fetches and caches Codex compaction templates](docs/codex.md#compaction) at runtime.
 
-Adapt [router-config.toml](examples/router-config.toml) for your providers. The example combines ChatGPT, OpenAI API keys, SGLang and Flare.
+Adapt [router-config.toml](examples/router-config.toml) for your providers. The example combines ChatGPT, OpenAI API keys, SCNet, SGLang and Flare.
+
+For SCNet, export `SCNET_API_KEY` before starting the router. Send [Responses requests](https://www.scnet.cn/help/docs/mainsite/maas/api/chat.html) to `http://localhost:4134/responses` with `model` set to `SCNet-Max` or `GLM-5.3-Flash`. Both IDs route immediately. A successful catalog refresh adds the other IDs from [SCNet's model catalog](https://www.scnet.cn/help/docs/mainsite/maas/api/modulequery.html).
 
 ```sh
 MODEL_ROUTER_CONFIG=examples/router-config.toml cargo run --release --locked
@@ -127,7 +129,7 @@ reasoning_levels = [
 
 Each catalog request fetches eligible sources. Only the selected provider receives incoming headers, credentials and query parameters. Other `passthrough` endpoints are skipped. Each remote source has three seconds to return its entire response.
 
-- Transport failures and non-200 responses omit that source. If all fail, the selected provider's error takes priority, then the first error in provider-name order.
+- Missing provider credentials, transport failures and non-200 responses omit that source. If all fail, the selected provider's error takes priority, then the first error in provider-name order.
 - Invalid data or conflicting ownership rejects the refresh without updating routes.
 - `passthrough` catalogs reflect each caller's access, so they cannot claim shared routes.
 - Providers using `none` or `bearer` claim local IDs through explicit model tables, file catalogs and successful remote refreshes. Local routes retain precedence until restart so a missing listing cannot redirect a local conversation to a hosted provider.
@@ -160,6 +162,8 @@ Set `websocket`, `compressed_requests`, `compaction_trigger`, `agent_message` an
 ## Deployment
 
 Run `cargo build --release --locked`. Adjust the paths, service user and credentials in [model-router.service](model-router.service), then install it under `/etc/systemd/system/`.
+
+The systemd unit reads an optional `/srv/shared/model-router/.env` file. Set its mode to `0600` before adding `SCNET_API_KEY=...`.
 
 ```sh
 sudo systemctl daemon-reload

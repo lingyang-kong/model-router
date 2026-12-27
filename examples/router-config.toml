@@ -77,6 +77,42 @@ reasoning_levels = [
   { level = "high", description = "Greater reasoning depth for complex problems" },
 ]
 
+[providers.scnet]
+base_url = "https://api.scnet.cn/api/llm/v1"
+auth = "bearer"
+env_key = "SCNET_API_KEY"
+catalog = { path = "/models", format = "openai" }
+
+[providers.scnet.capabilities]
+compressed_requests = false
+responses_lite = false
+compaction_trigger = false
+access_programs = false
+history_notes = false
+agent_message = false
+web_search = false
+tool_search = false
+image_generation = false
+service_tiers = false
+
+[providers.scnet.models."GLM-5.3-Flash"]
+extends = { provider = "chatgpt", model = "gpt-6.1-terra" }
+description = "Capable, affordable model for agentic coding and visual understanding"
+capabilities = { reasoning_effort_updates = false }
+reasoning_levels = []
+
+[providers.scnet.models."SCNet-Max"]
+extends = { provider = "chatgpt", model = "gpt-6.2-sol" }
+name = "DeepSeek-V4.1-Flash"
+description = "Powerful, affordable model for complex coding and extended reasoning"
+capabilities = { reasoning_effort_updates = false }
+reasoning_level = "high"
+reasoning_levels = [
+  { level = "low", description = "Fast responses with lighter reasoning" },
+  { level = "medium", description = "Balances speed and reasoning depth for everyday tasks" },
+  { level = "high", description = "Greater reasoning depth for complex problems" },
+]
+
 [clients.codex]
 provider = { subscription = "chatgpt", api_key = "openai" }
 format = "codex"
