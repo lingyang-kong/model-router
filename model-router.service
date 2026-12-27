@@ -5,7 +5,7 @@ StartLimitIntervalSec=0
 [Service]
 Type=exec
 WorkingDirectory=/srv/shared/model-router
-Environment=MODEL_ROUTER_CONFIG=examples/router-config.toml
+Environment=MODEL_ROUTER_CONFIG=examples/config.toml
 EnvironmentFile=-/srv/shared/model-router/.env
 ExecStart=/srv/shared/model-router/target/release/model-router
 Restart=always

@@ -44,9 +44,8 @@ async fn configured_capabilities_override_provider_defaults_without_probes() {
         "providers":{
             "donor":{"base_url":source.url,"auth":"none","catalog":{"file":"donor.json","format":"codex"}},
             "custom":{"base_url":source.url,"auth":"none","catalog":{"path":"/catalog","format":"openai"},
-                "capabilities":{"tool_search":true,"responses_lite":true,"verbosity_default":"low"},
-                "defaults":{"extends":{"provider":"donor","model":"donor"},
-                    "capabilities":{"tool_search":false,"responses_lite":false,"history_notes":false}},
+                "capabilities":{"tool_search":false,"responses_lite":false,"history_notes":false,"verbosity_default":"low"},
+                "defaults":{"extends":"donor/donor"},
                 "models":{"worker":{"capabilities":{"tool_search":true,"responses_lite":true}}}}
         },
         "routes":[{"method":"GET","path":"/models","action":"catalog"},{"action":"model"}]

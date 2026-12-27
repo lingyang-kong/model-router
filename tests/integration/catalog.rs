@@ -655,16 +655,16 @@ fn authentication_settings_require_credentials_only_for_bearer() {
     for (settings, valid) in [
         (json!({"auth":"none"}), true),
         (json!({"auth":"passthrough"}), true),
-        (json!({"auth":"bearer","env_key":"UPSTREAM_KEY"}), true),
+        (json!({"auth":{"bearer_env":"UPSTREAM_KEY"}}), true),
         (json!({"auth":"bearer"}), false),
-        (json!({"auth":"bearer","env_key":""}), false),
-        (json!({"auth":"bearer","env_key":null}), false),
+        (json!({"auth":{"bearer_env":""}}), false),
+        (json!({"auth":{"bearer_env":null}}), false),
         (json!({"auth":"none","env_key":"UNUSED_KEY"}), false),
         (json!({"auth":"passthrough","env_key":"UNUSED_KEY"}), false),
         (json!({"auth":"none","unexpected":true}), false),
         (json!({"auth":"passthrough","unexpected":true}), false),
         (
-            json!({"auth":"bearer","env_key":"UPSTREAM_KEY","unexpected":true}),
+            json!({"auth":{"bearer_env":"UPSTREAM_KEY"},"unexpected":true}),
             false,
         ),
     ] {
@@ -892,7 +892,7 @@ async fn client_adapters_and_catalog_formats_are_isolated_on_the_same_endpoint()
         if format != "codex" {
             provider["defaults"] = json!({"tool_mode":"direct"});
             provider["models"] = json!({(format.to_owned() + "/manual"):{
-                "extends":{"provider":"live","model":"gpt-6-luna"}
+                "extends":"live/gpt-6-luna"
             }});
         }
         if format == "anthropic" {
@@ -1055,7 +1055,7 @@ async fn local_id_shadows_remote_catalog_but_can_inherit_its_metadata() {
     let gateway = common::serve_router_in(json!({"providers":{
         "live":{"base_url":fixture.live_server.url,"auth":"passthrough","catalog":{"path":"/models","format":"codex"}},
         "manual":{"base_url":fixture.manual_server.url,"auth":"none","catalog":{"file":"models.json","format":"codex"},
-            "models":{"publisher/model":{"extends":{"provider":"live","model":"publisher/model"}}}}
+            "models":{"publisher/model":{"extends":"live/publisher/model"}}}
     },"clients":{"openai":{"provider":"live","format":"codex"}},"routes":[
         {"method":"GET","path":"/models","action":"catalog"}, {"action":"model"}
     ]}), fixture.root.path()).await;

@@ -139,16 +139,16 @@ fn resolve_metadata(provider: &Provider, model: &Value, format: CatalogFormat) -
 fn load_manual_models(config: &Config) -> anyhow::Result<IndexMap<String, FileModel>> {
     let mut registry = IndexMap::<String, FileModel>::new();
     for provider in config.providers.values() {
-        let Some(settings) = &provider.catalog else {
+        let Some(CatalogSource::File { format, file }) = &provider.catalog else {
             continue;
         };
-        let Some(file) = &settings.file else { continue };
+
         let bytes = std::fs::read(file).map_err(Error::bad_gateway)?;
         let mut document: Value = serde_json::from_slice(&bytes).map_err(Error::bad_gateway)?;
         validate_complete_catalog(&document)?;
-        for model in settings.format.models(&mut document)? {
-            let metadata = resolve_metadata(provider, model, settings.format)?;
-            let id = settings.format.model_id(&metadata)?.to_owned();
+        for model in format.models(&mut document)? {
+            let metadata = resolve_metadata(provider, model, *format)?;
+            let id = format.model_id(&metadata)?.to_owned();
             validate_owner(
                 &id,
                 registry.get(&id).map(|entry| &entry.provider),
@@ -186,8 +186,8 @@ impl RouterState {
         origin: Option<&Arc<Provider>>,
         incoming: Option<&Parts>,
     ) -> Result<CatalogReply> {
-        let format = source.format;
-        if source.file.is_some() {
+        let format = source.format();
+        let Some(path) = source.path() else {
             let mut document = format.empty_catalog();
             format.models(&mut document)?.extend(
                 self.catalog
@@ -202,9 +202,7 @@ impl RouterState {
                 document,
                 headers: HeaderMap::new(),
             });
-        }
-
-        let path = source.path.as_deref().expect("remote catalog path");
+        };
         let uri = match incoming.and_then(|parts| parts.uri.query()) {
             Some(query) => format!("{path}?{query}"),
             None => path.to_owned(),
@@ -333,7 +331,6 @@ impl RouterState {
                 Some(reference) => {
                     let key = (reference.provider.as_str(), reference.model.as_str());
                     let Some(&donor) = donors.get(&key) else {
-                        self.config.provider(&reference.provider)?;
                         return Err(Error::bad_gateway(format!(
                             "Catalog reference not found: provider {:?}, model {:?}",
                             reference.provider, reference.model
@@ -389,7 +386,7 @@ impl RouterState {
                 continue;
             };
             let selected = origin.is_some_and(|origin| Arc::ptr_eq(provider, origin));
-            if source.path.is_some() && provider.uses_incoming_credentials() && !selected {
+            if source.path().is_some() && provider.uses_incoming_credentials() && !selected {
                 unavailable.insert(name.as_str());
                 continue;
             }
@@ -408,14 +405,14 @@ impl RouterState {
                     mut document,
                     headers,
                 } => {
-                    let format = source.format;
+                    let format = source.format();
                     snapshots.push(CatalogSnapshot {
                         name,
                         provider,
                         format,
                         models: std::mem::take(format.models(&mut document)?),
                     });
-                    if envelope.is_none() && format == output && source.path.is_some() {
+                    if envelope.is_none() && format == output && source.path().is_some() {
                         envelope = Some((document, headers));
                     }
                 }

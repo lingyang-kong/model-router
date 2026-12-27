@@ -159,15 +159,15 @@ async fn openai_sources_project_to_codex_only_with_explicit_native_inheritance()
         "custom":{
             "base_url":server.url,"auth":"none",
             "catalog":{"path":"/custom/models","format":"openai"},
-            "defaults":{"extends":{"provider":"anchor","model":"gpt-6-luna"},
+            "defaults":{"extends":"anchor/gpt-6-luna",
             },
             "models":{"vendor/one":{
-                "extends":{"provider":"anchor","model":"gpt-6.1-sol"},
+                "extends":"anchor/gpt-6.1-sol",
                 "name":"Configured name","description":"Shared description",
                     "reasoning_level":"unlisted-effort",
                     "reasoning_levels":[{"level":"low","description":"Quick","extra":"retained"}],
-            },"vendor/two":{"extends":{"provider":"anchor","model":"gpt-6.1-sol"}},
-            "unchecked-limit":{"extends":{"provider":"anchor","model":"gpt-6.1-sol"}}}
+            },"vendor/two":{"extends":"anchor/gpt-6.1-sol"},
+            "unchecked-limit":{"extends":"anchor/gpt-6.1-sol"}}
         }
     },"routes":[
         {"method":"GET","path":"/models","action":"catalog"},
@@ -402,7 +402,7 @@ async fn explicitly_qualified_inheritance_rejects_a_donor_owned_by_another_provi
         "anchor":{"base_url":server.url,"auth":"none","catalog":{"path":"/models","format":"openai"}},
         "custom":{"base_url":server.url,"auth":"none",
             "catalog":{"path":"/custom/models","format":"openai"},
-            "models":{"alias/model":{"extends":{"provider":"anchor","model":"custom-model"}}}}
+            "models":{"alias/model":{"extends":"anchor/custom-model"}}}
     },"routes":[
         {"method":"GET","path":"/models","action":"catalog"},
         {"action":"model"}
@@ -477,9 +477,9 @@ async fn missing_donor_skips_hidden_and_rolls_back_visible() {
     let gateway = common::serve_router(json!({"clients":{"openai":{"provider":"anchor","format":"codex"}},"providers":{
         "anchor":{"base_url":server.url,"auth":"none","catalog":{"path":"/models","format":"codex"}},
         "remote":{"base_url":server.url,"auth":"none","catalog":{"path":"/openai/models","format":"openai"},
-            "models":{"vendor/model":{"extends":{"provider":"anchor","model":"gpt-6-luna"}},
-                "broken/model":{"extends":{"provider":"anchor","model":"missing-template"}},
-                "hidden/model":{"extends":{"provider":"anchor","model":"missing-template"}}}}
+            "models":{"vendor/model":{"extends":"anchor/gpt-6-luna"},
+                "broken/model":{"extends":"anchor/missing-template"},
+                "hidden/model":{"extends":"anchor/missing-template"}}}
     },"model_overrides":{"hidden/model":""},"routes":[
         {"method":"GET","path":"/models","action":"catalog"},
         {"action":"model"}
@@ -596,7 +596,7 @@ async fn file_donor_changes_are_visible_after_restart() {
     let document = json!({"clients":{"openai":{"provider":"origin","format":"codex"}},"providers":{
         "origin":{"base_url":server.url,"auth":"none","catalog":{"path":"/codex/models","format":"codex"}},
         "remote":{"base_url":server.url,"auth":"none","catalog":{"path":"/openai/models","format":"openai"},
-            "models":{"derived/model":{"extends":{"provider":"file","model":"file-donor"}}}},
+            "models":{"derived/model":{"extends":"file/file-donor"}}},
         "file":{"base_url":"http://127.0.0.1:1","auth":"none","catalog":{"file":"donor.json","format":"codex"}}
     },"routes":[
         {"method":"GET","path":"/models","action":"catalog"},

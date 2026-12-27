@@ -83,7 +83,7 @@ async fn catalog_projection_and_credentials_follow_the_client_on_each_refresh() 
     let local = |path, model: &str, name: &str| {
         let mut source = provider(&upstream, path);
         source["models"] = json!({(model): {
-            "name": name, "extends": {"provider": "remote", "model": "base"}
+            "name": name, "extends":"remote/base"
         }});
         source
     };

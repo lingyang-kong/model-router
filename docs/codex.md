@@ -2,7 +2,7 @@
 
 ## Setup
 
-1. Adapt the [example providers and models](../examples/router-config.toml) to your Responses-compatible endpoints and [start the router](../README.md#run).
+1. Adapt the [example providers and models](../examples/config.toml) to your Responses-compatible endpoints and [start the router](../README.md#run).
 2. Keep Codex's built-in OpenAI provider and existing login. Set the following at the top level of `~/.codex/config.toml`.
 
    ```toml

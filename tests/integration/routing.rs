@@ -586,8 +586,8 @@ async fn bearer_keys_are_provider_scoped_and_missing_keys_return_503() {
     let client = common::http_client();
     let gateway = common::serve_router(json!({
         "providers": {
-            "keyed": {"base_url": upstream.url, "auth": "bearer", "env_key": "USER"},
-            "missing": {"base_url": upstream.url, "auth": "bearer", "env_key": "MODEL_ROUTER_TEST_UNCONFIGURED_SECRET"}
+            "keyed": {"base_url": upstream.url, "auth":{"bearer_env":"USER"}},
+            "missing": {"base_url": upstream.url, "auth":{"bearer_env":"MODEL_ROUTER_TEST_UNCONFIGURED_SECRET"}}
         },
         "routes": [
             {"path": "/keyed", "action": "forward", "provider": "keyed"},

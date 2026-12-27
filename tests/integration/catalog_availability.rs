@@ -146,8 +146,7 @@ async fn missing_bearer_key_only_disables_its_own_catalog() {
         "providers": {
             "healthy": {"base_url": upstream.url, "auth": "passthrough",
                         "catalog": {"path": "/models", "format": "codex"}},
-            "keyed": {"base_url": keyed.url, "auth": "bearer",
-                      "env_key": "MODEL_ROUTER_TEST_UNCONFIGURED_SECRET",
+            "keyed": {"base_url": keyed.url, "auth":{"bearer_env":"MODEL_ROUTER_TEST_UNCONFIGURED_SECRET"},
                       "catalog": {"path": "/models", "format": "openai"}}
         },
         "clients": {"codex": {"provider": "healthy"}},
@@ -284,7 +283,7 @@ async fn unavailable_donor_omits_dependent_rows_until_recovery() {
             "local":{
                 "base_url":fixture.manual_server.url,"auth":"none",
                 "catalog":{"file":"dependent.json","format":"codex"},
-                "models":{"dependent":{"extends":{"provider":"donor","model":"donor"}}}
+                "models":{"dependent":{"extends":"donor/donor"}}
             }
         },"clients":{"openai":{"provider":"donor","format":"codex"}},"routes":[
             {"path":"/models","action":"catalog"},

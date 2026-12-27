@@ -53,7 +53,7 @@ Select the [custom model](https://code.claude.com/docs/en/model-config) with `/m
 | --- | --- |
 | Subscription | Keep your login and leave `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` unset. Check `/status`. |
 | Client API key | Set `ANTHROPIC_API_KEY` for passthrough. |
-| Router API key | Set `auth = "none"` and `env_http_headers = { "x-api-key" = "UPSTREAM_API_KEY" }` on the provider. The client may need a placeholder credential. |
+| Router API key | Set `auth = "none"` and `env_http_headers.x-api-key = "UPSTREAM_API_KEY"` on the provider. The client may need a placeholder credential. |
 
 ## Optional settings
 

@@ -17,25 +17,65 @@ use crate::error::{Error, Result};
 use crate::header;
 
 #[derive(Deserialize)]
-#[serde(tag = "auth", rename_all = "lowercase", deny_unknown_fields)]
+#[serde(rename_all = "snake_case")]
 enum AuthMode {
-    Passthrough {},
-    None {},
-    Bearer { env_key: String },
+    Passthrough,
+    None,
+    BearerEnv(String),
 }
 
 #[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-pub(crate) struct CatalogSource {
-    pub file: Option<PathBuf>,
-    pub path: Option<String>,
-    pub format: CatalogFormat,
+#[serde(untagged, deny_unknown_fields)]
+pub(crate) enum CatalogSource {
+    Default(CatalogFormat),
+    Remote {
+        format: CatalogFormat,
+        path: String,
+    },
+    File {
+        format: CatalogFormat,
+        file: PathBuf,
+    },
+}
+
+impl CatalogSource {
+    pub fn format(&self) -> CatalogFormat {
+        match self {
+            Self::Default(format) | Self::Remote { format, .. } | Self::File { format, .. } => {
+                *format
+            }
+        }
+    }
+
+    pub fn path(&self) -> Option<&str> {
+        match self {
+            Self::Default(_) => Some("/models"),
+            Self::Remote { path, .. } => Some(path),
+            Self::File { .. } => None,
+        }
+    }
 }
 
 #[derive(Deserialize)]
+#[serde(try_from = "String")]
 pub(crate) struct ModelReference {
     pub provider: String,
     pub model: String,
+}
+
+impl TryFrom<String> for ModelReference {
+    type Error = &'static str;
+
+    fn try_from(reference: String) -> std::result::Result<Self, Self::Error> {
+        let (provider, model) = reference
+            .split_once('/')
+            .filter(|(provider, model)| !provider.is_empty() && !model.is_empty())
+            .ok_or("extends requires provider/model")?;
+        Ok(Self {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+        })
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -67,11 +107,11 @@ impl CodexToolMode {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct Provider {
     pub base_url: Url,
     #[serde(skip)]
     pub is_loopback: bool,
-    #[serde(flatten)]
     auth: AuthMode,
     #[serde(default)]
     pub drop_input_item_types: Vec<String>,
@@ -104,21 +144,24 @@ fn deserialize_static_headers<'de, D: Deserializer<'de>>(
 
 impl Provider {
     pub(crate) fn resolve(&mut self, name: &str, root: &Path) -> anyhow::Result<()> {
-        if name.is_empty() || !matches!(self.base_url.scheme(), "http" | "https") {
-            bail!("Providers must have names and HTTP or HTTPS URLs");
+        if name.is_empty() || name.contains('/') {
+            bail!("Provider names must be nonempty and cannot contain /");
+        }
+        if !matches!(self.base_url.scheme(), "http" | "https") {
+            bail!("Providers require HTTP or HTTPS URLs");
         }
         if self.base_url.query().is_some() {
             bail!("Provider base URLs must not contain queries; clients supply query parameters");
         }
         self.is_loopback = is_loopback_url(&self.base_url);
-        if let AuthMode::Bearer { env_key } = &self.auth
+        if let AuthMode::BearerEnv(env_key) = &self.auth
             && env_key.is_empty()
         {
-            bail!("Bearer auth requires env_key naming the API key environment variable");
+            bail!("bearer_env requires an environment variable name");
         }
         if let Some(catalog) = &mut self.catalog {
-            match (&mut catalog.file, &catalog.path) {
-                (Some(path), None) => {
+            match catalog {
+                CatalogSource::File { file: path, .. } => {
                     *path = if let Ok(relative) = path.strip_prefix("~") {
                         PathBuf::from(env::var_os("HOME").context("HOME is not set")?)
                             .join(relative)
@@ -126,7 +169,7 @@ impl Provider {
                         root.join(&*path)
                     };
                 }
-                (None, Some(path)) => {
+                CatalogSource::Remote { path, .. } => {
                     let uri: Uri = path.parse().context("Invalid catalog endpoint path")?;
                     if !path.starts_with('/')
                         || uri.scheme().is_some()
@@ -137,16 +180,18 @@ impl Provider {
                     }
                     self.upstream_url(&uri)?;
                 }
-                _ => bail!("Catalog sources require exactly one of file or path"),
+                CatalogSource::Default(_) => {}
             }
         }
-        if let Some(defaults) = self.defaults.capabilities.take() {
-            self.capabilities = self
-                .capabilities
-                .with_overrides(defaults)
-                .with_context(|| format!("Invalid default capabilities in provider {name:?}"))?;
+        if self.defaults.capabilities.is_some() {
+            bail!(
+                "Move providers.{name}.defaults.capabilities to provider scope at providers.{name}.capabilities"
+            );
         }
         for (id, model) in &mut self.models {
+            if id.is_empty() {
+                bail!("Empty model ID in provider {name:?}");
+            }
             if let Some(overrides) = model.capabilities.take() {
                 model.capabilities = Some(
                     self.capabilities
@@ -168,14 +213,14 @@ impl Provider {
     }
 
     pub(crate) fn uses_incoming_credentials(&self) -> bool {
-        matches!(self.auth, AuthMode::Passthrough {})
+        matches!(self.auth, AuthMode::Passthrough)
     }
 
     pub(crate) fn validate_credential_scope(
         self: &Arc<Self>,
         origin: Option<&Arc<Self>>,
     ) -> Result<()> {
-        if matches!(self.auth, AuthMode::Passthrough {})
+        if matches!(self.auth, AuthMode::Passthrough)
             && origin.is_some_and(|origin| !Arc::ptr_eq(origin, self))
         {
             return Err(Error::bad_request(
@@ -209,7 +254,7 @@ impl Provider {
             headers.insert(header::TE, HeaderValue::from_static(TRAILERS));
             headers.insert(header::CONNECTION, HeaderValue::from_static("TE"));
         }
-        if !matches!(self.auth, AuthMode::Passthrough {}) {
+        if !matches!(self.auth, AuthMode::Passthrough) {
             let removed: Vec<_> = headers
                 .keys()
                 .filter(|name| {
@@ -223,7 +268,7 @@ impl Provider {
                 headers.remove(name);
             }
         }
-        if let AuthMode::Bearer { env_key } = &self.auth {
+        if let AuthMode::BearerEnv(env_key) = &self.auth {
             let key = required_env_var(env_key)?;
             headers.insert(
                 header::AUTHORIZATION,

@@ -159,6 +159,20 @@ impl Config {
         for (name, provider) in &mut providers {
             provider.resolve(name, root)?;
         }
+        for (name, provider) in &providers {
+            for settings in std::iter::once(&provider.defaults).chain(provider.models.values()) {
+                if let Some(reference) = &settings.extends
+                    && providers
+                        .get(&reference.provider)
+                        .is_none_or(|donor| donor.catalog.is_none())
+                {
+                    bail!(
+                        "Provider {name:?} extends a model from {:?}, which must be a configured provider with a catalog",
+                        reference.provider
+                    );
+                }
+            }
+        }
         if routes.is_empty() {
             bail!("Configure at least one routing rule");
         }
@@ -248,6 +262,38 @@ mod tests {
                 .err()
                 .expect("invalid configuration");
             assert!(format!("{error:#}").contains(diagnostic), "{error:#}");
+        }
+    }
+
+    #[test]
+    fn catalog_shorthand_and_qualified_model_ids() {
+        let config = config_with_provider_settings(
+            r#"
+            catalog = "openai"
+            models.local.extends = "api/tencent/Hy4.1-flash-INT4"
+        "#,
+        )
+        .unwrap();
+        let provider = &config.providers["api"];
+        let source = provider.catalog.as_ref().unwrap();
+        assert_eq!(source.path(), Some("/models"));
+        assert_eq!(source.format(), CatalogFormat::Openai);
+        let donor = provider.models["local"].extends.as_ref().unwrap();
+        assert_eq!(donor.provider, "api");
+        assert_eq!(donor.model, "tencent/Hy4.1-flash-INT4");
+    }
+
+    #[test]
+    fn rejects_invalid_inheritance_and_removed_capability_scope() {
+        for setting in [
+            "defaults.extends='missing/model'",
+            "models.local.extends='api/model'",
+            "catalog='openai'\nmodels.local.extends='api/'",
+            "catalog='openai'\nmodels.local.extends='api'",
+            "defaults.capabilities.tool_search=false",
+            "models.''.name='empty'",
+        ] {
+            assert!(config_with_provider_settings(setting).is_err(), "{setting}");
         }
     }
 

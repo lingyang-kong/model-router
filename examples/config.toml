@@ -1,18 +1,30 @@
+[[routes]]
+method = "GET"
+path = "/models"
+action = "catalog"
+
+[[routes]]
+path_prefix = "/responses"
+action = "model"
+
+[[routes]]
+action = "forward"
+
 [providers.chatgpt]
 base_url = "https://chatgpt.com/backend-api/codex"
 auth = "passthrough"
-catalog = { path = "/models", format = "codex" }
-capabilities = { websocket = true }
+catalog = "codex"
+capabilities.websocket = true
 
 [providers.openai]
 base_url = "https://api.openai.com/v1"
 auth = "passthrough"
-capabilities = { websocket = true }
+capabilities.websocket = true
 
 [providers.sglang]
 base_url = "http://localhost:30000/v1"
 auth = "none"
-catalog = { path = "/models", format = "openai" }
+catalog = "openai"
 
 [providers.sglang.capabilities]
 compressed_requests = false
@@ -24,7 +36,7 @@ agent_message = false
 web_search = false
 
 [providers.sglang.models."RadixArk/Qwen3.8-Flash-Next-NVFP4"]
-extends = { provider = "chatgpt", model = "gpt-6-luna" }
+extends = "chatgpt/gpt-6-luna"
 name = "Qwen3.8-Flash"
 description = "Unlimited model for easier coding, visual, and reasoning tasks"
 capabilities = { reasoning_effort_updates = false, tool_search = false }
@@ -36,7 +48,7 @@ reasoning_levels = [
 ]
 
 [providers.sglang.models."XiaomiMiMo/MiMo-V2.6-Flash-MOPD"]
-extends = { provider = "chatgpt", model = "gpt-6-luna" }
+extends = "chatgpt/gpt-6-luna"
 name = "MiMo-V2.6-Flash"
 description = "Unlimited model for tool use and simpler agentic, everyday tasks"
 capabilities = { reasoning_effort_updates = false, tool_search = false }
@@ -44,7 +56,7 @@ reasoning_levels = []
 tool_mode = "direct"
 
 [providers.sglang.models."tencent/Hy4.1-flash-INT4"]
-extends = { provider = "chatgpt", model = "gpt-6-luna" }
+extends = "chatgpt/gpt-6-luna"
 name = "Hy4.1-flash"
 description = "Unlimited model for visual understanding and long-context tasks"
 capabilities = { reasoning_effort_updates = false, tool_search = false }
@@ -53,7 +65,7 @@ reasoning_levels = []
 [providers.flare]
 base_url = "http://localhost:8000/v1"
 auth = "none"
-catalog = { path = "/models", format = "openai" }
+catalog = "openai"
 
 [providers.flare.capabilities]
 websocket = true
@@ -67,7 +79,7 @@ image_generation = false
 standalone_tool_output = false
 
 [providers.flare.models."ERNIE-5.5-Flash-Preview"]
-extends = { provider = "chatgpt", model = "gpt-6.1-terra" }
+extends = "chatgpt/gpt-6.1-terra"
 name = "ERNIE-5.5-Flash"
 description = "Balanced, unlimited text-only model for agentic coding and professional work"
 capabilities = { images = false, reasoning_effort_updates = false }
@@ -79,9 +91,8 @@ reasoning_levels = [
 
 [providers.scnet]
 base_url = "https://api.scnet.cn/api/llm/v1"
-auth = "bearer"
-env_key = "SCNET_API_KEY"
-catalog = { path = "/models", format = "openai" }
+auth.bearer_env = "SCNET_API_KEY"
+catalog = "openai"
 
 [providers.scnet.capabilities]
 compressed_requests = false
@@ -96,16 +107,16 @@ image_generation = false
 service_tiers = false
 
 [providers.scnet.models."GLM-5.3-Flash"]
-extends = { provider = "chatgpt", model = "gpt-6.1-terra" }
+extends = "chatgpt/gpt-6.1-terra"
 description = "Capable, affordable model for agentic coding and visual understanding"
-capabilities = { reasoning_effort_updates = false }
+capabilities.reasoning_effort_updates = false
 reasoning_levels = []
 
 [providers.scnet.models."SCNet-Max"]
-extends = { provider = "chatgpt", model = "gpt-6.2-sol" }
+extends = "chatgpt/gpt-6.2-sol"
 name = "DeepSeek-V4.1-Flash"
 description = "Powerful, affordable model for complex coding and extended reasoning"
-capabilities = { reasoning_effort_updates = false }
+capabilities.reasoning_effort_updates = false
 reasoning_level = "high"
 reasoning_levels = [
   { level = "low", description = "Fast responses with lighter reasoning" },
@@ -115,7 +126,6 @@ reasoning_levels = [
 
 [clients.codex]
 provider = { subscription = "chatgpt", api_key = "openai" }
-format = "codex"
 
 [model_overrides]
 "gpt-reserve" = ""
@@ -126,15 +136,3 @@ format = "codex"
 "gpt-6.1-sol" = "gpt-6.2-sol"
 "gpt-6-astra" = "gpt-6.3-astra"
 "gpt-6.2-astra" = "gpt-6.3-astra"
-
-[[routes]]
-method = "GET"
-path = "/models"
-action = "catalog"
-
-[[routes]]
-path_prefix = "/responses"
-action = "model"
-
-[[routes]]
-action = "forward"
