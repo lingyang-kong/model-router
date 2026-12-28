@@ -1,2 +1,3 @@
 [alias]
+schema = "test --locked --lib regenerate_schema -- --ignored"
 style = "fmt -- --config imports_granularity=Module,hex_literal_case=Lower,format_macro_matchers=true"

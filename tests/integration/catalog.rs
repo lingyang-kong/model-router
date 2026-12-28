@@ -626,18 +626,25 @@ fn validates_providers_and_allows_independent_catalog_sources() {
     let root = tempfile::tempdir().unwrap();
     let provider = json!({"base_url":"http://localhost","auth":"none","catalog":{"path":"/models","format":"codex"}});
     let cases = [
-        json!({"providers":{},"routes":[{"action":"forward","provider":"api"}]}),
+        json!({"providers":{},"routes":[{"action":"model"}]}),
+        json!({"providers":{"api":provider},"routes":[]}),
+        json!({"providers":{"a/b":provider},"routes":[{"action":"model"}]}),
         json!({"providers":{"api":{"base_url":"ftp://localhost","auth":"none"}},"routes":[{"action":"forward","provider":"api"}]}),
         json!({"providers":{"api":{"base_url":"http://localhost","auth":"invalid"}},"routes":[{"action":"forward","provider":"api"}]}),
         json!({"providers":{"api":{"base_url":"http://localhost?version=1","auth":"none"}},"routes":[{"action":"forward","provider":"api"}]}),
     ];
     for document in cases {
+        assert!(!common::CONFIG_SCHEMA.is_valid(&document), "{document}");
         assert!(
             common::parse_config(&document, root.path()).is_err(),
             "accepted invalid configuration: {document}"
         );
     }
     for document in [
+        json!({"providers":{"api":{"base_url":"H\tTtPS://example.com","auth":"none",
+            "catalog":{"format":"openai","path":"/models#fragment?text"},
+            "models":{"local":{"extends":"api/\nmodel","tool_mode":{"direct":{}}}}}},
+            "clients":{"openai":{"format":{"openai":[]}}},"routes":[{"action":"model"}]}),
         json!({"providers":{"first":provider,"second":provider},
             "clients":{"codex":{"provider":"first"},"openai":{"provider":"second"}},"routes":[
             {"path":"/models","action":"catalog"},
@@ -654,6 +661,8 @@ fn authentication_settings_require_credentials_only_for_bearer() {
     let root = tempfile::tempdir().unwrap();
     for (settings, valid) in [
         (json!({"auth":"none"}), true),
+        (json!({"auth":{"none":{}}}), true),
+        (json!({"auth":{"passthrough":[]}}), true),
         (json!({"auth":"passthrough"}), true),
         (json!({"auth":{"bearer_env":"UPSTREAM_KEY"}}), true),
         (json!({"auth":"bearer"}), false),
@@ -672,6 +681,7 @@ fn authentication_settings_require_credentials_only_for_bearer() {
         provider["base_url"] = json!("http://localhost");
         let config = json!({"providers":{"api":provider},
             "routes":[{"action":"forward","provider":"api"}]});
+        assert_eq!(common::CONFIG_SCHEMA.is_valid(&config), valid, "{settings}");
         let result = common::parse_config(&config, root.path());
         assert_eq!(
             result.is_ok(),
@@ -1025,9 +1035,15 @@ fn rejects_missing_or_unknown_catalog_and_route_fields() {
         json!({"action":"model","provider":"api"}),
         json!({"action":"model","format":"openai"}),
         json!({"action":"model","unexpected":true}),
+        json!({"action":"forward","path":"/","path_prefix":"/"}),
+        json!({"action":"forward","path":"relative"}),
+        json!({"action":"forward","path_prefix":"relative"}),
+        json!({"action":"forward","method":"two words"}),
+        json!({"action":"forward","headers":{"bad header":"x"}}),
     ] {
         let config = json!({"providers":{"api":{"base_url":"http://localhost","auth":"none"}},
             "routes":[route]});
+        assert!(!common::CONFIG_SCHEMA.is_valid(&config), "{config}");
         assert!(common::parse_config(&config, root.path()).is_err());
     }
     for settings in [
@@ -1042,6 +1058,7 @@ fn rejects_missing_or_unknown_catalog_and_route_fields() {
             .unwrap()
             .extend(settings.as_object().unwrap().clone());
         let config = json!({"providers":{"api":provider},"routes":[{"action":"model"}]});
+        assert!(!common::CONFIG_SCHEMA.is_valid(&config), "{config}");
         assert!(common::parse_config(&config, root.path()).is_err());
     }
 }

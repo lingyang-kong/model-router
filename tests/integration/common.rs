@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicU16, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use async_compression::tokio::bufread::GzipEncoder;
 use axum::body::{self, Body, Bytes};
@@ -57,8 +57,18 @@ pub(crate) fn raw_client() -> Client {
         .unwrap()
 }
 
+pub(crate) static CONFIG_SCHEMA: LazyLock<jsonschema::Validator> = LazyLock::new(|| {
+    let schema = serde_json::from_str(include_str!("../../config.schema.json")).unwrap();
+    jsonschema::validator_for(&schema).unwrap()
+});
+
 pub(crate) fn parse_config(document: &Value, root: &Path) -> anyhow::Result<Config> {
-    Config::from_toml(&toml::to_string(document)?, root)
+    let text = toml::to_string(document)?;
+    let config = Config::from_toml(&text, root)?;
+    CONFIG_SCHEMA
+        .validate(&toml::from_str::<Value>(&text).unwrap())
+        .unwrap();
+    Ok(config)
 }
 
 pub(crate) async fn serve_router_in(document: Value, root: &Path) -> Server {

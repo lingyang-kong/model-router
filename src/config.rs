@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context, bail};
 use axum::http::{HeaderMap, HeaderName, Method, Uri};
+use garde::Validate;
+use regex::Regex;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 
@@ -16,25 +18,43 @@ use crate::provider::Provider;
 
 const CONFIG_PATH_ENV: &str = "MODEL_ROUTER_CONFIG";
 const CONFIG_TOML_ENV: &str = "MODEL_ROUTER_CONFIG_TOML";
+const MIN_PROVIDERS: usize = 1;
+static ROUTE_PATH: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new("^/").expect("valid route path pattern"));
 
-#[derive(Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Deserialize, Validate)]
 #[serde(deny_unknown_fields)]
+#[garde(allow_unvalidated)]
 struct ConfigDocument {
+    /// First matching rule wins.
+    #[garde(length(min = 1), dive)]
+    routes: Vec<Route>,
+    #[serde(default)]
+    clients: BTreeMap<ClientKind, ClientProfile>,
+    #[garde(length(min = MIN_PROVIDERS), dive)]
+    #[cfg_attr(test, schemars(extend(
+        "minProperties" = MIN_PROVIDERS,
+        "propertyNames" = {"pattern": crate::provider::PROVIDER_NAME.as_str()}
+    )))]
     providers: BTreeMap<String, Provider>,
     #[serde(default)]
     model_overrides: ModelOverrides,
-    #[serde(default)]
-    clients: BTreeMap<ClientKind, ClientProfile>,
-    routes: Vec<Route>,
 }
 
-#[derive(Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Deserialize, Validate)]
+#[garde(allow_unvalidated)]
 pub(crate) struct Route {
     #[serde(default, deserialize_with = "deserialize_method")]
+    #[cfg_attr(test, schemars(with = "Option<String>"))]
     method: Option<Method>,
+    #[garde(pattern(ROUTE_PATH))]
     path: Option<String>,
+    #[garde(pattern(ROUTE_PATH))]
     path_prefix: Option<String>,
     #[serde(default, deserialize_with = "deserialize_headers")]
+    #[cfg_attr(test, schemars(with = "BTreeMap<String, String>"))]
     headers: Vec<(HeaderName, String)>,
     #[serde(default)]
     query: BTreeMap<String, String>,
@@ -42,6 +62,7 @@ pub(crate) struct Route {
     pub action: RouteAction,
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub(crate) enum RouteAction {
@@ -108,10 +129,10 @@ impl Route {
 /// Parsing validates the rules. [`Config::check_config`] and [`crate::router()`]
 /// also load the local catalogs needed by those rules.
 pub struct Config {
+    pub(crate) routes: Vec<Route>,
+    pub(crate) clients: BTreeMap<ClientKind, ClientProfile>,
     pub(crate) providers: BTreeMap<String, Arc<Provider>>,
     pub(crate) model_overrides: ModelOverrides,
-    pub(crate) clients: BTreeMap<ClientKind, ClientProfile>,
-    pub(crate) routes: Vec<Route>,
 }
 
 impl Config {
@@ -147,15 +168,15 @@ impl Config {
     /// Parses TOML using `root` as the base for relative catalog paths.
     /// Paths beginning with `~/` use the `HOME` environment variable.
     pub fn from_toml(text: &str, root: &Path) -> anyhow::Result<Self> {
+        let document: ConfigDocument =
+            toml::from_str(text).context("Invalid router configuration")?;
+        document.validate()?;
         let ConfigDocument {
+            routes,
+            clients,
             mut providers,
             model_overrides,
-            clients,
-            routes,
-        } = toml::from_str(text).context("Invalid router configuration")?;
-        if providers.is_empty() {
-            bail!("Configure at least one provider");
-        }
+        } = document;
         for (name, provider) in &mut providers {
             provider.resolve(name, root)?;
         }
@@ -172,9 +193,6 @@ impl Config {
                     );
                 }
             }
-        }
-        if routes.is_empty() {
-            bail!("Configure at least one routing rule");
         }
         for profile in clients.values() {
             if let Some(selection) = &profile.provider {
@@ -201,20 +219,15 @@ impl Config {
             if route.path.is_some() && route.path_prefix.is_some() {
                 bail!("A route must use either path or path_prefix");
             }
-            if let Some(path) = route.path.as_ref().or(route.path_prefix.as_ref())
-                && !path.starts_with('/')
-            {
-                bail!("Route paths must start with /");
-            }
         }
         Ok(Self {
+            routes,
             clients,
-            model_overrides,
             providers: providers
                 .into_iter()
                 .map(|(name, provider)| (name, Arc::new(provider)))
                 .collect(),
-            routes,
+            model_overrides,
         })
     }
 
@@ -237,8 +250,8 @@ mod tests {
     use super::*;
     use crate::catalog::CatalogFormat;
 
-    fn config_with_provider_settings(settings: &str) -> anyhow::Result<Config> {
-        let text = format!(
+    fn provider_config(settings: &str) -> String {
+        format!(
             r#"
             [providers.api]
             base_url = "http://localhost:30000"
@@ -247,8 +260,16 @@ mod tests {
             [[routes]]
             action = "model"
             "#
-        );
-        Config::from_toml(&text, Path::new("."))
+        )
+    }
+
+    fn config_with_provider_settings(settings: &str) -> anyhow::Result<Config> {
+        let text = provider_config(settings);
+        let config = Config::from_toml(&text, Path::new("."));
+        if config.is_ok() {
+            assert!(schema::accepts(&text), "{settings}");
+        }
+        config
     }
 
     #[test]
@@ -288,11 +309,18 @@ mod tests {
         for setting in [
             "defaults.extends='missing/model'",
             "models.local.extends='api/model'",
+        ] {
+            assert!(config_with_provider_settings(setting).is_err(), "{setting}");
+        }
+        for setting in [
+            "env_http_headers.'bad header' = 'KEY'",
+            "http_headers.'bad header' = 'value'",
             "catalog='openai'\nmodels.local.extends='api/'",
             "catalog='openai'\nmodels.local.extends='api'",
             "defaults.capabilities.tool_search=false",
             "models.''.name='empty'",
         ] {
+            assert!(!schema::accepts(&provider_config(setting)), "{setting}");
             assert!(config_with_provider_settings(setting).is_err(), "{setting}");
         }
     }
@@ -308,6 +336,7 @@ mod tests {
         ] {
             for scope in ["defaults", "models.model"] {
                 let settings = format!("{scope}.capabilities.{setting}");
+                assert!(!schema::accepts(&provider_config(&settings)), "{settings}");
                 let error = config_with_provider_settings(&settings)
                     .err()
                     .expect("invalid capability scope");
@@ -331,25 +360,29 @@ mod tests {
 
     #[test]
     fn model_overrides_reject_cycles_and_invalid_ids() {
-        let base = r#"
-            [providers.api]
-            base_url = "http://localhost:30000"
-            auth = "none"
-            [[routes]]
-            action = "model"
-        "#;
-        for mappings in [r#"a = "b""#, r#"a = """#, "a = 'b'\nb = 'c'", ""] {
-            let text = format!("{base}\n[model_overrides]\n{mappings}");
-            assert!(Config::from_toml(&text, Path::new(".")).is_ok());
-        }
-        for mappings in [
-            r#""" = "b""#,
-            r#"a = "a""#,
-            r#"a = " ""#,
-            "a = 'b'\nb = 'a'",
-            r#"a = "b;model=c""#,
-            r#"a = "b\nc""#,
+        let base = provider_config("");
+        for (mappings, valid) in [
+            ("a = 'b'", true),
+            ("a = ''", true),
+            ("a = 'b'\nb = 'c'", true),
+            ("", true),
+            (r#""\uFEFF" = "id""#, true),
+            (r#"alias = "\uFEFF""#, true),
+            ("'' = 'b'", false),
+            ("' ' = 'id'", false),
+            ("a = ' '", false),
+            ("a = 'b;model=c'", false),
+            (r#"a = "b\nc""#, false),
         ] {
+            let text = format!("{base}\n[model_overrides]\n{mappings}");
+            assert_eq!(schema::accepts(&text), valid, "{mappings}");
+            assert_eq!(
+                Config::from_toml(&text, Path::new(".")).is_ok(),
+                valid,
+                "{mappings}"
+            );
+        }
+        for mappings in ["a = 'a'", "a = 'b'\nb = 'a'"] {
             let text = format!("{base}\n[model_overrides]\n{mappings}");
             assert!(
                 Config::from_toml(&text, Path::new(".")).is_err(),
@@ -421,3 +454,6 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod schema;

@@ -2,9 +2,11 @@ use axum::http::{HeaderMap, HeaderName, HeaderValue, Uri};
 use std::collections::BTreeMap;
 use std::env;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use anyhow::{Context, bail};
+use garde::Validate;
+use regex::Regex;
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer};
 use serde_json::{Map, Value};
@@ -16,20 +18,35 @@ use crate::config::deserialize_headers;
 use crate::error::{Error, Result};
 use crate::header;
 
-#[derive(Deserialize)]
+pub(crate) const BASE_URL_SCHEMES: [&str; 2] = ["http", "https"];
+const PROVIDER_ID: &str = "[^/]+";
+pub(crate) static PROVIDER_NAME: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(&format!("^{PROVIDER_ID}$")).expect("valid provider name pattern"));
+static MODEL_REFERENCE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(&format!(r"^({PROVIDER_ID})/([\s\S]+)$")).expect("valid model reference pattern")
+});
+const MIN_MODEL_ID_LEN: usize = 1;
+
+/// Forward incoming credentials, strip them, or use a bearer token from a named environment variable.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Deserialize, Validate)]
 #[serde(rename_all = "snake_case")]
 enum AuthMode {
     Passthrough,
     None,
-    BearerEnv(String),
+    BearerEnv(#[garde(length(min = 1))] String),
 }
 
-#[derive(Deserialize)]
+/// A format name fetches /models. Set a format and path or file for a custom source.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Deserialize, Validate)]
+#[garde(allow_unvalidated)]
 #[serde(untagged, deny_unknown_fields)]
 pub(crate) enum CatalogSource {
     Default(CatalogFormat),
     Remote {
         format: CatalogFormat,
+        #[garde(pattern("^/[^?#]*(#|$)"))]
         path: String,
     },
     File {
@@ -56,6 +73,9 @@ impl CatalogSource {
     }
 }
 
+/// Catalog donor as provider/model. The model ID may contain slashes.
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[cfg_attr(test, schemars(extend("pattern" = MODEL_REFERENCE.as_str())))]
 #[derive(Deserialize)]
 #[serde(try_from = "String")]
 pub(crate) struct ModelReference {
@@ -67,10 +87,10 @@ impl TryFrom<String> for ModelReference {
     type Error = &'static str;
 
     fn try_from(reference: String) -> std::result::Result<Self, Self::Error> {
-        let (provider, model) = reference
-            .split_once('/')
-            .filter(|(provider, model)| !provider.is_empty() && !model.is_empty())
-            .ok_or("extends requires provider/model")?;
+        let (_, [provider, model]) = MODEL_REFERENCE
+            .captures(&reference)
+            .ok_or("extends requires provider/model")?
+            .extract();
         Ok(Self {
             provider: provider.to_owned(),
             model: model.to_owned(),
@@ -78,6 +98,7 @@ impl TryFrom<String> for ModelReference {
     }
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Default, Deserialize)]
 pub(crate) struct ModelSettings {
     pub extends: Option<ModelReference>,
@@ -88,6 +109,7 @@ pub(crate) struct ModelSettings {
     pub metadata: Map<String, Value>,
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CodexToolMode {
@@ -106,26 +128,39 @@ impl CodexToolMode {
     }
 }
 
-#[derive(Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[derive(Deserialize, Validate)]
+#[garde(allow_unvalidated)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Provider {
+    /// HTTP or HTTPS base URL without a query. Incoming paths are appended.
+    #[cfg_attr(test, schemars(with = "String"))]
     pub base_url: Url,
-    #[serde(skip)]
-    pub is_loopback: bool,
     auth: AuthMode,
+    /// Static headers added after credential handling.
+    #[serde(default, deserialize_with = "deserialize_static_headers")]
+    #[cfg_attr(test, schemars(with = "BTreeMap<String, String>"))]
+    http_headers: Vec<(HeaderName, HeaderValue)>,
+    /// Map header names to environment variable names. Applied after static headers.
+    #[serde(default, deserialize_with = "deserialize_headers")]
+    #[cfg_attr(test, schemars(with = "BTreeMap<String, String>"))]
+    env_http_headers: Vec<(HeaderName, String)>,
+
+    #[garde(dive)]
+    pub catalog: Option<CatalogSource>,
+    /// Omit these Responses input types and items sharing their call IDs.
     #[serde(default)]
     pub drop_input_item_types: Vec<String>,
-    pub catalog: Option<CatalogSource>,
     #[serde(default)]
     pub capabilities: Capabilities,
     #[serde(default)]
     pub defaults: ModelSettings,
     #[serde(default)]
+    #[cfg_attr(test, schemars(extend("propertyNames" = {"minLength": MIN_MODEL_ID_LEN})))]
     pub models: BTreeMap<String, ModelSettings>,
-    #[serde(default, deserialize_with = "deserialize_static_headers")]
-    http_headers: Vec<(HeaderName, HeaderValue)>,
-    #[serde(default, deserialize_with = "deserialize_headers")]
-    env_http_headers: Vec<(HeaderName, String)>,
+
+    #[serde(skip)]
+    pub is_loopback: bool,
 }
 
 fn deserialize_static_headers<'de, D: Deserializer<'de>>(
@@ -144,21 +179,19 @@ fn deserialize_static_headers<'de, D: Deserializer<'de>>(
 
 impl Provider {
     pub(crate) fn resolve(&mut self, name: &str, root: &Path) -> anyhow::Result<()> {
-        if name.is_empty() || name.contains('/') {
+        if !PROVIDER_NAME.is_match(name) {
             bail!("Provider names must be nonempty and cannot contain /");
         }
-        if !matches!(self.base_url.scheme(), "http" | "https") {
+        if !BASE_URL_SCHEMES.contains(&self.base_url.scheme()) {
             bail!("Providers require HTTP or HTTPS URLs");
         }
         if self.base_url.query().is_some() {
             bail!("Provider base URLs must not contain queries; clients supply query parameters");
         }
-        self.is_loopback = is_loopback_url(&self.base_url);
-        if let AuthMode::BearerEnv(env_key) = &self.auth
-            && env_key.is_empty()
-        {
-            bail!("bearer_env requires an environment variable name");
+        if self.auth.validate().is_err() {
+            bail!("providers.{name}.auth.bearer_env requires an environment variable name");
         }
+        self.is_loopback = is_loopback_url(&self.base_url);
         if let Some(catalog) = &mut self.catalog {
             match catalog {
                 CatalogSource::File { file: path, .. } => {
@@ -171,13 +204,6 @@ impl Provider {
                 }
                 CatalogSource::Remote { path, .. } => {
                     let uri: Uri = path.parse().context("Invalid catalog endpoint path")?;
-                    if !path.starts_with('/')
-                        || uri.scheme().is_some()
-                        || uri.authority().is_some()
-                        || uri.query().is_some()
-                    {
-                        bail!("Catalog endpoints must be paths starting with /, without queries");
-                    }
                     self.upstream_url(&uri)?;
                 }
                 CatalogSource::Default(_) => {}
@@ -189,7 +215,7 @@ impl Provider {
             );
         }
         for (id, model) in &mut self.models {
-            if id.is_empty() {
+            if id.len() < MIN_MODEL_ID_LEN {
                 bail!("Empty model ID in provider {name:?}");
             }
             if let Some(overrides) = model.capabilities.take() {

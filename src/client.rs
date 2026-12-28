@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use crate::catalog::CatalogFormat;
 use crate::header;
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ClientKind {
@@ -34,6 +35,7 @@ impl ClientKind {
     }
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct ClientProfile {
@@ -41,6 +43,7 @@ pub(crate) struct ClientProfile {
     pub format: Option<CatalogFormat>,
 }
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub(crate) enum ProviderSelection {

@@ -4,6 +4,7 @@ use crate::header;
 use axum::http::{HeaderMap, HeaderName};
 use serde::Deserialize;
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Debug, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Authentication {

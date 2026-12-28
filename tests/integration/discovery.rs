@@ -961,6 +961,7 @@ fn invalid_configured_catalog_sources_are_rejected() {
         json!({"path":"/models","format":"unsupported"}),
     ] {
         let config = json!({"providers":{"api":{"base_url":"http://localhost","auth":"none","catalog":source}},"routes":[{"action":"forward","provider":"api"}]});
+        assert!(!common::CONFIG_SCHEMA.is_valid(&config), "{source}");
         assert!(
             common::parse_config(&config, root.path()).is_err(),
             "accepted catalog source: {source}"

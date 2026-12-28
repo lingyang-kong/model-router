@@ -1,0 +1,677 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "AuthMode": {
+      "description": "Forward incoming credentials, strip them, or use a bearer token from a named environment variable.",
+      "oneOf": [
+        {
+          "anyOf": [
+            {
+              "enum": [
+                "passthrough",
+                "none"
+              ]
+            },
+            {
+              "additionalProperties": {
+                "maxItems": 0,
+                "maxProperties": 0,
+                "type": [
+                  "object",
+                  "array"
+                ]
+              },
+              "maxProperties": 1,
+              "minProperties": 1,
+              "propertyNames": {
+                "enum": [
+                  "passthrough",
+                  "none"
+                ]
+              },
+              "type": "object"
+            }
+          ]
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "bearer_env": {
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "bearer_env"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Capabilities": {
+      "additionalProperties": false,
+      "properties": {
+        "access_programs": {
+          "description": "Set false to clear available access programs.",
+          "type": "boolean"
+        },
+        "agent_message": {
+          "description": "Set false to translate plaintext agent messages into user messages.",
+          "type": "boolean"
+        },
+        "compaction_trigger": {
+          "description": "Set false to summarize full input over HTTP for compaction.",
+          "type": "boolean"
+        },
+        "compressed_requests": {
+          "description": "Accept compressed request bodies. Set false to decode before forwarding.",
+          "type": "boolean"
+        },
+        "encrypted_agent_message": {
+          "description": "Preserve encrypted agent messaging. Defaults to false.",
+          "type": "boolean"
+        },
+        "history_notes": {
+          "description": "Advertise support for experimental History and Notes context.",
+          "type": "boolean"
+        },
+        "image_detail_original": {
+          "description": "Advertise support for original image detail.",
+          "type": "boolean"
+        },
+        "image_generation": {
+          "description": "Set false to drop replayed image generation calls.",
+          "type": "boolean"
+        },
+        "images": {
+          "description": "Advertise image input support.",
+          "type": "boolean"
+        },
+        "reasoning_effort_updates": {
+          "description": "Set false to apply the latest reasoning effort to the whole request.",
+          "type": "boolean"
+        },
+        "reasoning_summary": {
+          "description": "Advertise reasoning summary support.",
+          "type": "boolean"
+        },
+        "reasoning_summary_default": {
+          "description": "Default reasoning summary mode advertised to the client.",
+          "type": "string"
+        },
+        "responses_lite": {
+          "description": "Set false to translate Responses Lite requests to classic Responses.",
+          "type": "boolean"
+        },
+        "service_tier_ids": {
+          "description": "Replace the available tier IDs. The auto and default tiers are implicit.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "service_tiers": {
+          "description": "Set false to remove service tiers and their defaults.",
+          "type": "boolean"
+        },
+        "standalone_tool_output": {
+          "description": "Set false to convert readable standalone tool output to tool messages.",
+          "type": "boolean"
+        },
+        "tool_call_namespace": {
+          "description": "Set false to strip namespaces from replayed tool calls and outputs.",
+          "type": "boolean"
+        },
+        "tool_search": {
+          "description": "Set false to remove tool search declarations, calls and outputs.",
+          "type": "boolean"
+        },
+        "verbosity": {
+          "description": "Advertise response verbosity support.",
+          "type": "boolean"
+        },
+        "verbosity_default": {
+          "description": "Default response verbosity advertised to the client.",
+          "type": "string"
+        },
+        "web_search": {
+          "description": "Set false to remove hosted web search tools and calls.",
+          "type": "boolean"
+        },
+        "websocket": {
+          "description": "Allow model routing over WebSockets. Defaults to false.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "CatalogFormat": {
+      "anyOf": [
+        {
+          "enum": [
+            "codex",
+            "openai",
+            "anthropic"
+          ]
+        },
+        {
+          "additionalProperties": {
+            "maxItems": 0,
+            "maxProperties": 0,
+            "type": [
+              "object",
+              "array"
+            ]
+          },
+          "maxProperties": 1,
+          "minProperties": 1,
+          "propertyNames": {
+            "enum": [
+              "codex",
+              "openai",
+              "anthropic"
+            ]
+          },
+          "type": "object"
+        }
+      ]
+    },
+    "CatalogSource": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/CatalogFormat"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "format": {
+              "$ref": "#/definitions/CatalogFormat"
+            },
+            "path": {
+              "pattern": "^/[^?#]*(#|$)",
+              "type": "string"
+            }
+          },
+          "required": [
+            "format",
+            "path"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "file": {
+              "type": "string"
+            },
+            "format": {
+              "$ref": "#/definitions/CatalogFormat"
+            }
+          },
+          "required": [
+            "format",
+            "file"
+          ],
+          "type": "object"
+        }
+      ],
+      "description": "A format name fetches /models. Set a format and path or file for a custom source."
+    },
+    "ClientProfile": {
+      "additionalProperties": false,
+      "properties": {
+        "format": {
+          "$ref": "#/definitions/CatalogFormat"
+        },
+        "provider": {
+          "$ref": "#/definitions/ProviderSelection"
+        }
+      },
+      "type": "object"
+    },
+    "CodexToolMode": {
+      "anyOf": [
+        {
+          "enum": [
+            "direct",
+            "code_mode",
+            "code_mode_only"
+          ]
+        },
+        {
+          "additionalProperties": {
+            "maxItems": 0,
+            "maxProperties": 0,
+            "type": [
+              "object",
+              "array"
+            ]
+          },
+          "maxProperties": 1,
+          "minProperties": 1,
+          "propertyNames": {
+            "enum": [
+              "direct",
+              "code_mode",
+              "code_mode_only"
+            ]
+          },
+          "type": "object"
+        }
+      ]
+    },
+    "ModelCapabilities": {
+      "additionalProperties": false,
+      "properties": {
+        "access_programs": {
+          "description": "Set false to clear available access programs.",
+          "type": "boolean"
+        },
+        "history_notes": {
+          "description": "Advertise support for experimental History and Notes context.",
+          "type": "boolean"
+        },
+        "image_detail_original": {
+          "description": "Advertise support for original image detail.",
+          "type": "boolean"
+        },
+        "image_generation": {
+          "description": "Set false to drop replayed image generation calls.",
+          "type": "boolean"
+        },
+        "images": {
+          "description": "Advertise image input support.",
+          "type": "boolean"
+        },
+        "reasoning_effort_updates": {
+          "description": "Set false to apply the latest reasoning effort to the whole request.",
+          "type": "boolean"
+        },
+        "reasoning_summary": {
+          "description": "Advertise reasoning summary support.",
+          "type": "boolean"
+        },
+        "reasoning_summary_default": {
+          "description": "Default reasoning summary mode advertised to the client.",
+          "type": "string"
+        },
+        "responses_lite": {
+          "description": "Set false to translate Responses Lite requests to classic Responses.",
+          "type": "boolean"
+        },
+        "service_tier_ids": {
+          "description": "Replace the available tier IDs. The auto and default tiers are implicit.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "service_tiers": {
+          "description": "Set false to remove service tiers and their defaults.",
+          "type": "boolean"
+        },
+        "standalone_tool_output": {
+          "description": "Set false to convert readable standalone tool output to tool messages.",
+          "type": "boolean"
+        },
+        "tool_call_namespace": {
+          "description": "Set false to strip namespaces from replayed tool calls and outputs.",
+          "type": "boolean"
+        },
+        "tool_search": {
+          "description": "Set false to remove tool search declarations, calls and outputs.",
+          "type": "boolean"
+        },
+        "verbosity": {
+          "description": "Advertise response verbosity support.",
+          "type": "boolean"
+        },
+        "verbosity_default": {
+          "description": "Default response verbosity advertised to the client.",
+          "type": "string"
+        },
+        "web_search": {
+          "description": "Set false to remove hosted web search tools and calls.",
+          "type": "boolean"
+        }
+      },
+      "type": "object"
+    },
+    "ModelDefaults": {
+      "additionalProperties": true,
+      "properties": {
+        "capabilities": false,
+        "description": {
+          "description": "Model description."
+        },
+        "extends": {
+          "$ref": "#/definitions/ModelReference"
+        },
+        "name": {
+          "description": "Display name."
+        },
+        "reasoning_level": {
+          "description": "Default reasoning effort."
+        },
+        "reasoning_levels": {
+          "description": "Available reasoning efforts with level and description."
+        },
+        "tool_mode": {
+          "$ref": "#/definitions/CodexToolMode"
+        }
+      },
+      "type": "object"
+    },
+    "ModelOverrides": {
+      "additionalProperties": {
+        "not": {
+          "pattern": "^[^\\S\\uFEFF]+$|[;\\x00-\\x1f\\x7f]"
+        },
+        "type": "string"
+      },
+      "description": "Map exact model IDs to replacements. An empty destination hides the model without rewriting it.",
+      "propertyNames": {
+        "pattern": "[\\S\\uFEFF]"
+      },
+      "type": "object"
+    },
+    "ModelReference": {
+      "description": "Catalog donor as provider/model. The model ID may contain slashes.",
+      "pattern": "^([^/]+)/([\\s\\S]+)$",
+      "type": "string"
+    },
+    "ModelSettings": {
+      "additionalProperties": true,
+      "properties": {
+        "capabilities": {
+          "$ref": "#/definitions/ModelCapabilities"
+        },
+        "description": {
+          "description": "Model description."
+        },
+        "extends": {
+          "$ref": "#/definitions/ModelReference"
+        },
+        "name": {
+          "description": "Display name."
+        },
+        "reasoning_level": {
+          "description": "Default reasoning effort."
+        },
+        "reasoning_levels": {
+          "description": "Available reasoning efforts with level and description."
+        },
+        "tool_mode": {
+          "$ref": "#/definitions/CodexToolMode"
+        }
+      },
+      "type": "object"
+    },
+    "Provider": {
+      "additionalProperties": false,
+      "properties": {
+        "auth": {
+          "$ref": "#/definitions/AuthMode"
+        },
+        "base_url": {
+          "description": "HTTP or HTTPS base URL without a query. Incoming paths are appended.",
+          "pattern": "^[\\x00-\\x20]*([Hh][\\t\\n\\r]*[Tt][\\t\\n\\r]*[Tt][\\t\\n\\r]*[Pp][\\t\\n\\r]*|[Hh][\\t\\n\\r]*[Tt][\\t\\n\\r]*[Tt][\\t\\n\\r]*[Pp][\\t\\n\\r]*[Ss][\\t\\n\\r]*):[^?#]+(#|$)",
+          "type": "string"
+        },
+        "capabilities": {
+          "$ref": "#/definitions/Capabilities"
+        },
+        "catalog": {
+          "$ref": "#/definitions/CatalogSource"
+        },
+        "defaults": {
+          "$ref": "#/definitions/ModelDefaults"
+        },
+        "drop_input_item_types": {
+          "default": [],
+          "description": "Omit these Responses input types and items sharing their call IDs.",
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "env_http_headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Map header names to environment variable names. Applied after static headers.",
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$"
+          },
+          "type": "object"
+        },
+        "http_headers": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Static headers added after credential handling.",
+          "propertyNames": {
+            "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$"
+          },
+          "type": "object"
+        },
+        "models": {
+          "additionalProperties": {
+            "$ref": "#/definitions/ModelSettings"
+          },
+          "propertyNames": {
+            "minLength": 1
+          },
+          "type": "object"
+        }
+      },
+      "required": [
+        "base_url",
+        "auth"
+      ],
+      "type": "object"
+    },
+    "ProviderSelection": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "api_key": {
+              "type": "string"
+            },
+            "subscription": {
+              "type": "string"
+            }
+          },
+          "type": "object"
+        }
+      ]
+    },
+    "Route": {
+      "dependencies": {
+        "path": {
+          "properties": {
+            "path_prefix": false
+          }
+        }
+      },
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "forward",
+              "type": "string"
+            },
+            "headers": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "propertyNames": {
+                "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$"
+              },
+              "type": "object"
+            },
+            "method": {
+              "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$",
+              "type": "string"
+            },
+            "path": {
+              "pattern": "^/",
+              "type": "string"
+            },
+            "path_prefix": {
+              "pattern": "^/",
+              "type": "string"
+            },
+            "provider": {
+              "type": "string"
+            },
+            "query": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "model",
+              "type": "string"
+            },
+            "headers": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "propertyNames": {
+                "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$"
+              },
+              "type": "object"
+            },
+            "method": {
+              "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$",
+              "type": "string"
+            },
+            "path": {
+              "pattern": "^/",
+              "type": "string"
+            },
+            "path_prefix": {
+              "pattern": "^/",
+              "type": "string"
+            },
+            "query": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "action": {
+              "const": "catalog",
+              "type": "string"
+            },
+            "headers": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "propertyNames": {
+                "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$"
+              },
+              "type": "object"
+            },
+            "method": {
+              "pattern": "^[A-Za-z0-9!#$%&'*+.^_`|~-]+$",
+              "type": "string"
+            },
+            "path": {
+              "pattern": "^/",
+              "type": "string"
+            },
+            "path_prefix": {
+              "pattern": "^/",
+              "type": "string"
+            },
+            "query": {
+              "additionalProperties": {
+                "type": "string"
+              },
+              "default": {},
+              "type": "object"
+            }
+          },
+          "required": [
+            "action"
+          ],
+          "type": "object"
+        }
+      ],
+      "type": "object"
+    }
+  },
+  "properties": {
+    "clients": {
+      "additionalProperties": false,
+      "properties": {
+        "anthropic": {
+          "$ref": "#/definitions/ClientProfile"
+        },
+        "codex": {
+          "$ref": "#/definitions/ClientProfile"
+        },
+        "openai": {
+          "$ref": "#/definitions/ClientProfile"
+        }
+      },
+      "type": "object"
+    },
+    "model_overrides": {
+      "$ref": "#/definitions/ModelOverrides"
+    },
+    "providers": {
+      "additionalProperties": {
+        "$ref": "#/definitions/Provider"
+      },
+      "minProperties": 1,
+      "propertyNames": {
+        "pattern": "^[^/]+$"
+      },
+      "type": "object"
+    },
+    "routes": {
+      "description": "First matching rule wins.",
+      "items": {
+        "$ref": "#/definitions/Route"
+      },
+      "minItems": 1,
+      "type": "array"
+    }
+  },
+  "required": [
+    "routes",
+    "providers"
+  ],
+  "title": "Model router",
+  "type": "object"
+}

@@ -7,6 +7,7 @@ use super::codex as metadata;
 use crate::capabilities::Capabilities;
 use crate::error::{Error, Result};
 
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CatalogFormat {

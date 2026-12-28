@@ -10,6 +10,8 @@ Use Rust with edition 2024 support. The router [fetches and caches Codex compact
 
 Adapt [config.toml](examples/config.toml) for your providers. The example combines ChatGPT, OpenAI API keys, SCNet, SGLang and Flare.
 
+The example links to [config.schema.json](config.schema.json) for editor completion and validation. If you copy the TOML file, adjust the first line (`#:schema ../config.schema.json`) relative to its new location. Use `--check-config` to check provider references, override cycles and local catalogs.
+
 For SCNet, export `SCNET_API_KEY` before starting the router. Send [Responses requests](https://www.scnet.cn/help/docs/mainsite/maas/api/chat.html) to `http://localhost:4134/responses` with `model` set to `SCNet-Max` or `GLM-5.3-Flash`. Both IDs route immediately. A successful catalog refresh adds the other IDs from [SCNet's model catalog](https://www.scnet.cn/help/docs/mainsite/maas/api/modulequery.html).
 
 ```sh
@@ -183,8 +185,12 @@ SIGINT and SIGTERM initiate graceful HTTP shutdown.
 ## Development
 
 Follow the [Google Rust Style Guide](https://google.github.io/styleguide/rustguide.html)
-for application code. Use `cargo style` to format the project. This Cargo alias
-passes the import, hexadecimal literal and macro settings directly to rustfmt.
+for application code.
+
+- `cargo style` formats the project.
+- `cargo schema` regenerates the editor schema after configuration changes.
+
+Run the following checks before committing.
 
 ```sh
 cargo style --check
